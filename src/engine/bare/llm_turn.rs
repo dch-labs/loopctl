@@ -775,9 +775,10 @@ impl<C: ApiClient> BareLoop<C> {
     /// # Errors
     ///
     /// Returns [`LoopError::RepetitionDetected`] when the completed
-    /// text carries a verbatim repetition loop. The rejected
-    /// attempt's usage report rides the error, so the failed turn's
-    /// record can carry the real spend.
+    /// text carries a verbatim repetition loop or a run of one
+    /// character past the runaway line. The rejected attempt's usage
+    /// report rides the error, so the failed turn's record can carry
+    /// the real spend.
     fn guard_completed_response(
         &self,
         message: &Message,

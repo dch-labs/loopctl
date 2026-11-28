@@ -1665,9 +1665,10 @@ pub struct StreamHandler {
     ///
     /// Armed with conservative defaults: the guard watches the decoded
     /// assistant text (content and thinking lanes) for one byte window
-    /// repeating verbatim enough consecutive times, and aborts the
-    /// stream with [`StreamOutcome::RepetitionDetected`] instead of
-    /// decoding a degenerate loop to the provider's output cap. A
+    /// repeating verbatim enough consecutive times, or for a run of one
+    /// character past the runaway line, and aborts the stream with
+    /// [`StreamOutcome::RepetitionDetected`] instead of decoding a
+    /// degenerate loop to the provider's output cap. A
     /// disarmed guard restores byte-identical legacy behavior. Read in
     /// [`stream_turn`](Self::stream_turn) on every text-bearing event
     /// and once over a non-streaming fallback's completed message.

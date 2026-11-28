@@ -87,8 +87,10 @@ pub const MAX_BUFFER_CAPACITY_BYTES: usize = 1 << 20;
 /// holds, whether the trim cut inside a glyph or on one, and a buffer
 /// filled edge to edge with one character has already answered. Under two
 /// copies of a wide glyph the trimmed buffer cannot hold a pair, so the
-/// streaming path stays silent where the completed-text path still
-/// condemns one.
+/// streaming path's runaway rule stays silent where the completed-text
+/// path still condemns one; the window rule still scans there, so a glyph
+/// whose own bytes end in a repeat (`U+1000`) can still be reported, at a
+/// period shorter than the glyph.
 pub const SINGLE_CHAR_RUNAWAY_BYTES: usize = 1 << 12;
 
 /// The repetition guard's configuration.
@@ -879,8 +881,10 @@ mod tests {
         // one-byte glyph's line is already the whole capacity, and the
         // floor leaves it where it is. The streaming path's rolling
         // buffer, trimmed to this capacity, holds at most one copy of
-        // each multibyte glyph and stays silent where the completed
-        // text condemns a pair.
+        // each multibyte glyph, so its runaway rule stays silent where
+        // the completed text condemns a pair; a glyph whose own bytes
+        // end in a repeat still answers through the window rule, at
+        // that shorter period.
         let config = RepetitionGuardConfig {
             min_period_bytes: 1,
             min_repeats: 2,
@@ -908,9 +912,19 @@ mod tests {
             assert_eq!(
                 detect_repetition(&run.as_bytes()[run.len() - capacity..], &config),
                 None,
-                "{glyph:?}: a buffer trimmed under two copies cannot hold a pair — the streaming path stays silent"
+                "{glyph:?}: a buffer trimmed under two copies cannot hold a pair — the runaway rule stays silent on the streaming path"
             );
         }
+        let repeated_byte_glyph = "\u{1000}";
+        let run = repeated_byte_glyph.repeat(50);
+        assert_eq!(
+            detect_repetition(&run.as_bytes()[run.len() - capacity..], &config),
+            Some(RepetitionHit {
+                period_bytes: 1,
+                repeats: 2,
+            }),
+            "a glyph whose own bytes end in a repeat still answers through the window rule at the shorter period"
+        );
         assert_eq!(
             detect_repetition("xx".as_bytes(), &config),
             None,

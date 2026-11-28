@@ -78,14 +78,17 @@ pub const MAX_BUFFER_CAPACITY_BYTES: usize = 1 << 20;
 /// character, rounded down — three-byte glyphs reach it at the 1,365th
 /// copy (4,095 bytes), ASCII at the 4,096th — and bounded by the
 /// configuration's [`buffer_capacity`](RepetitionGuardConfig::buffer_capacity)
-/// where that is smaller, but never below two copies: a capacity too
-/// small to hold two of a wide glyph still condemns a pair, and a lone
-/// glyph stays exempt. Counting in whole copies is what makes the
-/// trimmed streaming path and the untrimmed completed-text path agree: a
-/// rolling buffer trimmed to the capacity reaches exactly the whole
-/// copies the line holds, whether the trim cut inside a glyph or on one,
-/// and a buffer filled edge to edge with one character has already
-/// answered.
+/// where that is smaller, but never below two copies: over the completed
+/// text a capacity too small to hold two of a wide glyph still condemns a
+/// pair, and a lone glyph stays exempt. Counting in whole copies is what
+/// makes the trimmed streaming path and the untrimmed completed-text path
+/// agree wherever the capacity can hold two copies: a rolling buffer
+/// trimmed to such a capacity reaches exactly the whole copies the line
+/// holds, whether the trim cut inside a glyph or on one, and a buffer
+/// filled edge to edge with one character has already answered. Under two
+/// copies of a wide glyph the trimmed buffer cannot hold a pair, so the
+/// streaming path stays silent where the completed-text path still
+/// condemns one.
 pub const SINGLE_CHAR_RUNAWAY_BYTES: usize = 1 << 12;
 
 /// The repetition guard's configuration.
@@ -874,7 +877,10 @@ mod tests {
         // passes in silence. Floored at two copies, a pair condemns at
         // the glyph's own period while a lone glyph stays exempt. A
         // one-byte glyph's line is already the whole capacity, and the
-        // floor leaves it where it is.
+        // floor leaves it where it is. The streaming path's rolling
+        // buffer, trimmed to this capacity, holds at most one copy of
+        // each multibyte glyph and stays silent where the completed
+        // text condemns a pair.
         let config = RepetitionGuardConfig {
             min_period_bytes: 1,
             min_repeats: 2,
@@ -882,7 +888,8 @@ mod tests {
             ..RepetitionGuardConfig::default()
         };
         assert!(config.validate().is_ok());
-        assert_eq!(config.buffer_capacity(), 3);
+        let capacity = config.buffer_capacity();
+        assert_eq!(capacity, 3);
         for (glyph, char_len) in [("é", 2_usize), ("─", 3), ("😀", 4)] {
             assert_eq!(
                 detect_repetition(glyph.as_bytes(), &config),
@@ -896,6 +903,12 @@ mod tests {
                     repeats: 2,
                 }),
                 "{glyph:?}: a pair reaches the two-copy floor"
+            );
+            let run = glyph.repeat(50);
+            assert_eq!(
+                detect_repetition(&run.as_bytes()[run.len() - capacity..], &config),
+                None,
+                "{glyph:?}: a buffer trimmed under two copies cannot hold a pair — the streaming path stays silent"
             );
         }
         assert_eq!(

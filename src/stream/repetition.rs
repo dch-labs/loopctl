@@ -910,7 +910,10 @@ mod tests {
             );
             let run = glyph.repeat(50);
             assert_eq!(
-                detect_repetition(&run.as_bytes()[run.len() - capacity..], &config),
+                detect_repetition(
+                    &run.as_bytes()[run.len().saturating_sub(capacity)..],
+                    &config
+                ),
                 None,
                 "{glyph:?}: a buffer trimmed under two copies cannot hold a pair — the runaway rule stays silent on the streaming path"
             );
@@ -918,7 +921,10 @@ mod tests {
         let repeated_byte_glyph = "\u{1000}";
         let run = repeated_byte_glyph.repeat(50);
         assert_eq!(
-            detect_repetition(&run.as_bytes()[run.len() - capacity..], &config),
+            detect_repetition(
+                &run.as_bytes()[run.len().saturating_sub(capacity)..],
+                &config
+            ),
             Some(RepetitionHit {
                 period_bytes: 1,
                 repeats: 2,
@@ -969,10 +975,10 @@ mod tests {
             };
             let run = glyph.repeat(line_copies + 40);
             let run = run.as_bytes();
-            let byte_trimmed = &run[run.len() - capacity..];
+            let byte_trimmed = &run[run.len().saturating_sub(capacity)..];
             assert_eq!(byte_trimmed.len(), capacity);
             let aligned = capacity - (capacity % char_len);
-            let aligned_trimmed = &run[run.len() - aligned..];
+            let aligned_trimmed = &run[run.len().saturating_sub(aligned)..];
             if char_len > 1 {
                 assert_ne!(
                     byte_trimmed.as_ptr(),

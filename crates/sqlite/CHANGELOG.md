@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-11-28
+
+### Changed
+
+- **`rusqlite` 0.42 → 0.43 — a dependency bump that is semver-breaking for one exposed type, so consumers move with it** — the requirement moved (`rusqlite = "0.43"`, `bundled` as before) with no code change: the store compiles and its whole suite passes unchanged on 0.43. The one consumer-visible seam: `SqliteMemoryError::Sqlite` carries `rusqlite::Error` verbatim (the `#[from]` variant the constructors' errors ride), so a host matching that variant against its own `rusqlite::Error` — or converting one into the store's error with `?` — moves its `rusqlite` to `0.43` with the crate. Unlike the 0.41 → 0.42 move, the native link no longer decides the question: 0.42 and 0.43 both require `libsqlite3-sys ^0.40`, so a graph holding both rusqlite versions resolves onto the one `libsqlite3-sys` package and the two coexist without a `links` refusal — only the error seam type-mismatches. A host still on `0.41` (which requires `^0.39`) meets the `links = "sqlite3"` refusal exactly as before. **Migration:** move every direct `rusqlite` dependency to `0.43`; matching arms over `SqliteMemoryError::Sqlite(e)` and conversions from `rusqlite::Error` follow the same version. The refusal also reaches a consumer through no direct `rusqlite` at all: any other package in the graph requiring `libsqlite3-sys ^0.39` — an older `rusqlite` riding in transitively, or another native SQLite binding — conflicts with the `^0.40` this crate now pulls, and Cargo cannot resolve the graph until that package moves too. A consumer whose graph touches no other native SQLite dependency is unaffected, and the `bundled` SQLite build rides along.
+
 ## [0.6.0] - 2026-11-18
 
 ### Changed

@@ -78,14 +78,19 @@ pub const MAX_BUFFER_CAPACITY_BYTES: usize = 1 << 20;
 /// character, rounded down — three-byte glyphs reach it at the 1,365th
 /// copy (4,095 bytes), ASCII at the 4,096th — and bounded by the
 /// configuration's [`buffer_capacity`](RepetitionGuardConfig::buffer_capacity)
-/// where that is smaller, but never below two copies: a capacity too
-/// small to hold two of a wide glyph still condemns a pair, and a lone
-/// glyph stays exempt. Counting in whole copies is what makes the
-/// trimmed streaming path and the untrimmed completed-text path agree: a
-/// rolling buffer trimmed to the capacity reaches exactly the whole
-/// copies the line holds, whether the trim cut inside a glyph or on one,
-/// and a buffer filled edge to edge with one character has already
-/// answered.
+/// where that is smaller, but never below two copies: over the completed
+/// text a capacity too small to hold two of a wide glyph still condemns a
+/// pair, and a lone glyph stays exempt. Counting in whole copies is what
+/// makes the trimmed streaming path and the untrimmed completed-text path
+/// agree wherever the capacity can hold two copies: a rolling buffer
+/// trimmed to such a capacity reaches exactly the whole copies the line
+/// holds, whether the trim cut inside a glyph or on one, and a buffer
+/// filled edge to edge with one character has already answered. Under two
+/// copies of a wide glyph the trimmed buffer cannot hold a pair, so the
+/// streaming path's runaway rule stays silent where the completed-text
+/// path still condemns one; the window rule still scans there, so a glyph
+/// whose own bytes end in a repeat (`U+1000`) can still be reported, at a
+/// period shorter than the glyph.
 pub const SINGLE_CHAR_RUNAWAY_BYTES: usize = 1 << 12;
 
 /// The repetition guard's configuration.
@@ -276,8 +281,10 @@ pub struct RepetitionHit {
     /// [`min_repeats`](RepetitionGuardConfig::min_repeats) and no
     /// further — the verdict threshold, not a census of how far the
     /// loop had already run. For a single-character runaway, the copies
-    /// it took to reach [`SINGLE_CHAR_RUNAWAY_BYTES`] — the same
-    /// threshold, never a census of a longer run.
+    /// it took to reach the runaway line —
+    /// [`SINGLE_CHAR_RUNAWAY_BYTES`], bounded by the configuration's
+    /// buffer capacity where that is smaller — the same threshold,
+    /// never a census of a longer run.
     pub repeats: usize,
 }
 
@@ -355,7 +362,12 @@ impl TrailingRun {
     }
 
     /// Whether the `period`-byte window at the text's end is one
-    /// character repeated — whole copies of the run's glyph, edge to edge.
+    /// character repeated.
+    ///
+    /// Whole copies of the run's glyph, edge to edge: the period fits
+    /// inside the measured run and is a whole multiple of the glyph's
+    /// byte length, so the window rule skips it as a line rather than
+    /// a stanza.
     fn covers(self, period: usize) -> bool {
         period <= self.len_bytes() && period.checked_rem(self.char_len) == Some(0)
     }
@@ -867,7 +879,12 @@ mod tests {
         // passes in silence. Floored at two copies, a pair condemns at
         // the glyph's own period while a lone glyph stays exempt. A
         // one-byte glyph's line is already the whole capacity, and the
-        // floor leaves it where it is.
+        // floor leaves it where it is. The streaming path's rolling
+        // buffer, trimmed to this capacity, holds at most one copy of
+        // each multibyte glyph, so its runaway rule stays silent where
+        // the completed text condemns a pair; a glyph whose own bytes
+        // end in a repeat still answers through the window rule, at
+        // that shorter period.
         let config = RepetitionGuardConfig {
             min_period_bytes: 1,
             min_repeats: 2,
@@ -875,7 +892,8 @@ mod tests {
             ..RepetitionGuardConfig::default()
         };
         assert!(config.validate().is_ok());
-        assert_eq!(config.buffer_capacity(), 3);
+        let capacity = config.buffer_capacity();
+        assert_eq!(capacity, 3);
         for (glyph, char_len) in [("é", 2_usize), ("─", 3), ("😀", 4)] {
             assert_eq!(
                 detect_repetition(glyph.as_bytes(), &config),
@@ -890,7 +908,29 @@ mod tests {
                 }),
                 "{glyph:?}: a pair reaches the two-copy floor"
             );
+            let run = glyph.repeat(50);
+            assert_eq!(
+                detect_repetition(
+                    &run.as_bytes()[run.len().saturating_sub(capacity)..],
+                    &config
+                ),
+                None,
+                "{glyph:?}: a buffer trimmed under two copies cannot hold a pair — the runaway rule stays silent on the streaming path"
+            );
         }
+        let repeated_byte_glyph = "\u{1000}";
+        let run = repeated_byte_glyph.repeat(50);
+        assert_eq!(
+            detect_repetition(
+                &run.as_bytes()[run.len().saturating_sub(capacity)..],
+                &config
+            ),
+            Some(RepetitionHit {
+                period_bytes: 1,
+                repeats: 2,
+            }),
+            "a glyph whose own bytes end in a repeat still answers through the window rule at the shorter period"
+        );
         assert_eq!(
             detect_repetition("xx".as_bytes(), &config),
             None,
@@ -915,13 +955,18 @@ mod tests {
         // copy fewer than a whole number of lines; a line counted in
         // whole copies (rounded down) is still reached when the run fills
         // the buffer, whether the trim cut inside a glyph or on one, at
-        // the same copy count the untrimmed completed text reports.
+        // the same copy count the untrimmed completed text reports. The
+        // capacity is chosen so no multibyte width divides it: a width
+        // that divided it would make the two trims one and the same
+        // slice, and the inside-a-glyph arm would prove nothing. A
+        // one-byte character has no inside, so its two trims coincide
+        // by necessity.
         let config = RepetitionGuardConfig {
-            max_period_bytes: 256,
+            max_period_bytes: 257,
             ..RepetitionGuardConfig::default()
         };
         let capacity = config.buffer_capacity();
-        assert_eq!(capacity, 1_280);
+        assert_eq!(capacity, 1_285);
         for (glyph, char_len) in [("x", 1_usize), ("é", 2), ("─", 3), ("😀", 4)] {
             let line_copies = capacity / char_len;
             let expected = RepetitionHit {
@@ -930,15 +975,22 @@ mod tests {
             };
             let run = glyph.repeat(line_copies + 40);
             let run = run.as_bytes();
-            let byte_trimmed = &run[run.len() - capacity..];
+            let byte_trimmed = &run[run.len().saturating_sub(capacity)..];
             assert_eq!(byte_trimmed.len(), capacity);
+            let aligned = capacity - (capacity % char_len);
+            let aligned_trimmed = &run[run.len().saturating_sub(aligned)..];
+            if char_len > 1 {
+                assert_ne!(
+                    byte_trimmed.as_ptr(),
+                    aligned_trimmed.as_ptr(),
+                    "{glyph:?}: the capacity must leave this width's trim inside a glyph"
+                );
+            }
             assert_eq!(
                 detect_repetition(byte_trimmed, &config),
                 Some(expected),
                 "{glyph:?}: a trim to exactly the capacity, inside a glyph"
             );
-            let aligned = capacity - (capacity % char_len);
-            let aligned_trimmed = &run[run.len() - aligned..];
             assert_eq!(
                 detect_repetition(aligned_trimmed, &config),
                 Some(expected),
@@ -955,6 +1007,39 @@ mod tests {
                 "{glyph:?}: the untrimmed text answers at the same copy count"
             );
         }
+    }
+
+    #[test]
+    fn a_tail_inside_a_glyph_or_of_continuation_bytes_has_no_character_to_repeat() {
+        // UTF-8 self-synchronization finds the final character only when
+        // the buffer ends on a boundary: a glyph cut short leaves its
+        // leading byte with too few continuation bytes after it, and a
+        // continuation-only buffer opens no sequence. Either way there is
+        // no character to repeat, so the run measures nothing and the
+        // runaway rule never fires — on a bare tail and after a long run
+        // alike.
+        assert_eq!(trailing_char_len(b""), None);
+        assert_eq!(trailing_char_len(b"ab\xE2\x82"), None);
+        assert_eq!(trailing_char_len(b"\x80\x80\x80"), None);
+        assert_eq!(trailing_char_len("ab\u{2500}".as_bytes()), Some(3));
+        assert_eq!(
+            TrailingRun::measure(b"ab\xE2\x82", SINGLE_CHAR_RUNAWAY_BYTES),
+            None
+        );
+        assert_eq!(
+            TrailingRun::measure(b"\x80\x80\x80", SINGLE_CHAR_RUNAWAY_BYTES),
+            None
+        );
+        let mut cut_run = "\u{2500}".repeat(16).into_bytes();
+        cut_run.push(0xE2);
+        assert_eq!(
+            TrailingRun::measure(&cut_run, SINGLE_CHAR_RUNAWAY_BYTES),
+            None
+        );
+        assert_eq!(
+            detect_repetition(&cut_run, &RepetitionGuardConfig::default()),
+            None
+        );
     }
 
     #[test]

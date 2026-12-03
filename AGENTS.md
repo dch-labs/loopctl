@@ -259,7 +259,8 @@ example binary; the minimal-feature probes (`redaction-minimal`,
 `search_tools-minimal`, `digest-canonical`, `derive-consumer`) that see
 feature-graph shapes all-features runs cannot; the darwin/windows
 cross-compile legs; and the vector/client companion checks. The GitHub
-`security` job (`cargo deny check advisories`; `deny.toml` is the policy)
+`security` job (`cargo deny --all-features check advisories`, so every
+feature's optional dependencies are in the graph; `deny.toml` is the policy)
 runs beside `make ci`, not inside it.
 
 Deliberately **not** in `ci`: `make conformance` (provider contract over

@@ -94,11 +94,15 @@ disallows `foo`/`bar`/`baz`/`quux` even in tests.
 
 ## 3. The no-panic policy
 
-The most strictly enforced rule. `Cargo.toml [lints.clippy]` denies
-`unwrap_used`, `expect_used`, `panic` (which covers `todo!` and
-`unreachable!`), `indexing_slicing`, `arithmetic_side_effects`, and more
-— the full deny set is the manifest, and CI's `-D warnings` makes even
-`pedantic` warnings fatal. In practice nothing clippy says is advisory.
+The most strictly enforced rule. `Cargo.toml [workspace.lints.clippy]`
+is the single source of the deny set — `unwrap_used`, `expect_used`,
+`panic` (which covers `todo!` and `unreachable!`), `indexing_slicing`,
+`arithmetic_side_effects`, and more. Every crate inherits that table
+through `[lints] workspace = true` — the root package and each companion
+under `crates/` — so a level is changed once, there, never in a crate's
+own manifest (`crates/vector` is its own workspace root and mirrors the
+table; move a level in both). CI's `-D warnings` makes even `pedantic`
+warnings fatal. In practice nothing clippy says is advisory.
 
 | Instead of | Use |
 |------------|-----|

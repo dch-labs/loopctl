@@ -258,10 +258,13 @@ all-features, doctests, companions); docs under `-D warnings`; every
 example binary; the minimal-feature probes (`redaction-minimal`,
 `search_tools-minimal`, `digest-canonical`, `derive-consumer`) that see
 feature-graph shapes all-features runs cannot; the darwin/windows
-cross-compile legs; and the vector/client companion checks.
+cross-compile legs; and the vector/client companion checks. The GitHub
+`security` job (`cargo deny check advisories`; `deny.toml` is the policy)
+runs beside `make ci`, not inside it.
 
 Deliberately **not** in `ci`: `make conformance` (provider contract over
-recorded cassettes), `make doc-census`, and the live `e2e` gates.
+recorded cassettes), `make doc-census`, `make floors` (nightly, the
+`Dependency floors` workflow), and the live `e2e` gates.
 
 Conventions: one canonical `#[cfg(test)] mod tests` per file — no
 provenance modules; mocks from the `testing` feature; no network or real
@@ -303,6 +306,13 @@ code uses `optional = true` deps enabled by the flag (`providers =
 `tokio-util`, `serde_repr`. Caret requirements; tokio pinned to a
 specific minimum; `*` never. Proc macros live in `loopctl-derive`, not
 core. Core with no features compiles on core deps alone.
+
+The floors are proven, not asserted: `make floors` (nightly, the
+`Dependency floors` workflow — not in `ci`) rewrites every direct
+dependency to its minimum version in a temporary copy of the workspace
+and checks the copy, so a floor that no longer builds fails there rather
+than downstream. Raising a floor is a manifest change with a changelog
+entry; the script only proves what the manifest already claims.
 
 ## 12. Git
 
@@ -370,6 +380,7 @@ make ci              # the full gate — the target is the contract
 make -n ci           # print the live leg list; trust no prose count
 make test            # default, all-features, doctests, companions
 make lint            # auto-format (does not check)
+make floors          # every direct dependency at its minimum, in a temp copy (nightly)
 make doc-census      # doctest census: runnable fences + reasoned ignores
 make conformance     # provider contract over cassettes (not in ci)
 make e2e             # live gates (opt-in, never in ci)

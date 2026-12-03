@@ -12,9 +12,9 @@ categories = ["api-bindings", "database"]
 [dependencies]
 loopctl = { path = "../..", version = "=0.7.0" }
 rusqlite = { version = "0.43", features = ["bundled"] }
-serde_json = "1"
-thiserror = "2"
-tracing = "0.1"
+serde_json = "1.0.143"
+thiserror = "2.0.20"
+tracing = "0.1.43"
 uuid = "1"
 
 [dev-dependencies]

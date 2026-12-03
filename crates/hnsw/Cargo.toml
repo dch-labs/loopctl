@@ -13,7 +13,7 @@ categories = ["api-bindings", "data-structures"]
 [dependencies]
 loopctl = { path = "../..", version = "=0.7.0", default-features = false, features = ["vector_index"] }
 fastrand = "2"
-tracing = "0.1"
+tracing = "0.1.43"
 uuid = "1"
 
 [dev-dependencies]

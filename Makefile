@@ -1,4 +1,4 @@
-.PHONY: check test clippy fmt docs ci lint examples e2e e2e-providers e2e-ollama conformance check-default check-no-default package-check redaction-minimal search_tools-minimal digest-canonical derive-consumer darwin-clippy windows-check vector-check vector-e2e client-check doc-census
+.PHONY: check test clippy fmt docs ci lint examples e2e e2e-providers e2e-ollama conformance check-default check-no-default package-check floors redaction-minimal search_tools-minimal digest-canonical derive-consumer darwin-clippy windows-check vector-check vector-e2e client-check doc-census
 
 ci: fmt package-check check check-default check-no-default clippy test docs examples redaction-minimal search_tools-minimal digest-canonical derive-consumer darwin-clippy windows-check vector-check client-check
 
@@ -8,10 +8,6 @@ check:
 check-default:
 	cargo clippy --all-targets -- -D warnings
 
-# The stripped build is its own contract. A helper that exists to serve a
-# feature-gated call site compiles clean under --all-features and is dead code
-# under none, and no other leg here builds the main crate without default
-# features (crates/vector has its own stripped legs below).
 check-no-default:
 	cargo clippy --all-targets --no-default-features -- -D warnings
 
@@ -53,6 +49,9 @@ doc-census:
 
 lint:
 	cargo fmt --all
+
+floors:
+	python3 scripts/check-dependency-floors.py
 
 docs:
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
@@ -113,12 +112,6 @@ fn main() {
 }
 endef
 
-# The probe manifest embeds $(CURDIR) inside a quoted TOML basic string, so a
-# checkout path containing spaces stays valid; a quote or backslash in the
-# path would still break the manifest. The gate needs a POSIX
-# environment (make, mktemp, trap, sed) and the cargo registry — a cold
-# machine downloads dependencies on the first run; native Windows shells
-# are not supported.
 redaction-minimal: export PROBE_MAIN = $(PROBE_TEXT)
 redaction-minimal:
 	@tmp=$$(mktemp -d); \
@@ -131,13 +124,6 @@ redaction-minimal:
 	printf '%s' "$$PROBE_MAIN" > "$$tmp/src/main.rs"; \
 	CARGO_TARGET_DIR="$(CURDIR)/target/redaction-minimal" cargo run --quiet --manifest-path "$$tmp/Cargo.toml"
 
-# The search-tools feature-graph probe: a consumer enabling only
-# search_tools must get the same regex semantics every other enabling
-# in this crate configures — non-ASCII case folding and Unicode-aware
-# Perl classes. In-crate tests cannot see this (dev-dependencies unify
-# regex features into the test build), so the probe builds loopctl as
-# a dependency with search_tools alone. Manifest-shape and environment
-# constraints mirror redaction-minimal.
 define SEARCH_PROBE_TEXT
 fn main() {
     let folded = loopctl::tool::builtin::search::content::compile_pattern("\u{0439}", true)
@@ -217,12 +203,6 @@ client-check:
 	cargo test -p loopctl-client
 	cargo test -p loopctl-client --features tls
 
-# The tarball is a shipped artifact, so the no-internal-metadata rule applies
-# to it. Cargo.toml's `[package] include` is the allowlist: this leg fails on
-# any entry outside it, any dot-prefixed entry, and any crate-root document
-# beyond CHANGELOG.md, README.md, TESTING.md — Cargo's own generated entries
-# (Cargo.toml, Cargo.toml.orig, Cargo.lock, .cargo_vcs_info.json) excepted —
-# and on a failed or empty listing, which would verify nothing and stay green.
 package-check:
 	@listing=$$(cargo package --list --allow-dirty --no-verify 2>/dev/null) || { \
 		printf 'package-check: cargo package --list failed, so the tarball was never listed\n' >&2; \

@@ -64,18 +64,12 @@ const ALLOWED_DECODER_SITES: [&str; 5] = [
 /// The builders a dialect constructor may return.
 const SHARED_BUILDERS: [&str; 2] = ["OpenAiClientBuilder", "AnthropicClientBuilder"];
 
-/// The idioms a hand-rolled stream decoder takes in this crate: the shared
-/// SSE reader, AWS's binary event-stream framing (Bedrock's wire), and the
-/// generic shapes a decoder built from scratch would wear.
-const DECODER_MARKERS: [&str; 7] = [
-    "SseReader",
-    "EventStreamDecoder",
-    "fn decode_frame(",
-    "impl Stream for",
-    "impl FromStr for",
-    "text/event-stream",
-    "vnd.amazon.eventstream",
-];
+/// The idioms a stream decoder takes in this crate's production code: the
+/// shared SSE reader, and AWS's binary event-stream framing (Bedrock's
+/// wire). Each is held to match at least one production site, so a marker
+/// that stops describing a real decoder fails the guard instead of
+/// passing silently.
+const DECODER_MARKERS: [&str; 3] = ["SseReader", "EventStreamDecoder", "fn decode_frame("];
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -88,8 +82,13 @@ fn root() -> PathBuf {
 /// is how a forbidden site hides. A missing directory is the one quiet
 /// outcome: it holds nothing to find.
 fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => panic!(
+            "cannot scan {}: {error} (an unreadable directory is not a clean scan)",
+            dir.display()
+        ),
     };
     for entry in entries {
         let entry =
@@ -128,30 +127,57 @@ fn is_test_only_file(relative: &str) -> bool {
     relative.rsplit('/').next() == Some("tests.rs") || relative.contains("/tests/")
 }
 
+/// Whether an attribute line is a `cfg` that gates on `test` itself —
+/// `cfg(test)` or `cfg(all(test, …))` — rather than on something whose
+/// spelling merely contains the word, such as `cfg(feature = "testing")`,
+/// which gates production code compiled whenever that feature is on.
+///
+/// Quoted segments are dropped before the word is looked for, and `test`
+/// must stand alone as a cfg predicate: `not(test)` gates code *away*
+/// from test builds and is not a test gate.
+fn gates_test(attribute: &str) -> bool {
+    let unquoted: String = attribute
+        .split('"')
+        .enumerate()
+        .filter(|(position, _)| position % 2 == 0)
+        .map(|(_, segment)| segment)
+        .collect();
+    let predicates: Vec<&str> = unquoted
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|word| !word.is_empty())
+        .collect();
+    predicates.contains(&"test") && !unquoted.replace(' ', "").contains("not(test")
+}
+
 /// The index of the first line of the file's test module, if it has one.
 ///
 /// The crate keeps one canonical test module per file, gated by an
-/// attribute naming `test` (`cfg(test)`, `cfg(all(test, feature = …))`)
-/// and possibly followed by further attributes before the `mod` line. An
-/// attribute that gates something else — a `use`, a single item — does not
-/// open a module and is not a test module.
+/// attribute that gates on `test` and possibly followed by further
+/// attributes before the `mod` line. Every such attribute is considered
+/// in turn: one that gates something else — a `use`, a helper function,
+/// a feature-gated production module — is stepped over, so a test-support
+/// item above the tests module never hides the module below it.
 fn test_module_start(lines: &[&str]) -> Option<usize> {
     lines
         .iter()
-        .position(|line| {
+        .enumerate()
+        .filter(|(_, line)| {
             let trimmed = line.trim_start();
-            trimmed.starts_with("#[cfg(") && trimmed.contains("test")
+            trimmed.starts_with("#[cfg(") && gates_test(trimmed)
         })
-        .and_then(|attribute| {
-            lines[attribute + 1..]
+        .find_map(|(attribute, _)| {
+            let mod_line = lines[attribute + 1..]
                 .iter()
                 .position(|line| {
                     let trimmed = line.trim_start();
-                    !trimmed.is_empty() && !trimmed.starts_with("#[")
+                    !(trimmed.is_empty() || trimmed.starts_with("#[") || trimmed.starts_with("//"))
                 })
-                .map(|offset| attribute + 1 + offset)
+                .map(|offset| attribute + 1 + offset)?;
+            lines[mod_line]
+                .trim_start()
+                .starts_with("mod ")
+                .then_some(mod_line)
         })
-        .filter(|&mod_line| lines[mod_line].trim_start().starts_with("mod "))
 }
 
 /// Counts braces in Rust text, skipping what cannot hold one that counts.
@@ -159,15 +185,20 @@ fn test_module_start(lines: &[&str]) -> Option<usize> {
 /// Comments, string and raw-string literals, and character literals carry
 /// braces that do not nest code — a test's JSON fixture holds `{` by the
 /// dozen — so the scanner walks the literal grammars instead of the
-/// characters. Block comments and raw strings may span lines, so their
-/// state rides from one line to the next; a lifetime's `'` is told from a
-/// character literal by what follows it and never opens anything.
+/// characters. Block comments, raw strings, and ordinary strings continued
+/// through a trailing backslash may span lines, so their state rides from
+/// one line to the next; a lifetime's `'` is told from a character literal
+/// by what follows it and never opens anything.
 #[derive(Default)]
 struct BraceScanner {
     /// Nesting depth of an open `/* */` comment; zero outside one.
     block_comment: usize,
     /// The number of `#` around an open raw string; `None` outside one.
     raw_hashes: Option<usize>,
+    /// Whether an ordinary `"…"` literal is open, continued from an earlier
+    /// line through a trailing backslash; a literal always closes within a
+    /// line otherwise.
+    in_string: bool,
 }
 
 impl BraceScanner {
@@ -204,19 +235,32 @@ impl BraceScanner {
                 }
                 continue;
             }
+            if self.in_string {
+                match here {
+                    '\\' => index += 2,
+                    '"' => {
+                        self.in_string = false;
+                        index += 1;
+                    }
+                    _ => index += 1,
+                }
+                continue;
+            }
             match (here, next) {
                 ('/', Some('/')) => break,
                 ('/', Some('*')) => {
                     self.block_comment = 1;
                     index += 2;
                 }
-                ('"', _) => index += Self::skip_string(&chars, index),
+                ('"', _) => {
+                    self.in_string = true;
+                    index += 1;
+                }
                 ('r', Some('#' | '"')) if opens_raw_string(&chars, index) => {
                     let hashes = chars[index + 1..].iter().take_while(|c| **c == '#').count();
                     self.raw_hashes = Some(hashes);
                     index += 2 + hashes;
                 }
-                ('\\', Some(_)) => index += 2,
                 ('\'', _) if opens_char_literal(&chars, index) => {
                     index += Self::skip_char(&chars, index);
                 }
@@ -234,20 +278,8 @@ impl BraceScanner {
         delta
     }
 
-    /// The length of a `"…"` literal starting at `index`, escapes included.
-    fn skip_string(chars: &[char], index: usize) -> usize {
-        let mut cursor = index + 1;
-        while cursor < chars.len() {
-            match chars[cursor] {
-                '\\' => cursor += 2,
-                '"' => return cursor + 1 - index,
-                _ => cursor += 1,
-            }
-        }
-        chars.len() - index
-    }
-
-    /// The length of a character literal starting at `index`.
+    /// The length of a character literal starting at `index`; a character
+    /// literal never spans lines.
     fn skip_char(chars: &[char], index: usize) -> usize {
         let mut cursor = index + 1;
         while cursor < chars.len() {
@@ -416,10 +448,52 @@ fn test_dialect_constructors_return_shared_builders() {
 }
 
 #[test]
+fn test_the_test_gate_reads_the_predicate_not_the_substring() {
+    for gating in ["#[cfg(test)]", "#[cfg(all(test, feature = \"streaming\"))]"] {
+        assert!(gates_test(gating), "{gating} gates test code");
+    }
+    for not_gating in [
+        "#[cfg(feature = \"testing\")]",
+        "#[cfg(not(test))]",
+        "#[cfg(all(feature = \"testing\", feature = \"hooks\"))]",
+    ] {
+        assert!(
+            !gates_test(not_gating),
+            "{not_gating} gates production code"
+        );
+    }
+}
+
+#[test]
+fn test_the_scanner_keeps_a_continued_string_open_across_lines() {
+    let mut scanner = BraceScanner::default();
+    let lines = [
+        "const SHAPE: &str = \"first line {\\",
+        "    second line }\",",
+        "fn plain() {}",
+    ];
+    let deltas: Vec<i64> = lines.iter().map(|line| scanner.line(line)).collect();
+    assert_eq!(
+        deltas,
+        vec![0, 0, 0],
+        "a brace inside a string continued across lines is text, not code, and the balanced fn after it nets zero"
+    );
+    assert_eq!(
+        scanner.line("fn opens() {"),
+        1,
+        "the string closed; code counts again"
+    );
+}
+
+#[test]
 fn test_stream_decoders_live_only_in_the_shared_wires() {
     let provider_dir = root().join("src/provider");
     for marker in DECODER_MARKERS {
         let sites = production_sites(&provider_dir, marker);
+        assert!(
+            !sites.is_empty(),
+            "`{marker}` matches no file under src/provider/ — it no longer describes a decoder the wires use"
+        );
         let files = files_of(&sites);
         let strays: Vec<&String> = files
             .iter()
@@ -430,7 +504,10 @@ fn test_stream_decoders_live_only_in_the_shared_wires() {
             "`{marker}` (a stream-decoder idiom) appears outside the shared wires: {strays:?}"
         );
     }
-    for wire in ALLOWED_DECODER_SITES.iter().take(4) {
+    for wire in ALLOWED_DECODER_SITES
+        .iter()
+        .filter(|path| !path.ends_with("/sse.rs"))
+    {
         let carried = DECODER_MARKERS
             .iter()
             .filter(|marker| !production_sites(&root().join(wire), marker).is_empty())

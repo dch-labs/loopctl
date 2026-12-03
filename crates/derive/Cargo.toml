@@ -14,25 +14,17 @@ categories = ["development-tools::procedural-macro-helpers"]
 proc-macro = true
 
 [dependencies]
-proc-macro2 = "1"
+proc-macro2 = "1.0.91"
 proc-macro-crate = "3"
-quote = "1"
+quote = "1.0.35"
 syn = { version = "3", features = ["full"] }
 
 [dev-dependencies]
 trybuild = "1"
 loopctl = { path = "../..", features = ["derive"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-futures = "0.3"
+serde = { version = "1.0.195", features = ["derive"] }
+serde_json = "1.0.143"
+futures = "0.3.30"
 
-[lints.clippy]
-pedantic = { level = "warn", priority = -1 }
-unwrap_used = "deny"
-expect_used = "deny"
-panic = "deny"
-todo = "deny"
-unimplemented = "deny"
-unreachable = "deny"
-arithmetic_side_effects = "deny"
-indexing_slicing = "deny"
+[lints]
+workspace = true

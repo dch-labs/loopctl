@@ -1,0 +1,9 @@
+# Unmaintained crates fail the job only when a workspace crate depends on them
+# directly; a transitive one is its direct dependency's upgrade to make
+# (unsafe-libyaml reaches the tree through both serde_yaml and serde_yaml_ng).
+# Yanked crates only warn: the lockfile is not committed, so CI never resolves
+# one.
+[advisories]
+unmaintained = "workspace"
+unsound = "workspace"
+yanked = "warn"

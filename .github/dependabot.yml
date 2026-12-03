@@ -3,6 +3,7 @@ updates:
   # Rust dependencies
   - package-ecosystem: cargo
     directory: "/"
+    versioning-strategy: increase-if-necessary
     schedule:
       interval: weekly
       day: monday
@@ -24,7 +25,7 @@ updates:
           - "serde_json"
           - "serde_repr"
 
-  # GitHub Actions workflows
+  # GitHub Actions SHA-pinned workflows
   - package-ecosystem: github-actions
     directory: "/"
     schedule:

@@ -1,4 +1,4 @@
-.PHONY: check test clippy fmt docs ci lint examples e2e e2e-providers e2e-ollama conformance check-default check-no-default package-check redaction-minimal search_tools-minimal digest-canonical derive-consumer darwin-clippy windows-check vector-check vector-e2e client-check doc-census
+.PHONY: check test clippy fmt docs ci lint examples e2e e2e-providers e2e-ollama conformance check-default check-no-default package-check floors redaction-minimal search_tools-minimal digest-canonical derive-consumer darwin-clippy windows-check vector-check vector-e2e client-check doc-census
 
 ci: fmt package-check check check-default check-no-default clippy test docs examples redaction-minimal search_tools-minimal digest-canonical derive-consumer darwin-clippy windows-check vector-check client-check
 
@@ -8,10 +8,6 @@ check:
 check-default:
 	cargo clippy --all-targets -- -D warnings
 
-# The stripped build is its own contract. A helper that exists to serve a
-# feature-gated call site compiles clean under --all-features and is dead code
-# under none, and no other leg here builds the main crate without default
-# features (crates/vector has its own stripped legs below).
 check-no-default:
 	cargo clippy --all-targets --no-default-features -- -D warnings
 
@@ -53,6 +49,9 @@ doc-census:
 
 lint:
 	cargo fmt --all
+
+floors:
+	python3 scripts/check-dependency-floors.py
 
 docs:
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
@@ -113,12 +112,6 @@ fn main() {
 }
 endef
 
-# The probe manifest embeds $(CURDIR) inside a quoted TOML basic string, so a
-# checkout path containing spaces stays valid; a quote or backslash in the
-# path would still break the manifest. The gate needs a POSIX
-# environment (make, mktemp, trap, sed) and the cargo registry — a cold
-# machine downloads dependencies on the first run; native Windows shells
-# are not supported.
 redaction-minimal: export PROBE_MAIN = $(PROBE_TEXT)
 redaction-minimal:
 	@tmp=$$(mktemp -d); \
@@ -131,13 +124,6 @@ redaction-minimal:
 	printf '%s' "$$PROBE_MAIN" > "$$tmp/src/main.rs"; \
 	CARGO_TARGET_DIR="$(CURDIR)/target/redaction-minimal" cargo run --quiet --manifest-path "$$tmp/Cargo.toml"
 
-# The search-tools feature-graph probe: a consumer enabling only
-# search_tools must get the same regex semantics every other enabling
-# in this crate configures — non-ASCII case folding and Unicode-aware
-# Perl classes. In-crate tests cannot see this (dev-dependencies unify
-# regex features into the test build), so the probe builds loopctl as
-# a dependency with search_tools alone. Manifest-shape and environment
-# constraints mirror redaction-minimal.
 define SEARCH_PROBE_TEXT
 fn main() {
     let folded = loopctl::tool::builtin::search::content::compile_pattern("\u{0439}", true)
@@ -217,14 +203,6 @@ client-check:
 	cargo test -p loopctl-client
 	cargo test -p loopctl-client --features tls
 
-# The published tarball is a shipped artifact, so the no-internal-metadata rule
-# applies to it. Cargo packs tracked files *plus* untracked-but-not-ignored
-# ones, so "it is not committed" keeps nothing out of a release — only a real
-# ignore rule or Cargo.toml `exclude` does. Fails on any crate-root document
-# that is not part of the crate, and on the listing itself failing: a gate that
-# printed its verdict on an empty listing would verify nothing and stay green.
-# The message claims the set is *exactly* three documents, so both directions
-# are checked — no stray root documents, and each expected one present.
 package-check:
 	@listing=$$(cargo package --list --allow-dirty --no-verify 2>/dev/null) || { \
 		printf 'package-check: cargo package --list failed, so the tarball was never listed\n' >&2; \
@@ -234,7 +212,7 @@ package-check:
 	if [ -n "$$stray" ]; then \
 		printf 'package-check: the tarball carries crate-root documents that are not part of the crate:\n' >&2; \
 		printf '%s\n' "$$stray" | sed 's/^/  /' >&2; \
-		printf 'Move them out of the crate root, or add them to Cargo.toml `exclude` — untracked is not excluded.\n' >&2; \
+		printf 'Move them out of the crate root, or out of the Cargo.toml `include` allowlist.\n' >&2; \
 		exit 1; \
 	fi; \
 	missing=""; \
@@ -245,4 +223,31 @@ package-check:
 		printf 'package-check: the tarball is missing crate-root documents it ships with:%s\n' "$$missing" >&2; \
 		exit 1; \
 	fi; \
-	printf 'package-check: tarball root documents are exactly CHANGELOG.md, README.md, TESTING.md\n'
+	[ -n "$$listing" ] || { printf 'package-check: the tarball listing is empty\n' >&2; exit 1; }; \
+	dotted=$$(printf '%s\n' "$$listing" | grep -E '(^|/)\.' | grep -vxF '.cargo_vcs_info.json' || true); \
+	if [ -n "$$dotted" ]; then \
+		printf 'package-check: dot-prefixed entries ship in the tarball:\n' >&2; \
+		printf '%s\n' "$$dotted" | sed 's/^/  /' >&2; \
+		printf 'Nothing in the allowlist may name a dotfile or a dot-directory.\n' >&2; \
+		exit 1; \
+	fi; \
+	allow=$$(sed -n '/^include = \[$$/,/^\]$$/p' Cargo.toml | sed -n 's/^[[:space:]]*"\(.*\)",*$$/\1/p'); \
+	[ -n "$$allow" ] || { printf 'package-check: Cargo.toml [package] declares no include allowlist\n' >&2; exit 1; }; \
+	outside=$$(printf '%s\n' "$$listing" | while IFS= read -r entry; do \
+		case "$$entry" in Cargo.toml|Cargo.toml.orig|Cargo.lock|.cargo_vcs_info.json) continue;; esac; \
+		ok=0; \
+		for pattern in $$allow; do \
+			case "$$pattern" in \
+				/*/**) dir=$${pattern#/}; dir=$${dir%%/"**"}/; case "$$entry" in "$$dir"*) ok=1;; esac;; \
+				/*) [ "$$entry" = "$${pattern#/}" ] && ok=1;; \
+			esac; \
+		done; \
+		[ $$ok -eq 1 ] || printf '%s\n' "$$entry"; \
+	done); \
+	if [ -n "$$outside" ]; then \
+		printf 'package-check: the tarball carries entries outside the Cargo.toml `include` allowlist:\n' >&2; \
+		printf '%s\n' "$$outside" | sed 's/^/  /' >&2; \
+		printf 'Ship it on purpose (name it in `include`) or keep it out of the package.\n' >&2; \
+		exit 1; \
+	fi; \
+	printf 'package-check: the tarball is exactly the include allowlist (%s entries; root documents are exactly CHANGELOG.md, README.md, TESTING.md)\n' "$$(printf '%s\n' "$$listing" | wc -l)"

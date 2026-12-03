@@ -12,9 +12,9 @@ categories = ["api-bindings", "database"]
 [dependencies]
 loopctl = { path = "../..", version = "=0.7.0" }
 rusqlite = { version = "0.43", features = ["bundled"] }
-serde_json = "1"
-thiserror = "2"
-tracing = "0.1"
+serde_json = "1.0.143"
+thiserror = "2.0.20"
+tracing = "0.1.43"
 uuid = "1"
 
 [dev-dependencies]
@@ -22,17 +22,5 @@ loopctl = { path = "../..", version = "=0.7.0", features = ["file_memory"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros"] }
 
-[lints.clippy]
-pedantic = { level = "warn", priority = -1 }
-unwrap_used = "deny"
-expect_used = "deny"
-panic = "deny"
-todo = "deny"
-unimplemented = "deny"
-unreachable = "deny"
-arithmetic_side_effects = "deny"
-indexing_slicing = "deny"
-match_same_arms = "deny"
-redundant_clone = "deny"
-clone_on_ref_ptr = "deny"
-let_underscore_must_use = "deny"
+[lints]
+workspace = true

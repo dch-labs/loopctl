@@ -94,11 +94,15 @@ disallows `foo`/`bar`/`baz`/`quux` even in tests.
 
 ## 3. The no-panic policy
 
-The most strictly enforced rule. `Cargo.toml [lints.clippy]` denies
-`unwrap_used`, `expect_used`, `panic` (which covers `todo!` and
-`unreachable!`), `indexing_slicing`, `arithmetic_side_effects`, and more
-— the full deny set is the manifest, and CI's `-D warnings` makes even
-`pedantic` warnings fatal. In practice nothing clippy says is advisory.
+The most strictly enforced rule. `Cargo.toml [workspace.lints.clippy]`
+is the single source of the deny set — `unwrap_used`, `expect_used`,
+`panic` (which covers `todo!` and `unreachable!`), `indexing_slicing`,
+`arithmetic_side_effects`, and more. Every crate inherits that table
+through `[lints] workspace = true` — the root package and each companion
+under `crates/` — so a level is changed once, there, never in a crate's
+own manifest (`crates/vector` is its own workspace root and mirrors the
+table; move a level in both). CI's `-D warnings` makes even `pedantic`
+warnings fatal. In practice nothing clippy says is advisory.
 
 | Instead of | Use |
 |------------|-----|
@@ -242,9 +246,11 @@ Widening the matrix is a deliberate act: add the job, then the rule.
 `make ci` **is** the pipeline — the target and its prerequisites in the
 Makefile are the contract; print the live list with `make -n ci` and
 trust no count kept in prose. The legs cover: fmt; `package-check` (the
-tarball ships no crate-root document beyond `CHANGELOG.md`,
-`README.md`, `TESTING.md` — untracked-but-not-ignored files *do* ship
-unless excluded); check on all/default/no-default feature sets (the
+tarball is an allowlist — `Cargo.toml` `[package] include` names
+`src/**` and exactly `README.md`, `LICENSE`, `CHANGELOG.md`, `TESTING.md`;
+nothing else ships, not the `Makefile`, a dotfile, `.github/**`, or an
+untracked directory, and the leg fails on any entry outside the allowlist
+or any dot-prefixed entry); check on all/default/no-default feature sets (the
 stripped build is its own contract: a helper that serves only a
 feature-gated call site is dead code under no-features); clippy across
 targets, features, and every companion crate; tests (default,
@@ -252,10 +258,14 @@ all-features, doctests, companions); docs under `-D warnings`; every
 example binary; the minimal-feature probes (`redaction-minimal`,
 `search_tools-minimal`, `digest-canonical`, `derive-consumer`) that see
 feature-graph shapes all-features runs cannot; the darwin/windows
-cross-compile legs; and the vector/client companion checks.
+cross-compile legs; and the vector/client companion checks. The GitHub
+`security` job (`cargo deny --all-features check advisories`, so every
+feature's optional dependencies are in the graph; `deny.toml` is the policy)
+runs beside `make ci`, not inside it.
 
 Deliberately **not** in `ci`: `make conformance` (provider contract over
-recorded cassettes), `make doc-census`, and the live `e2e` gates.
+recorded cassettes), `make doc-census`, `make floors` (nightly, the
+`Dependency floors` workflow), and the live `e2e` gates.
 
 Conventions: one canonical `#[cfg(test)] mod tests` per file — no
 provenance modules; mocks from the `testing` feature; no network or real
@@ -283,7 +293,8 @@ companion crate together with their exact `=X.Y.Z` core pins** (the pins
 are exact; skipping them leaves companions unresolvable) → README table
 if flags changed → docs/examples for new public API → migration notes →
 MSRV reviewed → cassettes re-recorded (every minor at minimum) →
-`cargo package --list` holds nothing internal-only. Cadence: 3–4
+`make package-check` green (the tarball is exactly the allowlist).
+Cadence: 3–4
 releases a year; a red CI holds the release; patches ship for critical
 fixes.
 
@@ -296,6 +307,13 @@ code uses `optional = true` deps enabled by the flag (`providers =
 `tokio-util`, `serde_repr`. Caret requirements; tokio pinned to a
 specific minimum; `*` never. Proc macros live in `loopctl-derive`, not
 core. Core with no features compiles on core deps alone.
+
+The floors are proven, not asserted: `make floors` (nightly, the
+`Dependency floors` workflow — not in `ci`) rewrites every direct
+dependency to its minimum version in a temporary copy of the workspace
+and checks the copy, so a floor that no longer builds fails there rather
+than downstream. Raising a floor is a manifest change with a changelog
+entry; the script only proves what the manifest already claims.
 
 ## 12. Git
 
@@ -363,6 +381,7 @@ make ci              # the full gate — the target is the contract
 make -n ci           # print the live leg list; trust no prose count
 make test            # default, all-features, doctests, companions
 make lint            # auto-format (does not check)
+make floors          # every direct dependency at its minimum, in a temp copy (nightly)
 make doc-census      # doctest census: runnable fences + reasoned ignores
 make conformance     # provider contract over cassettes (not in ci)
 make e2e             # live gates (opt-in, never in ci)
@@ -376,4 +395,4 @@ cargo clippy --features hooks -- -D warnings
 Where it quotes something another file defines — a version, an MSRV, a
 lint level, a feature list, the CI leg list — **that file wins**: this
 one is prose, and prose drifts. It is committed to the repository and
-kept out of the published tarball via `Cargo.toml`'s `exclude`.*
+kept out of the published tarball by `Cargo.toml`'s `include` allowlist.*

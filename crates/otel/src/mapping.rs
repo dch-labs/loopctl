@@ -159,8 +159,6 @@ pub type SpanName = Cow<'static, str>;
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::missing_panics_doc)]
-
     use super::*;
 
     #[test]

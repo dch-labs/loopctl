@@ -619,8 +619,6 @@ impl Layer<Registry> for OtelTracingLayer {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::missing_panics_doc, clippy::expect_used)]
-
     use super::*;
 
     /// The stamp's attributes as `(key, debug-value)` pairs, for comparing
@@ -632,10 +630,6 @@ mod tests {
             .collect()
     }
 
-    /// A snapshot past the stamp bound keeps its diagnostics and loses
-    /// only series attributes — the SDK's 128-attribute span budget is
-    /// shared with the run rollup and the engine's own fields, which an
-    /// unbounded stamp would silently push off the span.
     #[test]
     fn registry_stamping_is_bounded_and_keeps_diagnostics() {
         let series = (0..200_u32).map(|index| {

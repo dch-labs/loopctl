@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ## [Unreleased]
 
+### Added
+
+- **`tracing_spans::{set_prompt_capture, prompt_capture}` — a host switch that keeps the assembled prompt off the turn span** — a host that exports `loopctl::engine` at `DEBUG` for the span tree and must not send the prompt calls `set_prompt_capture(false)` once before its first run, and the turn span then records no `query` while every other field and span is unchanged; `prompt_capture()` reads the switch back for a host's self-check. The switch defaults to on, so an existing program's exported spans do not change. `loopctl_otel::active_meter` is now public, handing back a clone of the pipeline's `Meter` (`None` without a pipeline) so a host can export its own series beside loopctl's, through the same pipeline and shutdown.
+
 ### Changed
 
 - **The clippy deny set lives in one table — `Cargo.toml [workspace.lints.clippy]`, inherited by every crate** — the twelve denies (`unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `unreachable`, `arithmetic_side_effects`, `indexing_slicing`, `match_same_arms`, `redundant_clone`, `clone_on_ref_ptr`, `let_underscore_must_use`) and `pedantic` moved from the root package's `[lints.clippy]` to the workspace table, and the root package and every companion crate (`loopctl-derive`, `loopctl-sqlite`, `loopctl-hnsw`, `loopctl-client`, `loopctl-otel`, `loopctl-langfuse`, `loopctl-vector`) now take them through `[lints] workspace = true` instead of a hand-copied table. `loopctl-derive` enforced only eight of the twelve; it now enforces the same twelve as the core crate. No public API or behaviour change.

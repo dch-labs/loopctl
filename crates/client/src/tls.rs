@@ -52,7 +52,7 @@ pub(crate) async fn connect(
         Some(path) => Some(read_pem_file(path, "the client identity").await?),
         None => None,
     };
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = rustls::RootCertStore::empty();
     match ca_bytes.as_deref() {
         Some(pem) => load_ca(pem, &mut roots)?,

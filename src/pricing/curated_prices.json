@@ -635,8 +635,9 @@
       "output_per_mtok": 0.95
     },
     "deepseek-r1-0528": {
+      "cache_read_per_mtok": 0.35,
       "input_per_mtok": 0.5,
-      "output_per_mtok": 2.18
+      "output_per_mtok": 2.15
     },
     "deepseek-r1t2-chimera": {
       "cache_read_per_mtok": 0.02,
@@ -672,7 +673,7 @@
     "deepseek-v4-1-flash": {
       "cache_read_per_mtok": 0.018,
       "input_per_mtok": 0.051,
-      "output_per_mtok": 0.567
+      "output_per_mtok": 0.48
     },
     "deepseek-v4-1-flash-1017": {
       "cache_read_per_mtok": 0.001,
@@ -685,9 +686,9 @@
       "output_per_mtok": 0.18
     },
     "deepseek-v4-flash-0731": {
-      "cache_read_per_mtok": 0.035,
-      "input_per_mtok": 0.0456,
-      "output_per_mtok": 0.27
+      "cache_read_per_mtok": 0.125,
+      "input_per_mtok": 0.13,
+      "output_per_mtok": 0.23
     },
     "deepseek-v4-flash-vision-exp": {
       "cache_read_per_mtok": 0.00686,
@@ -696,18 +697,18 @@
     },
     "deepseek-v4-pro": {
       "cache_read_per_mtok": 0.2,
-      "input_per_mtok": 0.79613,
-      "output_per_mtok": 1.5722
+      "input_per_mtok": 0.888188,
+      "output_per_mtok": 1.5082
     },
     "deepseek-v4-pro-0813": {
-      "cache_read_per_mtok": 0.097,
-      "input_per_mtok": 0.111,
+      "cache_read_per_mtok": 0.274,
+      "input_per_mtok": 0.275,
       "output_per_mtok": 4.3
     },
     "deepseek-v4.1-flash": {
       "cache_read_per_mtok": 0.018,
       "input_per_mtok": 0.051,
-      "output_per_mtok": 0.567
+      "output_per_mtok": 0.48
     },
     "deepseek-v4.1-flash-1017": {
       "cache_read_per_mtok": 0.001,
@@ -733,8 +734,9 @@
       "output_per_mtok": 0.95
     },
     "deepseek/deepseek-r1-0528": {
+      "cache_read_per_mtok": 0.35,
       "input_per_mtok": 0.5,
-      "output_per_mtok": 2.18
+      "output_per_mtok": 2.15
     },
     "deepseek/deepseek-v3-1-terminus": {
       "input_per_mtok": 0.27,
@@ -765,7 +767,7 @@
     "deepseek/deepseek-v4-1-flash": {
       "cache_read_per_mtok": 0.018,
       "input_per_mtok": 0.051,
-      "output_per_mtok": 0.567
+      "output_per_mtok": 0.48
     },
     "deepseek/deepseek-v4-1-flash-1017": {
       "cache_read_per_mtok": 0.001,
@@ -778,9 +780,9 @@
       "output_per_mtok": 0.18
     },
     "deepseek/deepseek-v4-flash-0731": {
-      "cache_read_per_mtok": 0.035,
-      "input_per_mtok": 0.0456,
-      "output_per_mtok": 0.27
+      "cache_read_per_mtok": 0.125,
+      "input_per_mtok": 0.13,
+      "output_per_mtok": 0.23
     },
     "deepseek/deepseek-v4-flash-vision-exp": {
       "cache_read_per_mtok": 0.00686,
@@ -789,18 +791,18 @@
     },
     "deepseek/deepseek-v4-pro": {
       "cache_read_per_mtok": 0.2,
-      "input_per_mtok": 0.79613,
-      "output_per_mtok": 1.5722
+      "input_per_mtok": 0.888188,
+      "output_per_mtok": 1.5082
     },
     "deepseek/deepseek-v4-pro-0813": {
-      "cache_read_per_mtok": 0.097,
-      "input_per_mtok": 0.111,
+      "cache_read_per_mtok": 0.274,
+      "input_per_mtok": 0.275,
       "output_per_mtok": 4.3
     },
     "deepseek/deepseek-v4.1-flash": {
       "cache_read_per_mtok": 0.018,
       "input_per_mtok": 0.051,
-      "output_per_mtok": 0.567
+      "output_per_mtok": 0.48
     },
     "deepseek/deepseek-v4.1-flash-1017": {
       "cache_read_per_mtok": 0.001,
@@ -1216,13 +1218,13 @@
     },
     "glm-5-3": {
       "cache_read_per_mtok": 0.0689,
-      "input_per_mtok": 0.0699,
+      "input_per_mtok": 0.0697,
       "output_per_mtok": 1.4
     },
     "glm-5-3-flash": {
       "cache_read_per_mtok": 0.03,
-      "input_per_mtok": 0.0356,
-      "output_per_mtok": 0.0815
+      "input_per_mtok": 0.15,
+      "output_per_mtok": 0.5
     },
     "glm-5-3-flashx": {
       "cache_read_per_mtok": 0.075,
@@ -1238,6 +1240,11 @@
       "cache_read_per_mtok": 0.336,
       "input_per_mtok": 1.68,
       "output_per_mtok": 5.28
+    },
+    "glm-5-4": {
+      "cache_read_per_mtok": 0.26,
+      "input_per_mtok": 1.4,
+      "output_per_mtok": 4.4
     },
     "glm-5-turbo": {
       "cache_read_per_mtok": 0.24,
@@ -1256,13 +1263,13 @@
     },
     "glm-5.3": {
       "cache_read_per_mtok": 0.0689,
-      "input_per_mtok": 0.0699,
+      "input_per_mtok": 0.0697,
       "output_per_mtok": 1.4
     },
     "glm-5.3-flash": {
       "cache_read_per_mtok": 0.03,
-      "input_per_mtok": 0.0356,
-      "output_per_mtok": 0.0815
+      "input_per_mtok": 0.15,
+      "output_per_mtok": 0.5
     },
     "glm-5.3-flashx": {
       "cache_read_per_mtok": 0.075,
@@ -1278,6 +1285,11 @@
       "cache_read_per_mtok": 0.336,
       "input_per_mtok": 1.68,
       "output_per_mtok": 5.28
+    },
+    "glm-5.4": {
+      "cache_read_per_mtok": 0.26,
+      "input_per_mtok": 1.4,
+      "output_per_mtok": 4.4
     },
     "glm-5v-turbo": {
       "cache_read_per_mtok": 0.24,
@@ -2019,9 +2031,9 @@
       "output_per_mtok": 30
     },
     "gpt-oss-120b": {
-      "cache_read_per_mtok": 0.05,
-      "input_per_mtok": 0.05,
-      "output_per_mtok": 0.25
+      "cache_read_per_mtok": 0.03,
+      "input_per_mtok": 0.03,
+      "output_per_mtok": 0.187
     },
     "gpt-oss-20b": {
       "cache_read_per_mtok": 0.09,
@@ -2130,9 +2142,9 @@
       "output_per_mtok": 0.295
     },
     "hy3": {
-      "cache_read_per_mtok": 0.020625,
-      "input_per_mtok": 0.0825,
-      "output_per_mtok": 0.33
+      "cache_read_per_mtok": 0.033,
+      "input_per_mtok": 0.132,
+      "output_per_mtok": 0.528
     },
     "hy4": {
       "cache_read_per_mtok": 0.021,
@@ -2145,9 +2157,9 @@
       "output_per_mtok": 0.281
     },
     "hy4-preview": {
-      "cache_read_per_mtok": 0.0378,
-      "input_per_mtok": 0.7506,
-      "output_per_mtok": 2.2509
+      "cache_read_per_mtok": 0.042,
+      "input_per_mtok": 0.834,
+      "output_per_mtok": 2.501
     },
     "ibm-granite/granite-4-2-8b": {
       "cache_read_per_mtok": 0.015,
@@ -2179,11 +2191,6 @@
       "input_per_mtok": 0.5,
       "output_per_mtok": 1
     },
-    "inclusionai/ling-3-2-flash": {
-      "cache_read_per_mtok": 0.06,
-      "input_per_mtok": 0.3,
-      "output_per_mtok": 0.9
-    },
     "inclusionai/ling-3.0-flash": {
       "cache_read_per_mtok": 0.0042,
       "input_per_mtok": 0.021,
@@ -2203,11 +2210,6 @@
       "cache_read_per_mtok": 0.05,
       "input_per_mtok": 0.5,
       "output_per_mtok": 1
-    },
-    "inclusionai/ling-3.2-flash": {
-      "cache_read_per_mtok": 0.06,
-      "input_per_mtok": 0.3,
-      "output_per_mtok": 0.9
     },
     "inclusionai/lingsante-3-1-air-vl": {
       "cache_read_per_mtok": 0.012,
@@ -2249,13 +2251,10 @@
       "input_per_mtok": 0.45,
       "output_per_mtok": 1.2
     },
-    "kimi-k2-0905": {
-      "input_per_mtok": 0.6,
-      "output_per_mtok": 2.5
-    },
     "kimi-k2-5": {
-      "input_per_mtok": 0.6,
-      "output_per_mtok": 3
+      "cache_read_per_mtok": 0.15,
+      "input_per_mtok": 0.5,
+      "output_per_mtok": 2.5
     },
     "kimi-k2-6": {
       "cache_read_per_mtok": 0.15,
@@ -2268,8 +2267,9 @@
       "output_per_mtok": 3.5
     },
     "kimi-k2.5": {
-      "input_per_mtok": 0.6,
-      "output_per_mtok": 3
+      "cache_read_per_mtok": 0.15,
+      "input_per_mtok": 0.5,
+      "output_per_mtok": 2.5
     },
     "kimi-k2.6": {
       "cache_read_per_mtok": 0.15,
@@ -2350,11 +2350,6 @@
       "input_per_mtok": 0.5,
       "output_per_mtok": 1
     },
-    "ling-3-2-flash": {
-      "cache_read_per_mtok": 0.06,
-      "input_per_mtok": 0.3,
-      "output_per_mtok": 0.9
-    },
     "ling-3.0-flash": {
       "cache_read_per_mtok": 0.0042,
       "input_per_mtok": 0.021,
@@ -2374,11 +2369,6 @@
       "cache_read_per_mtok": 0.05,
       "input_per_mtok": 0.5,
       "output_per_mtok": 1
-    },
-    "ling-3.2-flash": {
-      "cache_read_per_mtok": 0.06,
-      "input_per_mtok": 0.3,
-      "output_per_mtok": 0.9
     },
     "lingsante-3-1-air-vl": {
       "cache_read_per_mtok": 0.012,
@@ -2520,14 +2510,13 @@
     },
     "meta/muse-ember": {
       "cache_read_per_mtok": 0.004,
-      "cache_write_per_mtok": 0.125,
       "input_per_mtok": 0.1,
       "output_per_mtok": 0.5
     },
     "meta/muse-glimmer-30b": {
-      "cache_read_per_mtok": 0.04,
-      "input_per_mtok": 0.3,
-      "output_per_mtok": 1.2
+      "cache_read_per_mtok": 0.03,
+      "input_per_mtok": 0.25,
+      "output_per_mtok": 1.1
     },
     "meta/muse-spark-1-1": {
       "cache_read_per_mtok": 0.15,
@@ -2609,9 +2598,9 @@
       "output_per_mtok": 0.28
     },
     "mimo-v2-6-flash-mopd": {
-      "cache_read_per_mtok": 0.05,
-      "input_per_mtok": 0.5,
-      "output_per_mtok": 1
+      "cache_read_per_mtok": 0.025,
+      "input_per_mtok": 0.25,
+      "output_per_mtok": 0.5
     },
     "mimo-v2-6-pro": {
       "cache_read_per_mtok": 0.0036,
@@ -2629,9 +2618,9 @@
       "output_per_mtok": 0.28
     },
     "mimo-v2.6-flash-mopd": {
-      "cache_read_per_mtok": 0.05,
-      "input_per_mtok": 0.5,
-      "output_per_mtok": 1
+      "cache_read_per_mtok": 0.025,
+      "input_per_mtok": 0.25,
+      "output_per_mtok": 0.5
     },
     "mimo-v2.6-pro": {
       "cache_read_per_mtok": 0.0036,
@@ -2667,14 +2656,14 @@
       "output_per_mtok": 1.2
     },
     "minimax-m3-1-flash": {
-      "cache_read_per_mtok": 0.0075,
-      "input_per_mtok": 0.075,
-      "output_per_mtok": 0.3
+      "cache_read_per_mtok": 0.015,
+      "input_per_mtok": 0.15,
+      "output_per_mtok": 0.6
     },
     "minimax-m3.1-flash": {
-      "cache_read_per_mtok": 0.0075,
-      "input_per_mtok": 0.075,
-      "output_per_mtok": 0.3
+      "cache_read_per_mtok": 0.015,
+      "input_per_mtok": 0.15,
+      "output_per_mtok": 0.6
     },
     "minimax/minimax-m2-5": {
       "cache_read_per_mtok": 0.06,
@@ -2700,14 +2689,14 @@
       "output_per_mtok": 1.2
     },
     "minimax/minimax-m3-1-flash": {
-      "cache_read_per_mtok": 0.0075,
-      "input_per_mtok": 0.075,
-      "output_per_mtok": 0.3
+      "cache_read_per_mtok": 0.015,
+      "input_per_mtok": 0.15,
+      "output_per_mtok": 0.6
     },
     "minimax/minimax-m3.1-flash": {
-      "cache_read_per_mtok": 0.0075,
-      "input_per_mtok": 0.075,
-      "output_per_mtok": 0.3
+      "cache_read_per_mtok": 0.015,
+      "input_per_mtok": 0.15,
+      "output_per_mtok": 0.6
     },
     "ministral-14b-2512": {
       "cache_read_per_mtok": 0.02,
@@ -2884,13 +2873,10 @@
       "input_per_mtok": 2,
       "output_per_mtok": 6
     },
-    "moonshotai/kimi-k2-0905": {
-      "input_per_mtok": 0.6,
-      "output_per_mtok": 2.5
-    },
     "moonshotai/kimi-k2-5": {
-      "input_per_mtok": 0.6,
-      "output_per_mtok": 3
+      "cache_read_per_mtok": 0.15,
+      "input_per_mtok": 0.5,
+      "output_per_mtok": 2.5
     },
     "moonshotai/kimi-k2-6": {
       "cache_read_per_mtok": 0.15,
@@ -2903,8 +2889,9 @@
       "output_per_mtok": 3.5
     },
     "moonshotai/kimi-k2.5": {
-      "input_per_mtok": 0.6,
-      "output_per_mtok": 3
+      "cache_read_per_mtok": 0.15,
+      "input_per_mtok": 0.5,
+      "output_per_mtok": 2.5
     },
     "moonshotai/kimi-k2.6": {
       "cache_read_per_mtok": 0.15,
@@ -2959,14 +2946,13 @@
     },
     "muse-ember": {
       "cache_read_per_mtok": 0.004,
-      "cache_write_per_mtok": 0.125,
       "input_per_mtok": 0.1,
       "output_per_mtok": 0.5
     },
     "muse-glimmer-30b": {
-      "cache_read_per_mtok": 0.04,
-      "input_per_mtok": 0.3,
-      "output_per_mtok": 1.2
+      "cache_read_per_mtok": 0.03,
+      "input_per_mtok": 0.25,
+      "output_per_mtok": 1.1
     },
     "muse-spark-1-1": {
       "cache_read_per_mtok": 0.15,
@@ -3034,9 +3020,9 @@
       "output_per_mtok": 0.5
     },
     "nemotron-3-5-lightning": {
-      "cache_read_per_mtok": 0.04,
-      "input_per_mtok": 0.07,
-      "output_per_mtok": 0.2
+      "cache_read_per_mtok": 0.01,
+      "input_per_mtok": 0.05,
+      "output_per_mtok": 0.16
     },
     "nemotron-3-5-super-vl": {
       "cache_read_per_mtok": 0.02,
@@ -3058,9 +3044,9 @@
       "output_per_mtok": 2.15
     },
     "nemotron-3.5-lightning": {
-      "cache_read_per_mtok": 0.04,
-      "input_per_mtok": 0.07,
-      "output_per_mtok": 0.2
+      "cache_read_per_mtok": 0.01,
+      "input_per_mtok": 0.05,
+      "output_per_mtok": 0.16
     },
     "nemotron-3.5-super-vl": {
       "cache_read_per_mtok": 0.02,
@@ -3094,9 +3080,9 @@
       "output_per_mtok": 3.2
     },
     "nvidia/nemotron-3-5-lightning": {
-      "cache_read_per_mtok": 0.04,
-      "input_per_mtok": 0.07,
-      "output_per_mtok": 0.2
+      "cache_read_per_mtok": 0.01,
+      "input_per_mtok": 0.05,
+      "output_per_mtok": 0.16
     },
     "nvidia/nemotron-3-5-super-vl": {
       "cache_read_per_mtok": 0.02,
@@ -3118,9 +3104,9 @@
       "output_per_mtok": 2.15
     },
     "nvidia/nemotron-3.5-lightning": {
-      "cache_read_per_mtok": 0.04,
-      "input_per_mtok": 0.07,
-      "output_per_mtok": 0.2
+      "cache_read_per_mtok": 0.01,
+      "input_per_mtok": 0.05,
+      "output_per_mtok": 0.16
     },
     "nvidia/nemotron-3.5-super-vl": {
       "cache_read_per_mtok": 0.02,
@@ -3611,9 +3597,9 @@
       "output_per_mtok": 30
     },
     "openai/gpt-oss-120b": {
-      "cache_read_per_mtok": 0.05,
-      "input_per_mtok": 0.05,
-      "output_per_mtok": 0.25
+      "cache_read_per_mtok": 0.03,
+      "input_per_mtok": 0.03,
+      "output_per_mtok": 0.187
     },
     "openai/gpt-oss-20b": {
       "cache_read_per_mtok": 0.09,
@@ -3823,13 +3809,14 @@
       "output_per_mtok": 1.8
     },
     "qwen/qwen3-6-27b": {
-      "input_per_mtok": 0.32,
-      "output_per_mtok": 3.2
+      "cache_read_per_mtok": 0.025,
+      "input_per_mtok": 0.25,
+      "output_per_mtok": 2
     },
     "qwen/qwen3-6-35b-a3b": {
-      "cache_read_per_mtok": 0.035,
-      "input_per_mtok": 0.1,
-      "output_per_mtok": 0.89
+      "cache_read_per_mtok": 0.105,
+      "input_per_mtok": 0.117,
+      "output_per_mtok": 0.875
     },
     "qwen/qwen3-6-flash": {
       "cache_write_per_mtok": 0.234375,
@@ -3965,13 +3952,14 @@
       "output_per_mtok": 1.8
     },
     "qwen/qwen3.6-27b": {
-      "input_per_mtok": 0.32,
-      "output_per_mtok": 3.2
+      "cache_read_per_mtok": 0.025,
+      "input_per_mtok": 0.25,
+      "output_per_mtok": 2
     },
     "qwen/qwen3.6-35b-a3b": {
-      "cache_read_per_mtok": 0.035,
-      "input_per_mtok": 0.1,
-      "output_per_mtok": 0.89
+      "cache_read_per_mtok": 0.105,
+      "input_per_mtok": 0.117,
+      "output_per_mtok": 0.875
     },
     "qwen/qwen3.6-flash": {
       "cache_write_per_mtok": 0.234375,
@@ -4106,13 +4094,14 @@
       "output_per_mtok": 1.8
     },
     "qwen3-6-27b": {
-      "input_per_mtok": 0.32,
-      "output_per_mtok": 3.2
+      "cache_read_per_mtok": 0.025,
+      "input_per_mtok": 0.25,
+      "output_per_mtok": 2
     },
     "qwen3-6-35b-a3b": {
-      "cache_read_per_mtok": 0.035,
-      "input_per_mtok": 0.1,
-      "output_per_mtok": 0.89
+      "cache_read_per_mtok": 0.105,
+      "input_per_mtok": 0.117,
+      "output_per_mtok": 0.875
     },
     "qwen3-6-flash": {
       "cache_write_per_mtok": 0.234375,
@@ -4248,13 +4237,14 @@
       "output_per_mtok": 1.8
     },
     "qwen3.6-27b": {
-      "input_per_mtok": 0.32,
-      "output_per_mtok": 3.2
+      "cache_read_per_mtok": 0.025,
+      "input_per_mtok": 0.25,
+      "output_per_mtok": 2
     },
     "qwen3.6-35b-a3b": {
-      "cache_read_per_mtok": 0.035,
-      "input_per_mtok": 0.1,
-      "output_per_mtok": 0.89
+      "cache_read_per_mtok": 0.105,
+      "input_per_mtok": 0.117,
+      "output_per_mtok": 0.875
     },
     "qwen3.6-flash": {
       "cache_write_per_mtok": 0.234375,
@@ -4543,9 +4533,9 @@
       "output_per_mtok": 0.295
     },
     "tencent/hy3": {
-      "cache_read_per_mtok": 0.020625,
-      "input_per_mtok": 0.0825,
-      "output_per_mtok": 0.33
+      "cache_read_per_mtok": 0.033,
+      "input_per_mtok": 0.132,
+      "output_per_mtok": 0.528
     },
     "tencent/hy4": {
       "cache_read_per_mtok": 0.021,
@@ -4558,9 +4548,9 @@
       "output_per_mtok": 0.281
     },
     "tencent/hy4-preview": {
-      "cache_read_per_mtok": 0.0378,
-      "input_per_mtok": 0.7506,
-      "output_per_mtok": 2.2509
+      "cache_read_per_mtok": 0.042,
+      "input_per_mtok": 0.834,
+      "output_per_mtok": 2.501
     },
     "ternary-bonsai-2-27b": {
       "cache_read_per_mtok": 0.0375,
@@ -4735,9 +4725,9 @@
       "output_per_mtok": 0.28
     },
     "xiaomi/mimo-v2-6-flash-mopd": {
-      "cache_read_per_mtok": 0.05,
-      "input_per_mtok": 0.5,
-      "output_per_mtok": 1
+      "cache_read_per_mtok": 0.025,
+      "input_per_mtok": 0.25,
+      "output_per_mtok": 0.5
     },
     "xiaomi/mimo-v2-6-pro": {
       "cache_read_per_mtok": 0.0036,
@@ -4755,9 +4745,9 @@
       "output_per_mtok": 0.28
     },
     "xiaomi/mimo-v2.6-flash-mopd": {
-      "cache_read_per_mtok": 0.05,
-      "input_per_mtok": 0.5,
-      "output_per_mtok": 1
+      "cache_read_per_mtok": 0.025,
+      "input_per_mtok": 0.25,
+      "output_per_mtok": 0.5
     },
     "xiaomi/mimo-v2.6-pro": {
       "cache_read_per_mtok": 0.0036,
@@ -4854,13 +4844,13 @@
     },
     "z-ai/glm-5-3": {
       "cache_read_per_mtok": 0.0689,
-      "input_per_mtok": 0.0699,
+      "input_per_mtok": 0.0697,
       "output_per_mtok": 1.4
     },
     "z-ai/glm-5-3-flash": {
       "cache_read_per_mtok": 0.03,
-      "input_per_mtok": 0.0356,
-      "output_per_mtok": 0.0815
+      "input_per_mtok": 0.15,
+      "output_per_mtok": 0.5
     },
     "z-ai/glm-5-3-flashx": {
       "cache_read_per_mtok": 0.075,
@@ -4876,6 +4866,11 @@
       "cache_read_per_mtok": 0.336,
       "input_per_mtok": 1.68,
       "output_per_mtok": 5.28
+    },
+    "z-ai/glm-5-4": {
+      "cache_read_per_mtok": 0.26,
+      "input_per_mtok": 1.4,
+      "output_per_mtok": 4.4
     },
     "z-ai/glm-5-turbo": {
       "cache_read_per_mtok": 0.24,
@@ -4894,13 +4889,13 @@
     },
     "z-ai/glm-5.3": {
       "cache_read_per_mtok": 0.0689,
-      "input_per_mtok": 0.0699,
+      "input_per_mtok": 0.0697,
       "output_per_mtok": 1.4
     },
     "z-ai/glm-5.3-flash": {
       "cache_read_per_mtok": 0.03,
-      "input_per_mtok": 0.0356,
-      "output_per_mtok": 0.0815
+      "input_per_mtok": 0.15,
+      "output_per_mtok": 0.5
     },
     "z-ai/glm-5.3-flashx": {
       "cache_read_per_mtok": 0.075,
@@ -4917,12 +4912,17 @@
       "input_per_mtok": 1.68,
       "output_per_mtok": 5.28
     },
+    "z-ai/glm-5.4": {
+      "cache_read_per_mtok": 0.26,
+      "input_per_mtok": 1.4,
+      "output_per_mtok": 4.4
+    },
     "z-ai/glm-5v-turbo": {
       "cache_read_per_mtok": 0.24,
       "input_per_mtok": 1.2,
       "output_per_mtok": 4
     }
   },
-  "pricing_updated": "2026-12-01",
-  "table_version": "openrouter-2026-12-01"
+  "pricing_updated": "2026-12-03",
+  "table_version": "openrouter-2026-12-03"
 }

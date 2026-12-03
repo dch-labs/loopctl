@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 - **The clippy deny set lives in one table — `Cargo.toml [workspace.lints.clippy]`, inherited by every crate** — the twelve denies (`unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `unreachable`, `arithmetic_side_effects`, `indexing_slicing`, `match_same_arms`, `redundant_clone`, `clone_on_ref_ptr`, `let_underscore_must_use`) and `pedantic` moved from the root package's `[lints.clippy]` to the workspace table, and the root package and every companion crate (`loopctl-derive`, `loopctl-sqlite`, `loopctl-hnsw`, `loopctl-client`, `loopctl-otel`, `loopctl-langfuse`, `loopctl-vector`) now take them through `[lints] workspace = true` instead of a hand-copied table. `loopctl-derive` enforced only eight of the twelve; it now enforces the same twelve as the core crate. No public API or behaviour change.
 
+- **The published tarball is an allowlist** — `Cargo.toml` `[package] include` names exactly `src/**`, `README.md`, `LICENSE`, `CHANGELOG.md`, and `TESTING.md`, so the repository tooling `cargo package` used to sweep up (`Makefile`, `.clippy.toml`, `.gitignore`, `.github/**`, anything dropped into an untracked directory) no longer ships, and neither do `examples/` and `tests/` — they live in the repository. `make package-check` now fails on any entry outside the allowlist or any dot-prefixed entry.
+
 ## [0.7.0] - 2026-11-28
 
 ### Added

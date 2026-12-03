@@ -217,14 +217,12 @@ client-check:
 	cargo test -p loopctl-client
 	cargo test -p loopctl-client --features tls
 
-# The published tarball is a shipped artifact, so the no-internal-metadata rule
-# applies to it. Cargo packs tracked files *plus* untracked-but-not-ignored
-# ones, so "it is not committed" keeps nothing out of a release — only a real
-# ignore rule or Cargo.toml `exclude` does. Fails on any crate-root document
-# that is not part of the crate, and on the listing itself failing: a gate that
-# printed its verdict on an empty listing would verify nothing and stay green.
-# The message claims the set is *exactly* three documents, so both directions
-# are checked — no stray root documents, and each expected one present.
+# The tarball is a shipped artifact, so the no-internal-metadata rule applies
+# to it. Cargo.toml's `[package] include` is the allowlist: this leg fails on
+# any entry outside it, any dot-prefixed entry, and any crate-root document
+# beyond CHANGELOG.md, README.md, TESTING.md — Cargo's own generated entries
+# (Cargo.toml, Cargo.toml.orig, Cargo.lock, .cargo_vcs_info.json) excepted —
+# and on a failed or empty listing, which would verify nothing and stay green.
 package-check:
 	@listing=$$(cargo package --list --allow-dirty --no-verify 2>/dev/null) || { \
 		printf 'package-check: cargo package --list failed, so the tarball was never listed\n' >&2; \
@@ -234,7 +232,7 @@ package-check:
 	if [ -n "$$stray" ]; then \
 		printf 'package-check: the tarball carries crate-root documents that are not part of the crate:\n' >&2; \
 		printf '%s\n' "$$stray" | sed 's/^/  /' >&2; \
-		printf 'Move them out of the crate root, or add them to Cargo.toml `exclude` — untracked is not excluded.\n' >&2; \
+		printf 'Move them out of the crate root, or out of the Cargo.toml `include` allowlist.\n' >&2; \
 		exit 1; \
 	fi; \
 	missing=""; \
@@ -245,4 +243,31 @@ package-check:
 		printf 'package-check: the tarball is missing crate-root documents it ships with:%s\n' "$$missing" >&2; \
 		exit 1; \
 	fi; \
-	printf 'package-check: tarball root documents are exactly CHANGELOG.md, README.md, TESTING.md\n'
+	[ -n "$$listing" ] || { printf 'package-check: the tarball listing is empty\n' >&2; exit 1; }; \
+	dotted=$$(printf '%s\n' "$$listing" | grep -E '(^|/)\.' | grep -vxF '.cargo_vcs_info.json' || true); \
+	if [ -n "$$dotted" ]; then \
+		printf 'package-check: dot-prefixed entries ship in the tarball:\n' >&2; \
+		printf '%s\n' "$$dotted" | sed 's/^/  /' >&2; \
+		printf 'Nothing in the allowlist may name a dotfile or a dot-directory.\n' >&2; \
+		exit 1; \
+	fi; \
+	allow=$$(sed -n '/^include = \[$$/,/^\]$$/p' Cargo.toml | sed -n 's/^[[:space:]]*"\(.*\)",*$$/\1/p'); \
+	[ -n "$$allow" ] || { printf 'package-check: Cargo.toml [package] declares no include allowlist\n' >&2; exit 1; }; \
+	outside=$$(printf '%s\n' "$$listing" | while IFS= read -r entry; do \
+		case "$$entry" in Cargo.toml|Cargo.toml.orig|Cargo.lock|.cargo_vcs_info.json) continue;; esac; \
+		ok=0; \
+		for pattern in $$allow; do \
+			case "$$pattern" in \
+				/*/**) dir=$${pattern#/}; dir=$${dir%%/"**"}/; case "$$entry" in "$$dir"*) ok=1;; esac;; \
+				/*) [ "$$entry" = "$${pattern#/}" ] && ok=1;; \
+			esac; \
+		done; \
+		[ $$ok -eq 1 ] || printf '%s\n' "$$entry"; \
+	done); \
+	if [ -n "$$outside" ]; then \
+		printf 'package-check: the tarball carries entries outside the Cargo.toml `include` allowlist:\n' >&2; \
+		printf '%s\n' "$$outside" | sed 's/^/  /' >&2; \
+		printf 'Ship it on purpose (name it in `include`) or keep it out of the package.\n' >&2; \
+		exit 1; \
+	fi; \
+	printf 'package-check: the tarball is exactly the include allowlist (%s entries; root documents are exactly CHANGELOG.md, README.md, TESTING.md)\n' "$$(printf '%s\n' "$$listing" | wc -l)"

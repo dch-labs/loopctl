@@ -246,9 +246,11 @@ Widening the matrix is a deliberate act: add the job, then the rule.
 `make ci` **is** the pipeline — the target and its prerequisites in the
 Makefile are the contract; print the live list with `make -n ci` and
 trust no count kept in prose. The legs cover: fmt; `package-check` (the
-tarball ships no crate-root document beyond `CHANGELOG.md`,
-`README.md`, `TESTING.md` — untracked-but-not-ignored files *do* ship
-unless excluded); check on all/default/no-default feature sets (the
+tarball is an allowlist — `Cargo.toml` `[package] include` names
+`src/**` and exactly `README.md`, `LICENSE`, `CHANGELOG.md`, `TESTING.md`;
+nothing else ships, not the `Makefile`, a dotfile, `.github/**`, or an
+untracked directory, and the leg fails on any entry outside the allowlist
+or any dot-prefixed entry); check on all/default/no-default feature sets (the
 stripped build is its own contract: a helper that serves only a
 feature-gated call site is dead code under no-features); clippy across
 targets, features, and every companion crate; tests (default,
@@ -287,7 +289,8 @@ companion crate together with their exact `=X.Y.Z` core pins** (the pins
 are exact; skipping them leaves companions unresolvable) → README table
 if flags changed → docs/examples for new public API → migration notes →
 MSRV reviewed → cassettes re-recorded (every minor at minimum) →
-`cargo package --list` holds nothing internal-only. Cadence: 3–4
+`make package-check` green (the tarball is exactly the allowlist).
+Cadence: 3–4
 releases a year; a red CI holds the release; patches ship for critical
 fixes.
 
@@ -380,4 +383,4 @@ cargo clippy --features hooks -- -D warnings
 Where it quotes something another file defines — a version, an MSRV, a
 lint level, a feature list, the CI leg list — **that file wins**: this
 one is prose, and prose drifts. It is committed to the repository and
-kept out of the published tarball via `Cargo.toml`'s `exclude`.*
+kept out of the published tarball by `Cargo.toml`'s `include` allowlist.*

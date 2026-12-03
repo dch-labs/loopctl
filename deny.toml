@@ -7,3 +7,6 @@
 unmaintained = "workspace"
 unsound = "workspace"
 yanked = "warn"
+ignore = [
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile is a direct dependency of loopctl-client's tls feature (three call sites in crates/client/src/tls.rs); its replacement is the pem module of rustls-pki-types, and that migration is its own change" },
+]

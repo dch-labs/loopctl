@@ -117,6 +117,17 @@ pub enum Endpoint {
     /// the daemon verified against `ca_pem` — or the public `WebPKI`
     /// roots when no certificate-authority file is given — and the
     /// bearer token rides encrypted with it.
+    ///
+    /// # Crypto provider
+    ///
+    /// The feature enables rustls's `aws-lc-rs` provider, and the client
+    /// names it explicitly when it builds its configuration — it never
+    /// reads the process default. An application that also enables
+    /// rustls's `ring` feature and builds its *own* configurations through
+    /// the default `rustls::ClientConfig::builder()` path must install a
+    /// process default first (`rustls::crypto::ring::default_provider().install_default()`):
+    /// with both provider features in the graph rustls refuses to choose
+    /// one, and panics there rather than here.
     #[cfg(feature = "tls")]
     Tls {
         /// The daemon's host, a name or IP literal.

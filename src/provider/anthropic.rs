@@ -136,6 +136,12 @@ pub struct AnthropicClient {
     /// across all requests for connection pooling.
     http: reqwest::Client,
 
+    /// The host's wire tap, installed with
+    /// [`with_wire_tap`](AnthropicClientBuilder::with_wire_tap) under the `wire-tap`
+    /// feature; `None` sends and reads as the client always has.
+    #[cfg(feature = "wire-tap")]
+    wire_tap: Option<std::sync::Arc<dyn super::wire::WireTap>>,
+
     /// The Anthropic API key used for authentication.
     ///
     /// Sent as the `x-api-key` header on every request. Set via
@@ -299,6 +305,19 @@ impl AnthropicClient {
             .build()
     }
 
+    /// The client's wire slot: the tap the host installed, or none.
+    ///
+    /// Every exchange the client opens draws its tap from here, so one
+    /// installed tap sees every request the client makes; with none
+    /// installed the slot is empty and each exchange reports nothing. The
+    /// `wire-tap` feature off compiles the slot to the empty shape.
+    fn wire_slot(&self) -> super::wire::WireSlot {
+        #[cfg(feature = "wire-tap")]
+        return super::wire::WireSlot::new(self.wire_tap.clone());
+        #[cfg(not(feature = "wire-tap"))]
+        super::wire::WireSlot::default()
+    }
+
     /// Send a POST request to the Anthropic Messages API endpoint.
     ///
     /// Shared by [`stream_messages`](ApiClient::stream_messages),
@@ -325,7 +344,8 @@ impl AnthropicClient {
         api_key: &str,
         body: &Value,
         rate_limit: Option<&super::RateLimitSlot>,
-    ) -> Result<reqwest::Response, ApiError> {
+        wire: &super::wire::WireSlot,
+    ) -> Result<(reqwest::Response, super::wire::WireTapExchange), ApiError> {
         let mut key_header = reqwest::header::HeaderValue::from_str(api_key)
             .map_err(|e| ApiError::auth_invalid_key(format!("invalid api key header: {e}")))?;
         key_header.set_sensitive(true);
@@ -344,6 +364,7 @@ impl AnthropicClient {
             ],
             body,
             rate_limit,
+            wire,
         )
         .await
     }
@@ -399,10 +420,19 @@ impl AnthropicClient {
     /// Returns [`ApiError::auth_invalid_key`] when the key cannot form
     /// a header value, [`ApiError::http`] on transport failure or probe
     /// deadline, or the classified variant for a non-success status.
-    async fn fetch_model_listing(&self) -> Result<reqwest::Response, ApiError> {
+    async fn fetch_model_listing(
+        &self,
+    ) -> Result<(reqwest::Response, super::wire::WireTapExchange), ApiError> {
         let headers = self.credential_headers()?;
         let url = format!("{}/v1/models", self.base_url);
-        super::get_checked(&self.http, &url, &headers, Some(&self.rate_limit)).await
+        super::get_checked(
+            &self.http,
+            &url,
+            &headers,
+            Some(&self.rate_limit),
+            &self.wire_slot(),
+        )
+        .await
     }
 
     /// Map a `/v1/models` document to listing entries.
@@ -632,8 +662,12 @@ impl ApiClient for AnthropicClient {
         Box<dyn Future<Output = Result<Vec<crate::api::probe::ModelInfo>, ApiError>> + Send + '_>,
     > {
         Box::pin(async move {
-            let response = self.fetch_model_listing().await?;
-            let body = super::read_bounded_body(response).await?;
+            let (response, exchange) = self.fetch_model_listing().await?;
+            let body = match super::read_bounded_body(response).await {
+                Ok(body) => body,
+                Err(error) => return Err(exchange.fail(error)),
+            };
+            exchange.end_ok();
             let value: Value = serde_json::from_slice(&body)?;
             Self::parse_models(&value)
         })
@@ -645,8 +679,9 @@ impl ApiClient for AnthropicClient {
     {
         Box::pin(async move {
             let started = std::time::Instant::now();
-            let response = self.fetch_model_listing().await?;
+            let (response, exchange) = self.fetch_model_listing().await?;
             let meta = crate::provider::forensics::capture_provider_meta(response.headers());
+            exchange.end_ok();
             let mut report = crate::api::probe::PingReport::new(started.elapsed());
             if let Some(rate_limit) = meta.rate_limit {
                 report = report.with_rate_limit(rate_limit);
@@ -720,6 +755,7 @@ impl ApiClient for AnthropicClient {
         let http = self.http.clone();
         let rate_limit = self.rate_limit.clone();
         let probe = effort.is_some().then(|| self.thinking_probe(&model));
+        let tap = self.wire_slot();
 
         Box::pin(async_stream::try_stream! {
             let mut body = body;
@@ -727,8 +763,8 @@ impl ApiClient for AnthropicClient {
                 let wire = probe.resolve(effort).await?;
                 apply_model_thinking(&mut body, wire, probe.configured_max_tokens);
             }
-            let resp =
-                Self::post_messages(&http, &url, &api_key, &body, Some(&rate_limit)).await?;
+            let (resp, mut exchange) =
+                Self::post_messages(&http, &url, &api_key, &body, Some(&rate_limit), &tap).await?;
             let meta = crate::provider::forensics::capture_provider_meta(resp.headers());
             let mut sse = SseReader::from_response(resp);
             let mut emitter = StreamEmitter::default();
@@ -736,8 +772,9 @@ impl ApiClient for AnthropicClient {
             while let Some((event_type, data)) = sse
                 .next_event()
                 .await
-                .map_err(|e| e.with_provider_meta(meta.clone()))?
+                .map_err(|error| exchange.report_error(error.with_provider_meta(meta.clone())))?
             {
+                exchange.on_chunk(&event_type, &sse.take_frame());
                 emitter.process_event(&event_type, data);
                 if emitter.error_recorded() {
                     break;
@@ -749,10 +786,11 @@ impl ApiClient for AnthropicClient {
 
             for ev in emitter
                 .finish()
-                .map_err(|e| e.with_provider_meta(meta.clone()))?
+                .map_err(|error| exchange.report_error(error.with_provider_meta(meta.clone())))?
             {
                 yield ev;
             }
+            exchange.end_ok();
         })
     }
 
@@ -801,18 +839,22 @@ impl ApiClient for AnthropicClient {
                 let wire = probe.resolve(effort).await?;
                 apply_model_thinking(&mut body, wire, probe.configured_max_tokens);
             }
-            let resp = Self::post_messages(
+            let (resp, mut exchange) = Self::post_messages(
                 &self.http,
                 &url,
                 &self.api_key,
                 &body,
                 Some(&self.rate_limit),
+                &self.wire_slot(),
             )
             .await?;
             let meta = crate::provider::forensics::capture_provider_meta(resp.headers());
-            let resp = super::read_bounded_body(resp)
-                .await
-                .map_err(|e| e.with_provider_meta(meta.clone()))?;
+            let resp = match super::read_bounded_body(resp).await {
+                Ok(resp) => resp,
+                Err(error) => return Err(exchange.fail(error.with_provider_meta(meta.clone()))),
+            };
+            exchange.on_chunk("", &resp);
+            exchange.end_ok();
             let raw = serde_json::from_slice::<Value>(&resp)
                 .map_err(|e| ApiError::http(e.to_string()).with_provider_meta(meta))?;
             Ok(Self::build_response(&raw))
@@ -878,6 +920,12 @@ pub struct AnthropicClientBuilder {
     /// injected via [`with_http_client`](Self::with_http_client).
     http: super::HttpClientConfig,
 
+    /// The host's wire tap, set by [`with_wire_tap`](Self::with_wire_tap).
+    ///
+    /// Carried into the built client as given; the builder never reads
+    /// it, and `None` is the default a client without a tap keeps.    #[cfg(feature = "wire-tap")]
+    wire_tap: Option<std::sync::Arc<dyn super::wire::WireTap>>,
+
     /// Error-reporting state for values seeded by the provider-profile
     /// builders.
     ///
@@ -897,6 +945,8 @@ impl Default for AnthropicClientBuilder {
             replay_reasoning: false,
             prompt_caching: false,
             http: super::HttpClientConfig::default(),
+            #[cfg(feature = "wire-tap")]
+            wire_tap: None,
             seed: super::ProfileSeed::default(),
         }
     }
@@ -1094,6 +1144,21 @@ impl AnthropicClientBuilder {
         self
     }
 
+    /// Install a tap on every exchange this client makes: each request's
+    /// head and body bytes as sent, the response's head, every streamed
+    /// frame as it arrived, and one summary at the end, with credential
+    /// headers and key-like query values redacted by name.
+    ///
+    /// A client built without a tap sends and reads exactly as before. A
+    /// live tap serializes the request body in the client rather than in
+    /// the transport, so the bytes the tap reports are the bytes that leave.
+    #[must_use]
+    #[cfg(feature = "wire-tap")]
+    pub fn with_wire_tap(mut self, tap: std::sync::Arc<dyn super::wire::WireTap>) -> Self {
+        self.wire_tap = Some(tap);
+        self
+    }
+
     /// Set the maximum idle connections kept alive per host.
     ///
     /// Defaults to reqwest's built-in default (unlimited). Ignored when a
@@ -1172,6 +1237,8 @@ impl AnthropicClientBuilder {
             replay_reasoning: self.replay_reasoning,
             prompt_caching: self.prompt_caching,
             rate_limit: super::RateLimitSlot::default(),
+            #[cfg(feature = "wire-tap")]
+            wire_tap: self.wire_tap,
         })
     }
 }
@@ -4893,6 +4960,8 @@ mod tests {
             buf: "event: ping\n".into(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         assert_eq!(reader.take_line().unwrap().unwrap(), "event: ping");
         assert!(reader.buf.is_empty());
@@ -4905,6 +4974,8 @@ mod tests {
             buf: "partial".into(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         assert!(reader.take_line().unwrap().is_none());
     }
@@ -4916,6 +4987,8 @@ mod tests {
             buf: "line1\nline2\n".into(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         assert_eq!(reader.take_line().unwrap().unwrap(), "line1");
         assert_eq!(reader.take_line().unwrap().unwrap(), "line2");
@@ -4928,6 +5001,8 @@ mod tests {
             buf: "data: hi\r\n".into(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         assert_eq!(reader.take_line().unwrap().unwrap(), "data: hi");
     }
@@ -4951,6 +5026,8 @@ mod tests {
                 .into_bytes(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         assert_eq!(
             reader.take_line().unwrap(),
@@ -4970,6 +5047,8 @@ mod tests {
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         let result = reader.next_event().await.unwrap();
         assert!(result.is_some());
@@ -4988,6 +5067,8 @@ mod tests {
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         let result = reader.next_event().await.unwrap();
         assert!(result.is_some());
@@ -5014,6 +5095,8 @@ mod tests {
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         let result = reader.next_event().await.unwrap();
         assert!(result.is_some());
@@ -5031,6 +5114,8 @@ mod tests {
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         let result = reader.next_event().await;
         assert!(result.is_err(), "should error on buffer overflow");
@@ -6377,6 +6462,8 @@ mod tests {
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         let parsed = reader.next_event().await.expect("reader must not err");
         let (_, payload) = parsed.expect("the event must be delivered");
@@ -7203,6 +7290,8 @@ mod tests {
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         let parsed = reader.next_event().await.expect("reader must not err");
         let (_, payload) = parsed.expect("the event must be delivered");
@@ -7428,6 +7517,8 @@ mod tests {
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         let parsed = reader.next_event().await.expect("reader must not err");
         let (event_type, payload) = parsed.expect("the event must be delivered");

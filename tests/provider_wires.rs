@@ -127,26 +127,140 @@ fn is_test_only_file(relative: &str) -> bool {
     relative.rsplit('/').next() == Some("tests.rs") || relative.contains("/tests/")
 }
 
-/// Whether an attribute line is a `cfg` that gates on `test` itself —
-/// `cfg(test)` or `cfg(all(test, …))` — rather than on something whose
-/// spelling merely contains the word, such as `cfg(feature = "testing")`,
-/// which gates production code compiled whenever that feature is on.
+/// Whether an attribute line is a `cfg` that is true only in test builds.
 ///
-/// Quoted segments are dropped before the word is looked for, and `test`
-/// must stand alone as a cfg predicate: `not(test)` gates code *away*
-/// from test builds and is not a test gate.
+/// The verdict is read from the expression's structure, not its spelling:
+/// `test` is test-only; `all(…)` is as strict as its strictest operand
+/// and `any(…)` as lax as its laxest, so `all(test, feature = "x")` is
+/// test-only while `any(test, feature = "x")` also compiles whenever that
+/// feature is on and gates production code; `not(…)` inverts its operand,
+/// so `not(test)` is production-only and `not(not(test))` test-only. A
+/// feature whose name contains the word (`feature = "testing"`) is a plain
+/// predicate that holds in either kind of build.
 fn gates_test(attribute: &str) -> bool {
-    let unquoted: String = attribute
+    let inner = cfg_inner(attribute).map_or_else(String::new, unquote);
+    test_gate(&inner) == TestGate::OnlyInTest
+}
+
+/// The text between a line's opening `#[cfg(` and its matching `)`,
+/// wherever the attribute sits on the line.
+fn cfg_inner(attribute: &str) -> Option<&str> {
+    let rest = attribute.trim().strip_prefix("#[cfg(")?;
+    let mut depth = 1_usize;
+    for (index, c) in rest.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&rest[..index]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The expression with its quoted values dropped, so a value can never be
+/// mistaken for a predicate.
+fn unquote(expression: &str) -> String {
+    expression
         .split('"')
         .enumerate()
         .filter(|(position, _)| position % 2 == 0)
         .map(|(_, segment)| segment)
-        .collect();
-    let predicates: Vec<&str> = unquoted
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|word| !word.is_empty())
-        .collect();
-    predicates.contains(&"test") && !unquoted.replace(' ', "").contains("not(test")
+        .collect()
+}
+
+/// Whether a `cfg` expression is true only in test builds, only outside
+/// them, or in either.
+#[derive(Debug, PartialEq)]
+enum TestGate {
+    /// True only when `test` is set: the module never ships.
+    OnlyInTest,
+    /// True only when `test` is unset: production code by exclusion.
+    OnlyOutsideTest,
+    /// True in either kind of build, depending on other predicates.
+    Either,
+}
+
+/// The verdict for one `cfg` expression.
+fn test_gate(expression: &str) -> TestGate {
+    let expression = expression.trim();
+    let operands = |opener: &str| {
+        expression
+            .strip_prefix(opener)
+            .and_then(|rest| rest.strip_suffix(')'))
+            .map(split_operands)
+    };
+    if let Some(operand) = expression
+        .strip_prefix("not(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return match test_gate(operand) {
+            TestGate::OnlyInTest => TestGate::OnlyOutsideTest,
+            TestGate::OnlyOutsideTest => TestGate::OnlyInTest,
+            TestGate::Either => TestGate::Either,
+        };
+    }
+    if let Some(parts) = operands("all(") {
+        return combine(&parts, false);
+    }
+    if let Some(parts) = operands("any(") {
+        return combine(&parts, true);
+    }
+    if expression == "test" {
+        TestGate::OnlyInTest
+    } else {
+        TestGate::Either
+    }
+}
+
+/// The operands of an `all(…)` or `any(…)`, each with its own verdict.
+fn split_operands(inner: &str) -> Vec<TestGate> {
+    let mut parts = Vec::new();
+    let mut depth = 0_i64;
+    let mut start = 0;
+    for (index, c) in inner.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(test_gate(&inner[start..index]));
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(test_gate(&inner[start..]));
+    parts
+}
+
+/// A conjunction is as strict as its strictest operand and a disjunction
+/// as lax as its laxest: `all` is test-only when one operand is and
+/// production-only when one operand is; `any` is test-only only when every
+/// operand is, and production-only only when every operand is.
+fn combine(parts: &[TestGate], disjunction: bool) -> TestGate {
+    let some = |gate| parts.contains(&gate);
+    let every = |gate| parts.iter().all(|part| *part == gate);
+    let test_only = if disjunction {
+        every(TestGate::OnlyInTest)
+    } else {
+        some(TestGate::OnlyInTest)
+    };
+    let outside_only = if disjunction {
+        every(TestGate::OnlyOutsideTest)
+    } else {
+        some(TestGate::OnlyOutsideTest)
+    };
+    if test_only {
+        TestGate::OnlyInTest
+    } else if outside_only {
+        TestGate::OnlyOutsideTest
+    } else {
+        TestGate::Either
+    }
 }
 
 /// The index of the first line of the file's test module, if it has one.
@@ -449,12 +563,20 @@ fn test_dialect_constructors_return_shared_builders() {
 
 #[test]
 fn test_the_test_gate_reads_the_predicate_not_the_substring() {
-    for gating in ["#[cfg(test)]", "#[cfg(all(test, feature = \"streaming\"))]"] {
+    for gating in [
+        "#[cfg(test)]",
+        "#[cfg(all(test, feature = \"streaming\"))]",
+        "#[cfg(all(feature = \"hooks\", test))]",
+        "#[cfg(not(not(test)))]",
+        "#[cfg(any(test, all(test, feature = \"x\")))]",
+    ] {
         assert!(gates_test(gating), "{gating} gates test code");
     }
     for not_gating in [
         "#[cfg(feature = \"testing\")]",
         "#[cfg(not(test))]",
+        "#[cfg(all(not(test), feature = \"x\"))]",
+        "#[cfg(any(test, feature = \"testing\"))]",
         "#[cfg(all(feature = \"testing\", feature = \"hooks\"))]",
     ] {
         assert!(
@@ -462,6 +584,21 @@ fn test_the_test_gate_reads_the_predicate_not_the_substring() {
             "{not_gating} gates production code"
         );
     }
+    assert_eq!(
+        test_module_span(&[
+            "#[cfg(any(test, feature = \"testing\"))]",
+            "mod support {",
+            "    const SHAPE: u8 = 1;",
+            "}",
+        ]),
+        None,
+        "a module that also compiles outside test builds is production code, not a test module"
+    );
+    assert_eq!(
+        test_module_span(&["#[cfg(all(test, feature = \"x\"))]", "mod tests {", "}"]),
+        Some(1..3),
+        "a module that compiles only in test builds is the test module, opened at its `mod` line"
+    );
 }
 
 #[test]

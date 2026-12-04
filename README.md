@@ -240,6 +240,7 @@ async fn demo(
 | `moonshot` | No | `providers`, `openai` | Moonshot AI (Kimi) — an `OpenAiClient` profile (`MOONSHOT_API_KEY`, `api.moonshot.ai`) |
 | `bedrock` | No | `providers`, `streaming`, `anthropic`, `hmac`, `sha2`, `hex` | AWS Bedrock (`BedrockClient`) — SigV4 auth, Anthropic-native + Converse paths, binary event-stream decoding |
 | `hooks` | No | — | Bidirectional lifecycle hooks (allow/block/ask before tool use, compaction) |
+| `wire-tap` | No | `providers` | A host-installed tap on every provider exchange (`provider::wire::WireTap`, installed with `with_wire_tap` on the six client builders): each request's head and body bytes as sent, the response's head, every streamed frame as it arrived, and one summary at the end — credential headers and key-like query values redacted by name, bodies passed as received for the host's own retention policy |
 | `testing` | No | — | Mock clients, tools, and test fixtures |
 | `tool_health` | No | — | Per-tool health monitoring, circuit breakers, and self-healing routing |
 | `tool_shield` | No | `tool_health` | `ToolSafetyShield` risk evaluation (`UnixShield` reference patterns) + opt-in `SafetyShieldMiddleware` enforcement of Block decisions |

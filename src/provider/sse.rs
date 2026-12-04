@@ -49,6 +49,27 @@ pub(super) struct SseReader {
     /// providers have the sentinel, hence the gate.
     #[cfg(feature = "openai")]
     pub(super) done_marker_seen: bool,
+
+    /// The raw bytes of the frame in progress — the `event:` and `data:`
+    /// lines as received, newlines included — for a host's wire tap.
+    ///
+    /// Blank lines end a frame and are never part of one: the frame's
+    /// lines stay in place until the next frame's first line arrives, so
+    /// what [`take_frame`](Self::take_frame) hands back is exactly one
+    /// frame's lines even when the consumer asks after the blank line.
+    /// Lines are accumulated only under the `wire-tap` feature; otherwise
+    /// every frame is empty.
+    pub(super) frame: Vec<u8>,
+
+    /// Whether the last line read was the blank line that completed a
+    /// frame, so the next non-blank line starts a fresh frame.
+    ///
+    /// A blank line does not erase the frame it completed: the consumer
+    /// may still ask for that frame after the blank line, so the frame's
+    /// lines stay in place until the next frame's first line arrives, and
+    /// this flag is what tells that line to clear the accumulator first.
+    /// Reading a frame does not clear the flag; only a non-blank line does.
+    pub(super) frame_done: bool,
 }
 
 impl SseReader {
@@ -67,7 +88,17 @@ impl SseReader {
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         }
+    }
+
+    /// The raw bytes of the frame just consumed, for the wire tap.
+    ///
+    /// Drains the accumulator, so a frame is handed back once; with the
+    /// feature off every frame is empty and nothing was accumulated.
+    pub(super) fn take_frame(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.frame)
     }
 
     /// Pop the first `\n`-terminated line from the byte buffer and decode it.
@@ -90,6 +121,16 @@ impl SseReader {
         let line_bytes: Vec<u8> = self.buf.drain(..rest_start).collect();
         let line = String::from_utf8(line_bytes)
             .map_err(|e| ApiError::http(format!("SSE line is not valid UTF-8: {e}")))?;
+        #[cfg(feature = "wire-tap")]
+        if line.trim().is_empty() {
+            self.frame_done = true;
+        } else {
+            if self.frame_done {
+                self.frame.clear();
+                self.frame_done = false;
+            }
+            self.frame.extend_from_slice(line.as_bytes());
+        }
         Ok(Some(line.trim().to_string()))
     }
 
@@ -150,6 +191,8 @@ mod tests {
             buf: vec![0xFF, 0xFE, 0xFD, b'\n'],
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         let result = reader.take_line();
         assert!(result.is_err(), "invalid UTF-8 must surface as an error");
@@ -163,6 +206,8 @@ mod tests {
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         let err = reader
             .next_chunk()
@@ -181,8 +226,47 @@ mod tests {
             buf: b"data: hello\n".to_vec(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         let line = reader.take_line().unwrap().unwrap();
         assert_eq!(line, "data: hello");
+    }
+
+    /// The wire tap's frame is the frame's raw lines and nothing else: a
+    /// blank line ends it without joining it, and a frame is handed back
+    /// once, empty on a second ask.
+    #[cfg(feature = "wire-tap")]
+    #[test]
+    fn take_frame_hands_back_one_frames_raw_lines_without_the_blank_line() {
+        let mut reader = SseReader {
+            bytes: Box::pin(futures::stream::empty()),
+            buf: b"event: x\ndata: 1\r\n\ndata: 2\n\n".to_vec(),
+            #[cfg(feature = "openai")]
+            done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+        };
+        assert_eq!(reader.take_line().unwrap().unwrap(), "event: x");
+        assert_eq!(reader.take_line().unwrap().unwrap(), "data: 1");
+        assert_eq!(reader.take_frame(), b"event: x\ndata: 1\r\n".to_vec());
+        assert_eq!(reader.take_frame(), Vec::<u8>::new());
+        assert_eq!(reader.take_line().unwrap().unwrap(), "");
+        assert_eq!(
+            reader.take_frame(),
+            Vec::<u8>::new(),
+            "a taken frame stays taken past its blank line"
+        );
+        assert_eq!(reader.take_line().unwrap().unwrap(), "data: 2");
+        assert_eq!(reader.take_line().unwrap().unwrap(), "");
+        assert_eq!(
+            reader.take_frame(),
+            b"data: 2\n".to_vec(),
+            "a frame asked for after its blank line is still whole"
+        );
+        assert!(
+            reader.take_line().unwrap().is_none(),
+            "the fixture is drained"
+        );
     }
 }

@@ -165,6 +165,12 @@ pub struct OpenAiClient {
     /// across all requests for connection pooling.
     http: reqwest::Client,
 
+    /// The host's wire tap, installed with
+    /// [`with_wire_tap`](OpenAiClientBuilder::with_wire_tap) under the
+    /// `wire-tap` feature; `None` sends and reads as the client always has.
+    #[cfg(feature = "wire-tap")]
+    wire_tap: Option<std::sync::Arc<dyn super::wire::WireTap>>,
+
     /// The API key used for authentication.
     ///
     /// Sent as the `Authorization: Bearer <key>` header on every request.
@@ -487,6 +493,19 @@ impl OpenAiClient {
         })
     }
 
+    /// The client's wire slot: the tap the host installed, or none.
+    ///
+    /// Every exchange the client opens draws its tap from here, so one
+    /// installed tap sees every request the client makes; with none
+    /// installed the slot is empty and each exchange reports nothing. The
+    /// `wire-tap` feature off compiles the slot to the empty shape.
+    fn wire_slot(&self) -> super::wire::WireSlot {
+        #[cfg(feature = "wire-tap")]
+        return super::wire::WireSlot::new(self.wire_tap.clone());
+        #[cfg(not(feature = "wire-tap"))]
+        super::wire::WireSlot::default()
+    }
+
     /// Send a POST request to the chat-completions endpoint.
     ///
     /// Shared by both [`ApiClient::stream_messages`] and
@@ -507,7 +526,8 @@ impl OpenAiClient {
         api_key: &str,
         body: &Value,
         rate_limit: Option<&super::RateLimitSlot>,
-    ) -> Result<reqwest::Response, ApiError> {
+        wire: &super::wire::WireSlot,
+    ) -> Result<(reqwest::Response, super::wire::WireTapExchange), ApiError> {
         let bearer = bearer_header(api_key)?;
         super::post_json_checked(
             http,
@@ -515,6 +535,7 @@ impl OpenAiClient {
             &[(reqwest::header::AUTHORIZATION, bearer)],
             body,
             rate_limit,
+            wire,
         )
         .await
     }
@@ -587,12 +608,21 @@ impl OpenAiClient {
     async fn probe_llama_cpp_props(&self, root: &str) -> Option<u64> {
         let url = format!("{root}/props");
         let bearer = bearer_header(&self.api_key).ok()?;
+        let mut exchange = self.wire_slot().begin(
+            "GET",
+            &url,
+            [(reqwest::header::AUTHORIZATION.as_str(), &bearer)],
+            &[],
+        );
         let response = self
-            .probe_request(|| {
-                self.http
-                    .get(&url)
-                    .header(reqwest::header::AUTHORIZATION, bearer)
-            })
+            .probe_request(
+                || {
+                    self.http
+                        .get(&url)
+                        .header(reqwest::header::AUTHORIZATION, bearer)
+                },
+                &mut exchange,
+            )
             .await?;
         let body = self.probe_body(response).await?;
         let value = Self::probe_json(&body)?;
@@ -620,13 +650,28 @@ impl OpenAiClient {
         let model = self.model();
         let bearer = bearer_header(&self.api_key).ok()?;
         let payload = serde_json::json!({ "model": model });
+        let wire = self.wire_slot();
+        let body_bytes = if wire.is_live() {
+            serde_json::to_vec(&payload).ok()?
+        } else {
+            Vec::new()
+        };
+        let mut exchange = wire.begin(
+            "POST",
+            &url,
+            [(reqwest::header::AUTHORIZATION.as_str(), &bearer)],
+            &body_bytes,
+        );
         let response = self
-            .probe_request(|| {
-                self.http
-                    .post(&url)
-                    .header(reqwest::header::AUTHORIZATION, bearer)
-                    .json(&payload)
-            })
+            .probe_request(
+                || {
+                    self.http
+                        .post(&url)
+                        .header(reqwest::header::AUTHORIZATION, bearer)
+                        .json(&payload)
+                },
+                &mut exchange,
+            )
             .await?;
         let body = self.probe_body(response).await?;
         let value = Self::probe_json(&body)?;
@@ -650,11 +695,22 @@ impl OpenAiClient {
     async fn probe_request(
         &self,
         build: impl FnOnce() -> reqwest::RequestBuilder,
+        exchange: &mut super::wire::WireTapExchange,
     ) -> Option<reqwest::Response> {
         match build().timeout(PROBE_TIMEOUT).send().await {
-            Ok(response) if response.status().is_success() => Some(response),
+            Ok(response) if response.status().is_success() => {
+                exchange.on_response(response.status().as_u16(), response.headers());
+                std::mem::take(exchange).end_ok();
+                Some(response)
+            }
             Ok(response) => {
-                Self::emit_probe_failure("http", response.status().as_u16());
+                let status = response.status().as_u16();
+                Self::emit_probe_failure("http", status);
+                exchange.on_response(status, response.headers());
+                drop(
+                    exchange
+                        .report_error(ApiError::http(format!("probe refused with HTTP {status}"))),
+                );
                 None
             }
             Err(error) => {
@@ -664,6 +720,9 @@ impl OpenAiClient {
                     "http"
                 };
                 Self::emit_probe_failure(kind, 0);
+                drop(exchange.report_error(ApiError::http(format!(
+                    "probe transport failure ({kind}): {error}"
+                ))));
                 None
             }
         }
@@ -727,7 +786,9 @@ impl OpenAiClient {
     /// Returns [`ApiError::auth_invalid_key`] when the key cannot form
     /// a header value, [`ApiError::http`] on transport failure or probe
     /// deadline, or the classified variant for a non-success status.
-    async fn fetch_model_listing(&self) -> Result<reqwest::Response, ApiError> {
+    async fn fetch_model_listing(
+        &self,
+    ) -> Result<(reqwest::Response, super::wire::WireTapExchange), ApiError> {
         let bearer = bearer_header(&self.api_key)?;
         let url = format!("{}/models", self.base_url.trim_end_matches('/'));
         super::get_checked(
@@ -735,6 +796,7 @@ impl OpenAiClient {
             &url,
             &[(reqwest::header::AUTHORIZATION, bearer)],
             Some(&self.rate_limit),
+            &self.wire_slot(),
         )
         .await
     }
@@ -757,7 +819,9 @@ impl OpenAiClient {
     /// tags route: an [`ApiError::Auth`] for a non-ASCII key, an
     /// [`ApiError::http`] on transport failure or probe deadline, or the
     /// classified variant for a non-success status.
-    async fn fetch_ollama_tags(&self) -> Result<reqwest::Response, ApiError> {
+    async fn fetch_ollama_tags(
+        &self,
+    ) -> Result<(reqwest::Response, super::wire::WireTapExchange), ApiError> {
         let bearer = bearer_header(&self.api_key)?;
         let url = format!("{}/api/tags", self.probe_root());
         super::get_checked(
@@ -765,6 +829,7 @@ impl OpenAiClient {
             &url,
             &[(reqwest::header::AUTHORIZATION, bearer)],
             Some(&self.rate_limit),
+            &self.wire_slot(),
         )
         .await
     }
@@ -780,8 +845,16 @@ impl OpenAiClient {
     ///
     /// [`ApiError::http`] when the answered body cannot be read, or
     /// [`ApiError::Json`] when it is not a JSON document.
-    async fn read_listing_json(&self, response: reqwest::Response) -> Result<Value, ApiError> {
-        let body = super::read_bounded_body(response).await?;
+    async fn read_listing_json(
+        &self,
+        response: reqwest::Response,
+        exchange: super::wire::WireTapExchange,
+    ) -> Result<Value, ApiError> {
+        let body = match super::read_bounded_body(response).await {
+            Ok(body) => body,
+            Err(error) => return Err(exchange.fail(error)),
+        };
+        exchange.end_ok();
         Ok(serde_json::from_slice(&body)?)
     }
 
@@ -960,14 +1033,14 @@ impl ApiClient for OpenAiClient {
     > {
         Box::pin(async move {
             match self.fetch_model_listing().await {
-                Ok(response) => {
-                    let value = self.read_listing_json(response).await?;
+                Ok((response, exchange)) => {
+                    let value = self.read_listing_json(response, exchange).await?;
                     Self::parse_openai_models(&value)
                 }
                 Err(err) if err.http_status() == Some(404) => {
                     match self.fetch_ollama_tags().await {
-                        Ok(response) => {
-                            let value = self.read_listing_json(response).await?;
+                        Ok((response, exchange)) => {
+                            let value = self.read_listing_json(response, exchange).await?;
                             Self::parse_ollama_tags(&value)
                         }
                         Err(_) => Err(err),
@@ -992,17 +1065,18 @@ impl ApiClient for OpenAiClient {
     {
         Box::pin(async move {
             let started = std::time::Instant::now();
-            let response = match self.fetch_model_listing().await {
-                Ok(response) => response,
+            let (response, exchange) = match self.fetch_model_listing().await {
+                Ok(fetched) => fetched,
                 Err(err) if err.http_status() == Some(404) => {
                     match self.fetch_ollama_tags().await {
-                        Ok(response) => response,
+                        Ok(fetched) => fetched,
                         Err(_) => return Err(err),
                     }
                 }
                 Err(err) => return Err(err),
             };
             let meta = crate::provider::forensics::capture_provider_meta(response.headers());
+            exchange.end_ok();
             let mut report = crate::api::probe::PingReport::new(started.elapsed());
             if let Some(rate_limit) = meta.rate_limit {
                 report = report.with_rate_limit(rate_limit);
@@ -1056,14 +1130,16 @@ impl ApiClient for OpenAiClient {
         let api_key = self.api_key.clone();
         let http = self.http.clone();
         let rate_limit = self.rate_limit.clone();
+        let wire = self.wire_slot();
 
         Box::pin(async_stream::try_stream! {
-            let resp = Self::post_completions(
+            let (resp, mut exchange) = Self::post_completions(
                 &http,
                 &url,
                 &api_key,
                 &body.to_json(true),
                 Some(&rate_limit),
+                &wire,
             )
             .await?;
             let meta = crate::provider::forensics::capture_provider_meta(resp.headers());
@@ -1073,8 +1149,9 @@ impl ApiClient for OpenAiClient {
             while let Some(data) = sse
                 .next_openai_data()
                 .await
-                .map_err(|e| e.with_provider_meta(meta.clone()))?
+                .map_err(|error| exchange.report_error(error.with_provider_meta(meta.clone())))?
             {
+                exchange.on_chunk("", &sse.take_frame());
                 let Some(chunk) = OpenAiChunk::parse(&data) else {
                     if let Some(err) = OpenAiStreamError::parse(&data) {
                         emitter.record_error(&err);
@@ -1090,13 +1167,18 @@ impl ApiClient for OpenAiClient {
             if sse.done_marker_seen() {
                 emitter.mark_done();
             }
+            let tail = sse.take_frame();
+            if !tail.is_empty() {
+                exchange.on_chunk("", &tail);
+            }
 
             for ev in emitter
                 .finish()
-                .map_err(|e| e.with_provider_meta(meta.clone()))?
+                .map_err(|error| exchange.report_error(error.with_provider_meta(meta.clone())))?
             {
                 yield ev;
             }
+            exchange.end_ok();
         })
     }
 
@@ -1123,18 +1205,22 @@ impl ApiClient for OpenAiClient {
         let url = self.completions_url();
 
         Box::pin(async move {
-            let resp = Self::post_completions(
+            let (resp, mut exchange) = Self::post_completions(
                 &self.http,
                 &url,
                 &self.api_key,
                 &body.to_json(false),
                 Some(&self.rate_limit),
+                &self.wire_slot(),
             )
             .await?;
             let meta = crate::provider::forensics::capture_provider_meta(resp.headers());
-            let resp = super::read_bounded_body(resp)
-                .await
-                .map_err(|e| e.with_provider_meta(meta.clone()))?;
+            let resp = match super::read_bounded_body(resp).await {
+                Ok(resp) => resp,
+                Err(error) => return Err(exchange.fail(error.with_provider_meta(meta.clone()))),
+            };
+            exchange.on_chunk("", &resp);
+            exchange.end_ok();
             let raw = serde_json::from_slice::<Value>(&resp)
                 .map_err(|e| ApiError::http(e.to_string()).with_provider_meta(meta))?;
             Self::build_response(&raw)
@@ -1170,14 +1256,16 @@ impl ApiClient for OpenAiClient {
         let api_key = self.api_key.clone();
         let http = self.http.clone();
         let rate_limit = self.rate_limit.clone();
+        let wire = self.wire_slot();
 
         Box::pin(async_stream::try_stream! {
-            let resp = Self::post_completions(
+            let (resp, mut exchange) = Self::post_completions(
                 &http,
                 &url,
                 &api_key,
                 &body.to_json(true),
                 Some(&rate_limit),
+                &wire,
             )
             .await?;
             let meta = crate::provider::forensics::capture_provider_meta(resp.headers());
@@ -1187,8 +1275,9 @@ impl ApiClient for OpenAiClient {
             while let Some(data) = sse
                 .next_openai_data()
                 .await
-                .map_err(|e| e.with_provider_meta(meta.clone()))?
+                .map_err(|error| exchange.report_error(error.with_provider_meta(meta.clone())))?
             {
+                exchange.on_chunk("", &sse.take_frame());
                 let Some(chunk) = OpenAiChunk::parse(&data) else {
                     if let Some(err) = OpenAiStreamError::parse(&data) {
                         emitter.record_error(&err);
@@ -1204,13 +1293,18 @@ impl ApiClient for OpenAiClient {
             if sse.done_marker_seen() {
                 emitter.mark_done();
             }
+            let tail = sse.take_frame();
+            if !tail.is_empty() {
+                exchange.on_chunk("", &tail);
+            }
 
             for ev in emitter
                 .finish()
-                .map_err(|e| e.with_provider_meta(meta.clone()))?
+                .map_err(|error| exchange.report_error(error.with_provider_meta(meta.clone())))?
             {
                 yield ev;
             }
+            exchange.end_ok();
         })
     }
 
@@ -1242,18 +1336,22 @@ impl ApiClient for OpenAiClient {
         let url = self.completions_url();
 
         Box::pin(async move {
-            let resp = Self::post_completions(
+            let (resp, mut exchange) = Self::post_completions(
                 &self.http,
                 &url,
                 &self.api_key,
                 &body.to_json(false),
                 Some(&self.rate_limit),
+                &self.wire_slot(),
             )
             .await?;
             let meta = crate::provider::forensics::capture_provider_meta(resp.headers());
-            let resp = super::read_bounded_body(resp)
-                .await
-                .map_err(|e| e.with_provider_meta(meta.clone()))?;
+            let resp = match super::read_bounded_body(resp).await {
+                Ok(resp) => resp,
+                Err(error) => return Err(exchange.fail(error.with_provider_meta(meta.clone()))),
+            };
+            exchange.on_chunk("", &resp);
+            exchange.end_ok();
             let raw = serde_json::from_slice::<Value>(&resp)
                 .map_err(|e| ApiError::http(e.to_string()).with_provider_meta(meta))?;
             Self::build_response(&raw)
@@ -1290,6 +1388,12 @@ pub struct OpenAiClientBuilder {
     /// internally-built `reqwest::Client`, or an externally-supplied client
     /// injected via [`with_http_client`](Self::with_http_client).
     http: super::HttpClientConfig,
+
+    /// The host's wire tap, set by [`with_wire_tap`](Self::with_wire_tap).
+    ///
+    /// Carried into the built client as given; the builder never reads
+    /// it, and `None` is the default a client without a tap keeps.    #[cfg(feature = "wire-tap")]
+    wire_tap: Option<std::sync::Arc<dyn super::wire::WireTap>>,
 
     /// Whether to request `stream_options.include_usage` on streaming requests.
     ///
@@ -1349,6 +1453,8 @@ impl Default for OpenAiClientBuilder {
             base_url: DEFAULT_BASE_URL.into(),
             model: DEFAULT_MODEL.into(),
             http: super::HttpClientConfig::default(),
+            #[cfg(feature = "wire-tap")]
+            wire_tap: None,
             stream_usage: true,
             thinking_effort: None,
             max_tokens: None,
@@ -1546,6 +1652,21 @@ impl OpenAiClientBuilder {
         self
     }
 
+    /// Install a tap on every exchange this client makes: each request's
+    /// head and body bytes as sent, the response's head, every streamed
+    /// frame as it arrived, and one summary at the end, with credential
+    /// headers and key-like query values redacted by name.
+    ///
+    /// A client built without a tap sends and reads exactly as before. A
+    /// live tap serializes the request body in the client rather than in
+    /// the transport, so the bytes the tap reports are the bytes that leave.
+    #[must_use]
+    #[cfg(feature = "wire-tap")]
+    pub fn with_wire_tap(mut self, tap: std::sync::Arc<dyn super::wire::WireTap>) -> Self {
+        self.wire_tap = Some(tap);
+        self
+    }
+
     /// Control whether streaming requests include `stream_options.include_usage`.
     ///
     /// Defaults to `true` — real OpenAI, `DeepSeek`, and Grok support it and
@@ -1675,6 +1796,8 @@ impl OpenAiClientBuilder {
             replay_reasoning: self.replay_reasoning,
             context_window_probe: std::sync::Mutex::new(ProbeCache::Unprobed),
             rate_limit: super::RateLimitSlot::default(),
+            #[cfg(feature = "wire-tap")]
+            wire_tap: self.wire_tap,
         })
     }
 }
@@ -5262,6 +5385,8 @@ mod tests {
             bytes: Box::pin(futures::stream::empty()),
             buf: "data: hello\n".into(),
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         let line = reader.take_line().unwrap().unwrap();
         assert_eq!(line, "data: hello");
@@ -5274,6 +5399,8 @@ mod tests {
             bytes: Box::pin(futures::stream::empty()),
             buf: "partial".into(),
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         assert!(reader.take_line().unwrap().is_none());
     }
@@ -5284,6 +5411,8 @@ mod tests {
             bytes: Box::pin(futures::stream::empty()),
             buf: "line1\nline2\n".into(),
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         assert_eq!(reader.take_line().unwrap().unwrap(), "line1");
         assert_eq!(reader.take_line().unwrap().unwrap(), "line2");
@@ -5295,6 +5424,8 @@ mod tests {
             bytes: Box::pin(futures::stream::empty()),
             buf: "data: hi\r\n".into(),
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         let line = reader.take_line().unwrap().unwrap();
         assert_eq!(line, "data: hi");
@@ -5316,6 +5447,8 @@ mod tests {
             bytes: Box::pin(futures::stream::empty()),
             buf: "data: hello\ndata: world\n".to_string().into_bytes(),
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         assert_eq!(reader.take_line().unwrap(), Some("data: hello".to_string()));
         assert_eq!(reader.take_line().unwrap(), Some("data: world".to_string()));
@@ -5331,6 +5464,8 @@ mod tests {
             bytes: Box::pin(stream),
             buf: Vec::new(),
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         let result = reader.next_openai_data().await.unwrap();
         assert!(result.is_some());
@@ -5346,6 +5481,8 @@ mod tests {
             bytes: Box::pin(stream),
             buf: Vec::new(),
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         let result = reader.next_openai_data().await.unwrap();
         assert!(result.is_none());
@@ -5359,6 +5496,8 @@ mod tests {
             bytes: Box::pin(stream),
             buf: Vec::new(),
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         let result = reader.next_openai_data().await;
         assert!(result.is_err(), "should error on buffer overflow");
@@ -6598,6 +6737,8 @@ mod tests {
             )])),
             buf: Vec::new(),
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         let parsed = reader
             .next_openai_data()
@@ -6640,6 +6781,8 @@ mod tests {
             )])),
             buf: Vec::new(),
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         let parsed = reader
             .next_openai_data()
@@ -6660,6 +6803,8 @@ mod tests {
             )])),
             buf: Vec::new(),
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
         };
         let first = reader
             .next_openai_data()

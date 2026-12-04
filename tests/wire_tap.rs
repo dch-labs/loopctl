@@ -1,0 +1,681 @@
+//! The wire tap over the in-process wire server: every exchange as it
+//! happens, credentials redacted, bodies as received.
+//!
+//! A host installs a [`WireTap`] with `with_wire_tap` and the client
+//! reports each exchange — the request's head and body bytes as sent, the
+//! response's head, each streamed frame as it arrived, and one summary at
+//! the end. These pins drive real clients against a local server that
+//! records the exact request bytes it received, so the tap's word about
+//! what left can be checked against the wire itself rather than against
+//! the client's own account of it.
+//!
+//! Bedrock's wire cannot be pointed at a local server (its host is the
+//! signed AWS endpoint), so its pin — raw frames as chunks with an empty
+//! `event` — lives beside its decoder in `src/provider/bedrock.rs` as
+//! `a_bedrock_exchange_is_tapped_with_raw_frames`.
+//!
+//! Run: `cargo test --features wire-tap,openai,anthropic,gemini --test wire_tap`
+
+#![cfg(all(
+    feature = "wire-tap",
+    feature = "openai",
+    feature = "anthropic",
+    feature = "gemini"
+))]
+#![allow(
+    clippy::pedantic,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing
+)]
+
+use std::sync::{Arc, Mutex};
+
+use futures::StreamExt as _;
+use loopctl::api::ApiClient as _;
+use loopctl::api::StreamRequest;
+use loopctl::message::Message;
+use loopctl::provider::wire::{
+    REDACTED_QUERY_VALUE, WireChunk, WireExchange, WireExchangeId, WireHeader, WireOutcome,
+    WireRequestHead, WireResponseHead, WireTap,
+};
+use loopctl::provider::{AnthropicClient, GeminiClient, OpenAiClient};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+
+/// One request as the tap saw it.
+#[derive(Debug, Clone)]
+struct SeenRequest {
+    exchange: WireExchangeId,
+    method: String,
+    url: String,
+    headers: Vec<(String, Option<String>)>,
+    body: Vec<u8>,
+}
+
+/// One response head as the tap saw it.
+#[derive(Debug, Clone)]
+struct SeenResponse {
+    exchange: WireExchangeId,
+    status: u16,
+    headers: Vec<(String, Option<String>)>,
+}
+
+/// One frame as the tap saw it.
+#[derive(Debug, Clone)]
+struct SeenChunk {
+    exchange: WireExchangeId,
+    event: String,
+    data: Vec<u8>,
+}
+
+/// One exchange end as the tap saw it.
+#[derive(Debug, Clone)]
+struct SeenEnd {
+    exchange: WireExchangeId,
+    bytes_out: u64,
+    bytes_in: u64,
+    outcome: WireOutcome,
+}
+
+/// A tap that keeps everything it saw, in the order it saw it.
+#[derive(Default)]
+struct Recording {
+    log: Mutex<Vec<String>>,
+    requests: Mutex<Vec<SeenRequest>>,
+    responses: Mutex<Vec<SeenResponse>>,
+    chunks: Mutex<Vec<SeenChunk>>,
+    ends: Mutex<Vec<SeenEnd>>,
+}
+
+impl Recording {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn note(&self, entry: String) {
+        self.log.lock().expect("log lock").push(entry);
+    }
+
+    fn seen_header(name: &str, value: &WireHeader<'_>) -> (String, Option<String>) {
+        let seen = match value {
+            WireHeader::Redacted => None,
+            WireHeader::Value(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+        };
+        (name.to_string(), seen)
+    }
+}
+
+impl WireTap for Recording {
+    fn on_request(&self, exchange: WireExchangeId, head: WireRequestHead<'_>) {
+        self.note(format!("request {exchange:?}"));
+        self.requests
+            .lock()
+            .expect("requests lock")
+            .push(SeenRequest {
+                exchange,
+                method: head.method.to_string(),
+                url: head.url.into_owned(),
+                headers: head
+                    .headers
+                    .iter()
+                    .map(|(name, value)| Self::seen_header(name, value))
+                    .collect(),
+                body: head.body.to_vec(),
+            });
+    }
+
+    fn on_response(&self, exchange: WireExchangeId, head: WireResponseHead<'_>) {
+        self.note(format!("response {exchange:?}"));
+        self.responses
+            .lock()
+            .expect("responses lock")
+            .push(SeenResponse {
+                exchange,
+                status: head.status,
+                headers: head
+                    .headers
+                    .iter()
+                    .map(|(name, value)| Self::seen_header(name, value))
+                    .collect(),
+            });
+    }
+
+    fn on_chunk(&self, exchange: WireExchangeId, chunk: WireChunk<'_>) {
+        self.note(format!("chunk {exchange:?}"));
+        self.chunks.lock().expect("chunks lock").push(SeenChunk {
+            exchange,
+            event: chunk.event.to_string(),
+            data: chunk.data.to_vec(),
+        });
+    }
+
+    fn on_exchange_end(&self, exchange: WireExchangeId, summary: WireExchange) {
+        self.note(format!("end {exchange:?}"));
+        self.ends.lock().expect("ends lock").push(SeenEnd {
+            exchange,
+            bytes_out: summary.bytes_out,
+            bytes_in: summary.bytes_in,
+            outcome: summary.outcome,
+        });
+    }
+}
+
+/// The recording as the trait object a builder takes.
+fn as_tap(recording: &Arc<Recording>) -> Arc<dyn WireTap> {
+    let clone: Arc<Recording> = Arc::clone(recording);
+    clone
+}
+
+/// A local server answering every request with one canned response and
+/// recording the exact request bytes it received.
+struct WireServer {
+    base_url: String,
+    received: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+/// Serve `body` with `status` and `headers` to `count` requests.
+async fn serve(status: u16, headers: &[(&str, &str)], body: &str, count: usize) -> WireServer {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("an ephemeral port binds");
+    let addr = listener.local_addr().expect("a bound address");
+    let mut head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n", body.len());
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    let response = format!("{head}{body}");
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&received);
+    tokio::spawn(async move {
+        for _ in 0..count {
+            let (mut sock, _) = listener.accept().await.expect("a client arrives");
+            let raw = read_request(&mut sock).await;
+            recorded.lock().expect("received lock").push(raw);
+            sock.write_all(response.as_bytes())
+                .await
+                .expect("the answer leaves");
+            sock.flush().await.expect("the answer flushes");
+        }
+    });
+    WireServer {
+        base_url: format!("http://{addr}"),
+        received,
+    }
+}
+
+/// Read one HTTP/1.1 request — head plus the `Content-Length` body — off
+/// `sock`, returning the raw bytes.
+async fn read_request(sock: &mut TcpStream) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        if let Some(head_end) = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|at| at + 4)
+        {
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+            let content_length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            if buf.len() >= head_end + content_length {
+                return buf;
+            }
+        }
+        let n = sock.read(&mut chunk).await.unwrap_or(0);
+        if n == 0 {
+            return buf;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// The body of a recorded request: everything after the blank line.
+fn body_of(raw: &[u8]) -> &[u8] {
+    let head_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map_or(raw.len(), |at| at + 4);
+    &raw[head_end..]
+}
+
+/// The first line of a recorded request: method and target.
+fn request_line(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// An OpenAI chat client over `server`, reporting to `tap`.
+fn openai_tapped(server: &WireServer, tap: &Arc<Recording>) -> OpenAiClient {
+    OpenAiClient::builder()
+        .with_api_key("sk-wire-secret")
+        .with_base_url(format!("{}/v1", server.base_url))
+        .with_model("wire-model")
+        .with_wire_tap(as_tap(tap))
+        .build()
+        .expect("the openai client builds")
+}
+
+/// A completed OpenAI chat answer, the non-streaming body.
+fn openai_completion() -> String {
+    serde_json::json!({
+        "id": "chatcmpl-wire",
+        "object": "chat.completion",
+        "model": "wire-model",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": "hi"},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+    })
+    .to_string()
+}
+
+/// The OpenAI chat-completions SSE shape: a content delta, a finish, and
+/// the sentinel — three frames.
+fn openai_stream() -> String {
+    concat!(
+        "data: {\"id\":\"c1\",\"model\":\"wire-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"c1\",\"model\":\"wire-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    )
+    .to_string()
+}
+
+/// The Anthropic Messages SSE shape, five frames, each named by its event.
+fn anthropic_stream() -> String {
+    concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_w\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"wire-model\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    )
+    .to_string()
+}
+
+/// The Gemini `streamGenerateContent` SSE shape: two data frames.
+fn gemini_stream() -> String {
+    concat!(
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}],\"role\":\"model\"},\"index\":0}]}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\" there\"}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}]}\n\n",
+    )
+    .to_string()
+}
+
+/// Drain a stream to its end, holding every error instead of unwinding.
+async fn drain(
+    stream: impl futures::Stream<
+        Item = Result<loopctl::stream::StreamEvent, loopctl::api::error::ApiError>,
+    >,
+) -> Vec<Result<loopctl::stream::StreamEvent, loopctl::api::error::ApiError>> {
+    futures::pin_mut!(stream);
+    let mut items = Vec::new();
+    while let Some(item) = stream.next().await {
+        items.push(item);
+    }
+    items
+}
+
+#[tokio::test]
+async fn a_post_reaches_the_tap_with_its_request_head_and_body() {
+    let server = serve(
+        200,
+        &[("Content-Type", "application/json")],
+        &openai_completion(),
+        1,
+    )
+    .await;
+    let tap = Recording::new();
+    let client = openai_tapped(&server, &tap);
+    client
+        .create_message(&StreamRequest::new(vec![Message::user("hello")]))
+        .await
+        .expect("the completion answers");
+
+    let requests = tap.requests.lock().expect("requests lock");
+    assert_eq!(requests.len(), 1, "one exchange, one request: {requests:?}");
+    let request = &requests[0];
+    assert_eq!(request.method, "POST");
+    assert!(
+        request.url.ends_with("/chat/completions"),
+        "the tap names the route: {}",
+        request.url
+    );
+    let received = server.received.lock().expect("received lock");
+    assert_eq!(received.len(), 1);
+    let wire_body = body_of(&received[0]);
+    assert_eq!(
+        request.body, wire_body,
+        "the body the tap reports is the body the server received"
+    );
+    assert!(
+        request.body.starts_with(b"{") && request.body.ends_with(b"}"),
+        "the body is the exact JSON bytes: {}",
+        String::from_utf8_lossy(&request.body)
+    );
+}
+
+#[tokio::test]
+async fn a_credential_header_arrives_redacted() {
+    let server = serve(
+        200,
+        &[
+            ("Content-Type", "application/json"),
+            ("x-api-key", "response-secret"),
+            ("Set-Cookie", "session=response-secret"),
+            ("x-request-id", "req_w"),
+        ],
+        &openai_completion(),
+        1,
+    )
+    .await;
+    let tap = Recording::new();
+    let client = openai_tapped(&server, &tap);
+    client
+        .create_message(&StreamRequest::new(vec![Message::user("hello")]))
+        .await
+        .expect("the completion answers");
+
+    let requests = tap.requests.lock().expect("requests lock");
+    let request = &requests[0];
+    let header = |name: &str| {
+        request
+            .headers
+            .iter()
+            .find(|(seen, _)| seen.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+    };
+    assert_eq!(
+        header("authorization"),
+        Some(None),
+        "the bearer credential arrives as Redacted: {:?}",
+        request.headers
+    );
+    assert_eq!(
+        header("content-type"),
+        Some(Some("application/json".to_string())),
+        "a content type is not a credential"
+    );
+    let responses = tap.responses.lock().expect("responses lock");
+    let response = &responses[0];
+    assert_eq!(
+        response.exchange, request.exchange,
+        "the response head carries its request's exchange id"
+    );
+    let response_header = |name: &str| {
+        response
+            .headers
+            .iter()
+            .find(|(seen, _)| seen.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+    };
+    assert_eq!(response_header("x-api-key"), Some(None));
+    assert_eq!(response_header("set-cookie"), Some(None));
+    assert_eq!(response_header("x-request-id"), Some(Some("req_w".into())));
+}
+
+#[tokio::test]
+async fn a_key_like_query_value_arrives_redacted() {
+    let server = serve(
+        200,
+        &[("Content-Type", "application/json")],
+        &openai_completion(),
+        1,
+    )
+    .await;
+    let tap = Recording::new();
+    let client = OpenAiClient::builder()
+        .with_api_key("sk-wire-secret")
+        .with_base_url(format!(
+            "{}/v1?model=wire-model&key=sk-wire-secret",
+            server.base_url
+        ))
+        .with_model("wire-model")
+        .with_wire_tap(as_tap(&tap))
+        .build()
+        .expect("the openai client builds");
+    drop(
+        client
+            .create_message(&StreamRequest::new(vec![Message::user("hello")]))
+            .await,
+    );
+
+    let requests = tap.requests.lock().expect("requests lock");
+    let url = &requests[0].url;
+    assert!(
+        url.contains(&format!("key={REDACTED_QUERY_VALUE}")),
+        "the key parameter keeps its name and loses its value: {url}"
+    );
+    assert!(
+        url.contains("model=wire-model"),
+        "every other parameter stays: {url}"
+    );
+    assert!(
+        !url.contains("sk-wire-secret"),
+        "the credential never reaches the host: {url}"
+    );
+    let received = server.received.lock().expect("received lock");
+    assert!(
+        request_line(&received[0]).contains("key=sk-wire-secret"),
+        "the wire still carries the real key: {}",
+        request_line(&received[0])
+    );
+}
+
+#[tokio::test]
+async fn a_streamed_response_yields_a_chunk_per_frame_and_one_exchange() {
+    let cases: [(&str, usize, String); 3] = [
+        ("openai", 3, openai_stream()),
+        ("anthropic", 5, anthropic_stream()),
+        ("gemini", 2, gemini_stream()),
+    ];
+    for (provider, frames, body) in cases {
+        let server = serve(200, &[("Content-Type", "text/event-stream")], &body, 1).await;
+        let tap = Recording::new();
+        let request = StreamRequest::new(vec![Message::user("hello")]);
+        match provider {
+            "openai" => {
+                let client = openai_tapped(&server, &tap);
+                drain(client.stream_messages(&request)).await;
+            }
+            "anthropic" => {
+                let client = AnthropicClient::builder()
+                    .with_api_key("anthropic-wire-secret")
+                    .with_base_url(format!("{}/v1", server.base_url))
+                    .with_model("wire-model")
+                    .with_wire_tap(as_tap(&tap))
+                    .build()
+                    .expect("the anthropic client builds");
+                drain(client.stream_messages(&request)).await;
+            }
+            _ => {
+                let client = GeminiClient::builder()
+                    .with_api_key("gemini-wire-secret")
+                    .with_base_url(format!("{}/v1beta", server.base_url))
+                    .with_model("wire-model")
+                    .with_wire_tap(as_tap(&tap))
+                    .build()
+                    .expect("the gemini client builds");
+                drain(client.stream_messages(&request)).await;
+            }
+        }
+
+        let chunks = tap.chunks.lock().expect("chunks lock");
+        assert_eq!(
+            chunks.len(),
+            frames,
+            "{provider}: one chunk per frame the provider's loop consumed"
+        );
+        let ids: Vec<WireExchangeId> = chunks.iter().map(|chunk| chunk.exchange).collect();
+        assert!(
+            ids.windows(2).all(|pair| pair[0] == pair[1]),
+            "{provider}: every frame carries its exchange's id"
+        );
+        let ends = tap.ends.lock().expect("ends lock");
+        assert_eq!(ends.len(), 1, "{provider}: one exchange, one end");
+        assert_eq!(ends[0].outcome, WireOutcome::Succeeded, "{provider}");
+        assert_eq!(
+            ends[0].exchange, ids[0],
+            "{provider}: the end joins the frames"
+        );
+        assert!(
+            ends[0].bytes_in > 0,
+            "{provider}: the frames count toward the exchange's bytes in"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_streamed_chunk_is_the_whole_frame_as_it_arrived() {
+    let server = serve(
+        200,
+        &[("Content-Type", "text/event-stream")],
+        &anthropic_stream(),
+        1,
+    )
+    .await;
+    let tap = Recording::new();
+    let client = AnthropicClient::builder()
+        .with_api_key("anthropic-wire-secret")
+        .with_base_url(format!("{}/v1", server.base_url))
+        .with_model("wire-model")
+        .with_wire_tap(as_tap(&tap))
+        .build()
+        .expect("the anthropic client builds");
+    drain(client.stream_messages(&StreamRequest::new(vec![Message::user("hello")]))).await;
+
+    let chunks = tap.chunks.lock().expect("chunks lock");
+    let delta = &chunks[2];
+    assert_eq!(
+        delta.event, "content_block_delta",
+        "the event name is parsed for the host"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&delta.data),
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n",
+        "the chunk is the frame's raw lines, not the parsed payload"
+    );
+}
+
+#[tokio::test]
+async fn a_non_2xx_body_reaches_the_tap_whole() {
+    let error = serde_json::json!({
+        "error": {"message": "the request was malformed", "type": "invalid_request_error"}
+    })
+    .to_string();
+    let server = serve(400, &[("Content-Type", "application/json")], &error, 1).await;
+    let tap = Recording::new();
+    let client = openai_tapped(&server, &tap);
+    let outcome = client
+        .create_message(&StreamRequest::new(vec![Message::user("hello")]))
+        .await;
+    assert!(outcome.is_err(), "the client reports the failure");
+
+    let chunks = tap.chunks.lock().expect("chunks lock");
+    assert_eq!(chunks.len(), 1, "the error body arrives once: {chunks:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&chunks[0].data),
+        error,
+        "whole, as the server sent it"
+    );
+    let ends = tap.ends.lock().expect("ends lock");
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0].outcome, WireOutcome::Failed);
+    let log = tap.log.lock().expect("log lock");
+    let shapes: Vec<&str> = log
+        .iter()
+        .map(|entry| entry.split(' ').next().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        shapes,
+        vec!["request", "response", "chunk", "end"],
+        "the body reaches the host before the client's error ends the exchange"
+    );
+}
+
+#[tokio::test]
+async fn a_get_probe_is_tapped_without_a_body() {
+    let server = serve(
+        200,
+        &[("Content-Type", "application/json")],
+        "{\"data\":[]}",
+        1,
+    )
+    .await;
+    let tap = Recording::new();
+    let client = openai_tapped(&server, &tap);
+    client.ping().await.expect("the probe answers");
+
+    let requests = tap.requests.lock().expect("requests lock");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert!(requests[0].url.ends_with("/models"), "{}", requests[0].url);
+    assert!(requests[0].body.is_empty(), "a probe sends no body");
+    let received = server.received.lock().expect("received lock");
+    assert!(
+        body_of(&received[0]).is_empty(),
+        "and neither does the wire"
+    );
+    let chunks = tap.chunks.lock().expect("chunks lock");
+    assert!(
+        chunks.is_empty(),
+        "the listing's body is the probe's to read, not the tap's"
+    );
+    let responses = tap.responses.lock().expect("responses lock");
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0].status, 200);
+    let ends = tap.ends.lock().expect("ends lock");
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0].outcome, WireOutcome::Succeeded);
+    assert_eq!(ends[0].bytes_out, 0);
+}
+
+#[tokio::test]
+async fn an_untapped_client_sends_the_bytes_a_tapped_one_reports() {
+    let body = openai_completion();
+    let untapped_server = serve(200, &[("Content-Type", "application/json")], &body, 1).await;
+    let tapped_server = serve(200, &[("Content-Type", "application/json")], &body, 1).await;
+
+    let untapped = OpenAiClient::builder()
+        .with_api_key("sk-wire-secret")
+        .with_base_url(format!("{}/v1", untapped_server.base_url))
+        .with_model("wire-model")
+        .build()
+        .expect("the untapped client builds");
+    untapped
+        .create_message(&StreamRequest::new(vec![Message::user("hello")]))
+        .await
+        .expect("the untapped client answers");
+
+    let tap = Recording::new();
+    let client = openai_tapped(&tapped_server, &tap);
+    client
+        .create_message(&StreamRequest::new(vec![Message::user("hello")]))
+        .await
+        .expect("the tapped client answers");
+
+    let untapped_sent =
+        body_of(&untapped_server.received.lock().expect("received lock")[0]).to_vec();
+    let tapped_sent = body_of(&tapped_server.received.lock().expect("received lock")[0]).to_vec();
+    let reported = tap.requests.lock().expect("requests lock")[0].body.clone();
+    assert_eq!(
+        untapped_sent, tapped_sent,
+        "a tap does not change what leaves"
+    );
+    assert_eq!(reported, tapped_sent, "and the tap reports exactly that");
+}

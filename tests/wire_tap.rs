@@ -1242,8 +1242,10 @@ async fn a_gemini_error_frame_reaches_the_tap_before_the_exchange_fails() {
     );
 }
 
-/// The bytes of the first frame in a stream fixture: everything before the
-/// blank line, which belongs to no frame.
+/// The bytes of the first frame in a stream fixture.
+///
+/// Everything before the blank line, which belongs to no frame, plus the
+/// newline that ends the frame's last line.
 fn chunks_len(stream: &str) -> u64 {
     stream
         .split("\n\n")

@@ -60,7 +60,10 @@ pub(super) struct SseReader {
     /// Only a line with nothing but its ending counts as blank — a line of
     /// bare whitespace is a field line to the capture, as it is on the
     /// wire — and a frame stops growing at [`SSE_MAX_BUFFER`], so a
-    /// provider that never sends a blank line cannot grow it without bound.
+    /// provider that never sends a blank line cannot grow it without
+    /// bound; once a line would cross the bound, the rest of that frame is
+    /// refused with it, so the host never sees a frame's head joined to a
+    /// later line's bytes.
     /// Lines are accumulated only under the `wire-tap` feature; otherwise
     /// every frame is empty.
     pub(super) frame: Vec<u8>,
@@ -74,6 +77,15 @@ pub(super) struct SseReader {
     /// this flag is what tells that line to clear the accumulator first.
     /// Reading a frame does not clear the flag; only a non-blank line does.
     pub(super) frame_done: bool,
+
+    /// Whether a line of the frame in progress was refused by the bound,
+    /// so the rest of that frame is refused with it.
+    ///
+    /// Set when the next line would cross [`SSE_MAX_BUFFER`] and cleared
+    /// when a new frame's first line arrives, so what
+    /// [`take_frame`](Self::take_frame) hands back is the prefix that fit,
+    /// whole lines only — never a frame's head joined to a later line.
+    pub(super) frame_truncated: bool,
 }
 
 impl SseReader {
@@ -94,6 +106,7 @@ impl SseReader {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         }
     }
 
@@ -135,9 +148,16 @@ impl SseReader {
                 if self.frame_done {
                     self.frame.clear();
                     self.frame_done = false;
+                    self.frame_truncated = false;
                 }
-                if self.frame.len().saturating_add(line.len()) <= SSE_MAX_BUFFER {
+                if self.frame_truncated {
+                    // A line the bound refused: the rest of this frame is
+                    // refused with it, so the host never sees nonadjacent
+                    // bytes joined as one frame.
+                } else if self.frame.len().saturating_add(line.len()) <= SSE_MAX_BUFFER {
                     self.frame.extend_from_slice(line.as_bytes());
+                } else {
+                    self.frame_truncated = true;
                 }
             }
         }
@@ -203,6 +223,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         let result = reader.take_line();
         assert!(result.is_err(), "invalid UTF-8 must surface as an error");
@@ -218,6 +239,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         let err = reader
             .next_chunk()
@@ -238,6 +260,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         let line = reader.take_line().unwrap().unwrap();
         assert_eq!(line, "data: hello");
@@ -256,6 +279,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         assert_eq!(reader.take_line().unwrap().unwrap(), "event: x");
         assert_eq!(reader.take_line().unwrap().unwrap(), "data: 1");
@@ -293,6 +317,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         assert_eq!(reader.take_line().unwrap().unwrap(), "data: x");
         assert_eq!(
@@ -315,19 +340,30 @@ mod tests {
 
     /// A frame stops growing at the buffer bound: a provider that never sends
     /// a blank line cannot grow the capture without bound. Lines are admitted
-    /// whole while they fit, and the rest are dropped from the capture.
+    /// whole while they fit, and once one would cross the bound the rest of
+    /// that frame is refused with it, so a later small line is never joined
+    /// onto the frame's head; the next frame starts clean.
     #[cfg(feature = "wire-tap")]
     #[test]
     fn a_frame_stops_growing_at_the_buffer_bound() {
-        // Twelve lines of 100 001 bytes: 1 200 012 in all, past the bound.
+        // Twelve lines of 100 001 bytes — 1 200 012 in all, past the bound —
+        // then a small line the bound would admit on its own, the blank line
+        // that ends the frame, and a fresh frame after it.
         let line = format!("{}\n", "x".repeat(100_000));
+        let buf: Vec<u8> = line
+            .repeat(12)
+            .into_bytes()
+            .into_iter()
+            .chain(b"data: {}\n\ndata: next\n\n".iter().copied())
+            .collect();
         let mut reader = SseReader {
             bytes: Box::pin(futures::stream::empty()),
-            buf: line.repeat(12).into_bytes(),
+            buf,
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         for _ in 0..12 {
             assert!(reader.take_line().unwrap().is_some());
@@ -342,6 +378,29 @@ mod tests {
             10 * line.len(),
             "the ten lines that fit whole are kept; the two that would cross the bound are not"
         );
+        assert!(reader.frame_truncated, "and the frame knows it was cut");
+        assert_eq!(reader.take_line().unwrap().unwrap(), "data: {}");
+        assert_eq!(
+            reader.frame.len(),
+            10 * line.len(),
+            "a small line after a refused one is refused too: the host never sees the frame's head joined to a later line's bytes"
+        );
+        assert_eq!(reader.take_line().unwrap().unwrap(), "");
+        let prefix = reader.frame.clone();
+        assert_eq!(
+            prefix.len(),
+            10 * line.len(),
+            "the prefix that fit, whole lines only"
+        );
+        assert_eq!(
+            reader.take_frame(),
+            prefix,
+            "the frame handed over is that prefix"
+        );
+        assert_eq!(reader.take_line().unwrap().unwrap(), "data: next");
+        assert!(!reader.frame_truncated, "the next frame starts clean");
+        assert_eq!(reader.take_line().unwrap().unwrap(), "");
+        assert_eq!(reader.take_frame(), b"data: next\n".to_vec());
         assert!(reader.buf.is_empty(), "every line was still parsed");
     }
 }

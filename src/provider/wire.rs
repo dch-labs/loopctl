@@ -126,12 +126,17 @@ pub trait WireTap: Send + Sync {
     fn on_response(&self, exchange: WireExchangeId, head: WireResponseHead<'_>);
 
     /// One frame of the body: an SSE event as it arrived, or a non-streaming
-    /// body whole.
+    /// body as the client read it.
     ///
     /// Fires once per frame a streaming provider's loop consumes — the
     /// frame's raw lines, not the parsed payload — and once for a body read
     /// whole, including the diagnostic body of a non-2xx answer. Nothing is
-    /// truncated or redacted here: what to keep is the host's policy.
+    /// redacted here, and what to keep is the host's policy; the two reads
+    /// the client bounds arrive bounded, as it read them. A diagnostic body
+    /// is read to 8 `KiB` — nothing when `Content-Length` declares more than
+    /// that, the first 8 `KiB` otherwise — and a captured SSE frame stops at
+    /// its reader's 1 `MiB` bound, the lines from the first that would cross
+    /// it left out of the frame.
     fn on_chunk(&self, exchange: WireExchangeId, chunk: WireChunk<'_>);
 
     /// The exchange is over, however it ended.
@@ -250,10 +255,10 @@ pub struct WireChunk<'a> {
     pub event: &'a str,
 
     /// The whole frame as received — the `event:` and `data:` lines — or the
-    /// body's bytes.
+    /// body's bytes as the client read them.
     ///
     /// Nothing is parsed out or stripped, so a host that wants the payload decodes the `data:` line itself from the bytes the server sent.
-    /// A body that is not a stream arrives in one chunk, and an error body arrives whole.
+    /// A body that is not a stream arrives in one chunk. An error body is the exception to "whole": it is read to 8 `KiB`, so it arrives empty when `Content-Length` declares more and as its first 8 `KiB` otherwise, and a captured SSE frame past its reader's 1 `MiB` bound arrives as the prefix that fit — the limits [`WireTap::on_chunk`] names.
     pub data: &'a [u8],
 }
 

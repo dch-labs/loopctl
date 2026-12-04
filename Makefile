@@ -11,18 +11,20 @@ check-default:
 check-no-default:
 	cargo clippy --all-targets --no-default-features -- -D warnings
 
-# Every provider feature compiles on its own: an all-features build never
-# shows a wire-tap-only gate left on a builder every provider needs.
+# Every provider feature compiles on its own, tests included: an all-features
+# build never shows a gate left on an item every provider needs, nor an item
+# whose gate a neighbour took.
 check-features:
-	cargo check --features openai
-	cargo check --features anthropic
-	cargo check --features gemini
-	cargo check --features bedrock
-	cargo check --features ollama
-	cargo check --features vector_index
-	cargo check --features ollama,vector_index
-	cargo check --features wire-tap
-	cargo check --features providers
+	cargo check --features openai --tests
+	cargo check --features anthropic --tests
+	cargo check --features gemini --tests
+	cargo check --features bedrock --tests
+	cargo check --features ollama --tests
+	cargo check --features vector_index --tests
+	cargo check --features openai,vector_index --tests
+	cargo check --features ollama,vector_index --tests
+	cargo check --features wire-tap --tests
+	cargo check --features providers --tests
 
 test:
 	cargo test

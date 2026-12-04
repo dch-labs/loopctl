@@ -22,7 +22,9 @@
     clippy::let_underscore_must_use
 )]
 
-use loopctl::provider::embeddings::{OllamaEmbedder, OpenAiEmbedder};
+#[cfg(feature = "ollama")]
+use loopctl::provider::embeddings::OllamaEmbedder;
+use loopctl::provider::embeddings::OpenAiEmbedder;
 
 /// An OpenAI embedder pointed at `server`, carrying the wire-test key.
 ///
@@ -799,7 +801,9 @@ mod exchange_pins {
 
     use std::sync::{Arc, Mutex};
 
-    use loopctl::provider::embeddings::{OllamaEmbedder, OpenAiEmbedder};
+    #[cfg(feature = "ollama")]
+    use loopctl::provider::embeddings::OllamaEmbedder;
+    use loopctl::provider::embeddings::OpenAiEmbedder;
     use loopctl::provider::wire::{
         WireChunk, WireExchange, WireExchangeId, WireOutcome, WireRequestHead, WireResponseHead,
         WireTap,

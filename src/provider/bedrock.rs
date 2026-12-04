@@ -1777,8 +1777,10 @@ impl BedrockStreamState {
 
     /// End the stream's exchange as completed.
     ///
-    /// Called once the final events are emitted and the response body was
-    /// read to the end the client expected; the state is left detached.
+    /// Called when the provider's terminal event is in hand and again once
+    /// the body is read to the end, whichever comes first, so a consumer
+    /// that stops at the terminal event still sees a completed exchange.
+    /// The state is left detached, so the second call reports nothing.
     fn end_wire_ok(&mut self) {
         std::mem::take(&mut self.exchange).end_ok();
     }
@@ -2347,20 +2349,26 @@ impl ApiClient for BedrockClient {
                             .with_provider_meta(meta.clone()),
                     ))?,
                 };
-                for ev in state
+                let events = state
                     .process_bytes(bytes.as_ref())
-                    .map_err(|error| state.report_wire_error(error))?
+                    .map_err(|error| state.report_wire_error(error))?;
+                if events
+                    .iter()
+                    .any(|ev| matches!(ev, StreamEvent::MessageStop))
                 {
+                    state.end_wire_ok();
+                }
+                for ev in events {
                     yield ev;
                 }
             }
-            for ev in state
+            let finish = state
                 .finish()
-                .map_err(|error| state.report_wire_error(error))?
-            {
+                .map_err(|error| state.report_wire_error(error))?;
+            state.end_wire_ok();
+            for ev in finish {
                 yield ev;
             }
-            state.end_wire_ok();
         })
     }
 

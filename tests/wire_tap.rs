@@ -42,6 +42,7 @@ use loopctl::provider::wire::{
     WireRequestHead, WireResponseHead, WireTap,
 };
 use loopctl::provider::{AnthropicClient, GeminiClient, OpenAiClient};
+use loopctl::stream::StreamEvent;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -206,6 +207,48 @@ async fn serve_bytes(
             let (mut sock, _) = listener.accept().await.expect("a client arrives");
             let raw = read_request(&mut sock).await;
             recorded.lock().expect("received lock").push(raw);
+            sock.write_all(&response).await.expect("the answer leaves");
+            sock.flush().await.expect("the answer flushes");
+        }
+    });
+    WireServer {
+        base_url: format!("http://{addr}"),
+        received,
+    }
+}
+
+/// Serve each request with the first route whose path appears in its
+/// request line, for an endpoint that answers its routes differently.
+///
+/// Each route is `(path, status, body)`; a request matching no route gets
+/// the first.
+async fn serve_routing(routes: &[(&str, u16, &str)], count: usize) -> WireServer {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("an ephemeral port binds");
+    let addr = listener.local_addr().expect("a bound address");
+    let answers: Vec<(String, Vec<u8>)> = routes
+        .iter()
+        .map(|(path, status, body)| {
+            let head = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            ((*path).to_string(), head.into_bytes().into_iter().chain(body.as_bytes().iter().copied()).collect())
+        })
+        .collect();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&received);
+    tokio::spawn(async move {
+        for _ in 0..count {
+            let (mut sock, _) = listener.accept().await.expect("a client arrives");
+            let raw = read_request(&mut sock).await;
+            recorded.lock().expect("received lock").push(raw.clone());
+            let line = request_line(&raw);
+            let response = answers
+                .iter()
+                .find(|(path, _)| line.contains(path.as_str()))
+                .map_or_else(|| answers[0].1.clone(), |(_, response)| response.clone());
             sock.write_all(&response).await.expect("the answer leaves");
             sock.flush().await.expect("the answer flushes");
         }
@@ -1041,4 +1084,105 @@ async fn a_binary_error_body_reaches_the_tap_as_the_bytes_that_arrived() {
         ends[0].bytes_in, 4,
         "one byte in, one byte counted — not the three a replacement character would make"
     );
+}
+
+/// A document that decodes but is not the route's catalog fails the
+/// exchange like one that does not decode.
+///
+/// A valid empty catalog completes it instead — on the primary route
+/// and on OpenAI's `/api/tags` fallback alike.
+#[tokio::test]
+async fn a_listing_that_is_not_the_route_s_catalog_fails_the_exchange() {
+    let empties: [(&str, &str); 3] = [
+        ("openai", r#"{"data":[]}"#),
+        ("anthropic", r#"{"data":[],"has_more":false}"#),
+        ("gemini", r#"{"models":[]}"#),
+    ];
+    for (provider, empty) in empties {
+        {
+            let server = serve(200, &[("Content-Type", "application/json")], "{}", 1).await;
+            let tap = Recording::new();
+            let client = tapped(provider, &server, &tap);
+            assert!(
+                client.list_models().await.is_err(),
+                "{provider}: the client refuses a document with no catalog"
+            );
+            let chunks = tap.chunks.lock().expect("chunks lock");
+            assert_eq!(chunks.len(), 1, "{provider}: {chunks:?}");
+            assert_eq!(chunks[0].data, b"{}", "{provider}");
+            drop(chunks);
+            let ends = tap.ends.lock().expect("ends lock");
+            assert_eq!(
+                ends[0].outcome,
+                WireOutcome::Failed,
+                "{provider}: decoded, but not the catalog this route serves"
+            );
+        }
+        let server = serve(200, &[("Content-Type", "application/json")], empty, 1).await;
+        let tap = Recording::new();
+        let client = tapped(provider, &server, &tap);
+        let models = client.list_models().await.expect("an empty catalog lists");
+        assert!(models.is_empty(), "{provider}");
+        let ends = tap.ends.lock().expect("ends lock");
+        assert_eq!(
+            ends[0].outcome,
+            WireOutcome::Succeeded,
+            "{provider}: a valid empty catalog completes the exchange"
+        );
+    }
+
+    // The fallback route holds its exchange open through its own
+    // catalog's validation too.
+    let routes: [(&str, u16, &str); 2] = [("/v1/models", 404, ""), ("/api/tags", 200, "{}")];
+    let server = serve_routing(&routes, 2).await;
+    let tap = Recording::new();
+    let client = tapped("openai", &server, &tap);
+    assert!(client.list_models().await.is_err());
+    let ends = tap.ends.lock().expect("ends lock");
+    assert_eq!(
+        ends.len(),
+        2,
+        "the refused primary and the fallback each end"
+    );
+    assert_eq!(
+        ends[1].outcome,
+        WireOutcome::Failed,
+        "the fallback's catalog is validated too"
+    );
+}
+
+/// A stream's exchange completes before its terminal event is handed
+/// over.
+///
+/// A consumer that stops at the `MessageStop` and drops the stream
+/// sees a completed exchange, never a cancelled one.
+#[tokio::test]
+async fn a_stream_dropped_after_its_terminal_event_completes_the_exchange() {
+    let cases: [(&str, String); 3] = [
+        ("openai", openai_stream()),
+        ("anthropic", anthropic_stream()),
+        ("gemini", gemini_stream()),
+    ];
+    for (provider, body) in cases {
+        let server = serve(200, &[("Content-Type", "text/event-stream")], &body, 1).await;
+        let tap = Recording::new();
+        let client = tapped(provider, &server, &tap);
+        let mut stream = client.stream_messages(&StreamRequest::new(vec![Message::user("hello")]));
+        let mut stopped = false;
+        while let Some(item) = stream.next().await {
+            if matches!(item, Ok(StreamEvent::MessageStop)) {
+                stopped = true;
+                break;
+            }
+        }
+        drop(stream);
+        assert!(stopped, "{provider}: the fixture reaches a MessageStop");
+        let ends = tap.ends.lock().expect("ends lock");
+        assert_eq!(ends.len(), 1, "{provider}: {ends:?}");
+        assert_eq!(
+            ends[0].outcome,
+            WireOutcome::Succeeded,
+            "{provider}: the exchange was complete before the terminal event left"
+        );
+    }
 }

@@ -640,7 +640,7 @@ fn test_the_test_gate_reads_the_predicate_not_the_substring() {
         );
     }
     assert_eq!(
-        test_gate("not(all(not(test), feature = \"x\")))"),
+        test_gate("not(all(not(test), feature = \"x\"))"),
         TestGate::Either,
         "a negated conjunction is read by what it can be, not by flipping its parts: it holds in test builds and in production with the feature off"
     );

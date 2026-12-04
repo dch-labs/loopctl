@@ -702,18 +702,29 @@ impl ApiClient for GeminiClient {
                 if emitter.error_recorded() {
                     break;
                 }
-                for ev in emitter.drain() {
+                let events = emitter.drain();
+                if events
+                    .iter()
+                    .any(|ev| matches!(ev, StreamEvent::MessageStop))
+                {
+                    std::mem::take(&mut exchange).end_ok();
+                }
+                for ev in events {
                     yield ev;
                 }
             }
 
-            for ev in emitter
+            let finish = emitter
                 .finish()
-                .map_err(|error| exchange.report_error(error.with_provider_meta(meta.clone())))?
-            {
+                .map_err(|error| exchange.report_error(error.with_provider_meta(meta.clone())))?;
+            // The body is read to its end and decoded, so the exchange is
+            // complete before its terminal events leave: a consumer that
+            // stops at the MessageStop still sees it completed, never
+            // cancelled.
+            exchange.end_ok();
+            for ev in finish {
                 yield ev;
             }
-            exchange.end_ok();
         })
     }
 
@@ -4481,6 +4492,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         assert_eq!(reader.take_line().unwrap().unwrap(), "data: hello");
         assert!(reader.buf.is_empty());
@@ -4495,6 +4507,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         assert!(reader.take_line().unwrap().is_none());
     }
@@ -4508,6 +4521,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         assert_eq!(reader.take_line().unwrap().unwrap(), "line1");
         assert_eq!(reader.take_line().unwrap().unwrap(), "line2");
@@ -4522,6 +4536,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         assert_eq!(reader.take_line().unwrap().unwrap(), "data: hi");
     }
@@ -4570,6 +4585,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         assert_eq!(
             reader.take_line().unwrap(),
@@ -4591,6 +4607,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         let result = reader.next_gemini_data(|_| {}).await.unwrap();
         assert!(result.is_some());
@@ -4610,6 +4627,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         // First call should skip malformed and return the valid one.
         let result = reader.next_gemini_data(|_| {}).await.unwrap();
@@ -4629,6 +4647,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         let result = reader.next_gemini_data(|_| {}).await;
         assert!(result.is_err(), "should error on buffer overflow");
@@ -5626,6 +5645,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         let parsed = reader
             .next_gemini_data(|_| {})
@@ -5823,6 +5843,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         let parsed = reader
             .next_gemini_data(|_| {})

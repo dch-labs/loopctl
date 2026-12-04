@@ -569,6 +569,7 @@ impl std::fmt::Debug for OllamaEmbedder {
     }
 }
 
+#[cfg(feature = "ollama")]
 impl OllamaEmbedder {
     /// The embedder's wire slot: the tap the host installed, or none.
     ///

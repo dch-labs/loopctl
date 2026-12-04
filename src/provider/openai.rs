@@ -849,22 +849,28 @@ impl OpenAiClient {
         .await
     }
 
-    /// Read an answered listing response into a JSON document.
+    /// Read an answered listing response into the catalog its route
+    /// promises.
     ///
     /// The shared reading step behind both listing spellings — the
     /// failure text is identical whichever route produced the response,
     /// so it names the listing the caller asked about, never one
-    /// spelling's route over the other's.
+    /// spelling's route over the other's. The exchange stays open through
+    /// the catalog's own validation, so a document that decodes but is not
+    /// the catalog this route serves fails the exchange like a body that
+    /// does not decode, while a valid empty catalog completes it.
     ///
     /// # Errors
     ///
-    /// [`ApiError::http`] when the answered body cannot be read, or
-    /// [`ApiError::Json`] when it is not a JSON document.
-    async fn read_listing_json(
+    /// [`ApiError::http`] when the answered body cannot be read,
+    /// [`ApiError::Json`] when it is not a JSON document, and whatever
+    /// `parse` reports when the document is not the expected catalog.
+    async fn read_listing_json<T>(
         &self,
         response: reqwest::Response,
         mut exchange: super::wire::WireTapExchange,
-    ) -> Result<Value, ApiError> {
+        parse: fn(&Value) -> Result<T, ApiError>,
+    ) -> Result<T, ApiError> {
         let body = match super::read_bounded_body(response).await {
             Ok(body) => body,
             Err(error) => return Err(exchange.fail(error)),
@@ -872,8 +878,9 @@ impl OpenAiClient {
         exchange.on_chunk("", &body);
         let value =
             serde_json::from_slice(&body).map_err(|error| exchange.report_error(error.into()))?;
+        let catalog = parse(&value).map_err(|error| exchange.report_error(error))?;
         exchange.end_ok();
-        Ok(value)
+        Ok(catalog)
     }
 
     /// Map an OpenAI `/models` document to listing entries.
@@ -1052,14 +1059,14 @@ impl ApiClient for OpenAiClient {
         Box::pin(async move {
             match self.fetch_model_listing().await {
                 Ok((response, exchange)) => {
-                    let value = self.read_listing_json(response, exchange).await?;
-                    Self::parse_openai_models(&value)
+                    self.read_listing_json(response, exchange, Self::parse_openai_models)
+                        .await
                 }
                 Err(err) if err.http_status() == Some(404) => {
                     match self.fetch_ollama_tags().await {
                         Ok((response, exchange)) => {
-                            let value = self.read_listing_json(response, exchange).await?;
-                            Self::parse_ollama_tags(&value)
+                            self.read_listing_json(response, exchange, Self::parse_ollama_tags)
+                                .await
                         }
                         Err(_) => Err(err),
                     }
@@ -1190,13 +1197,17 @@ impl ApiClient for OpenAiClient {
                 exchange.on_chunk("", &tail);
             }
 
-            for ev in emitter
+            let finish = emitter
                 .finish()
-                .map_err(|error| exchange.report_error(error.with_provider_meta(meta.clone())))?
-            {
+                .map_err(|error| exchange.report_error(error.with_provider_meta(meta.clone())))?;
+            // The body is read to its end and decoded, so the exchange is
+            // complete before its terminal events leave: a consumer that
+            // stops at the MessageStop still sees it completed, never
+            // cancelled.
+            exchange.end_ok();
+            for ev in finish {
                 yield ev;
             }
-            exchange.end_ok();
         })
     }
 
@@ -1319,13 +1330,17 @@ impl ApiClient for OpenAiClient {
                 exchange.on_chunk("", &tail);
             }
 
-            for ev in emitter
+            let finish = emitter
                 .finish()
-                .map_err(|error| exchange.report_error(error.with_provider_meta(meta.clone())))?
-            {
+                .map_err(|error| exchange.report_error(error.with_provider_meta(meta.clone())))?;
+            // The body is read to its end and decoded, so the exchange is
+            // complete before its terminal events leave: a consumer that
+            // stops at the MessageStop still sees it completed, never
+            // cancelled.
+            exchange.end_ok();
+            for ev in finish {
                 yield ev;
             }
-            exchange.end_ok();
         })
     }
 
@@ -5412,6 +5427,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         let line = reader.take_line().unwrap().unwrap();
         assert_eq!(line, "data: hello");
@@ -5426,6 +5442,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         assert!(reader.take_line().unwrap().is_none());
     }
@@ -5438,6 +5455,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         assert_eq!(reader.take_line().unwrap().unwrap(), "line1");
         assert_eq!(reader.take_line().unwrap().unwrap(), "line2");
@@ -5451,6 +5469,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         let line = reader.take_line().unwrap().unwrap();
         assert_eq!(line, "data: hi");
@@ -5474,6 +5493,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         assert_eq!(reader.take_line().unwrap(), Some("data: hello".to_string()));
         assert_eq!(reader.take_line().unwrap(), Some("data: world".to_string()));
@@ -5491,6 +5511,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         let result = reader.next_openai_data().await.unwrap();
         assert!(result.is_some());
@@ -5508,6 +5529,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         let result = reader.next_openai_data().await.unwrap();
         assert!(result.is_none());
@@ -5523,6 +5545,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         let result = reader.next_openai_data().await;
         assert!(result.is_err(), "should error on buffer overflow");
@@ -6764,6 +6787,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         let parsed = reader
             .next_openai_data()
@@ -6808,6 +6832,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         let parsed = reader
             .next_openai_data()
@@ -6830,6 +6855,7 @@ mod tests {
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
+            frame_truncated: false,
         };
         let first = reader
             .next_openai_data()

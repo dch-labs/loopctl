@@ -49,7 +49,7 @@ enum Instruments {
 /// Handle installed process-wide while the metrics pipeline is active.
 ///
 /// [`export_metrics`](crate::export_metrics) reaches the pipeline through
-/// [`active_meter`] rather than through a handle it was handed, because a
+/// [`active_meter_handle`] rather than through a handle it was handed, because a
 /// metric export has none of its own: the host calls it from a ticker or
 /// at run end and expects whatever pipeline is installed to serve. The
 /// slot is set-once, so a second install in the same process exports
@@ -256,13 +256,37 @@ pub(crate) fn install_meter_handle(meter: Meter) -> Arc<MeterHandle> {
     handle
 }
 
+/// The meter behind a pipeline slot, if the slot holds one.
+///
+/// A clone of the handle's meter — one pointer — so the handle's delta
+/// ledger and shutdown mark stay with the crate. Shared by the
+/// process-wide accessor and its test, which needs a slot of its own.
+fn pipeline_meter(slot: &OnceLock<Arc<MeterHandle>>) -> Option<Meter> {
+    slot.get().map(|handle| handle.meter.clone())
+}
+
 /// The installed pipeline handle, if this process has one.
 ///
 /// `None` before the first [`install_meter`] — or forever, in a
 /// traces-only process; [`export_metrics`](crate::export_metrics)
 /// reads this to answer its `NoMetricsPipeline` error.
-pub(crate) fn active_meter() -> Option<Arc<MeterHandle>> {
+pub(crate) fn active_meter_handle() -> Option<Arc<MeterHandle>> {
     ACTIVE_METER.get().cloned()
+}
+
+/// The pipeline's meter, if this process has one.
+///
+/// `None` before the first [`install_meter`] — or forever, in a
+/// traces-only process. A host that keeps its own series exports them on
+/// the meter this hands back, so they leave through the same pipeline and
+/// the same shutdown as [`export_metrics`](crate::export_metrics)'s; the
+/// meter is a clone, and the handle behind it — its delta ledger and
+/// shutdown mark — stays the crate's. Instruments a host builds on it
+/// scope to `loopctl-otel`'s instrumentation scope, which a backend shows
+/// as one scope beside loopctl's own series.
+#[must_use = "a meter exports nothing until instruments are built on it"]
+pub fn active_meter() -> Option<Meter> {
+    pipeline_meter(&ACTIVE_METER)
 }
 
 /// Upper bound on the samples one bucket contributes to a replay.
@@ -700,14 +724,37 @@ pub fn registry_attributes(snapshot: &RegistrySnapshot) -> Vec<KeyValue> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::missing_panics_doc)]
-
     use loopctl::metrics::AgentMetrics;
 
     use super::*;
 
     const REGISTRY: u64 = 0xA1;
     const REPLACEMENT: u64 = 0xB2;
+
+    #[test]
+    fn active_meter_is_none_before_a_pipeline_and_the_meter_after() {
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry::metrics::NoopMeterProvider;
+
+        let fresh: OnceLock<Arc<MeterHandle>> = OnceLock::new();
+        assert!(
+            pipeline_meter(&fresh).is_none(),
+            "a slot no pipeline filled hands back no meter"
+        );
+        assert!(
+            fresh
+                .set(Arc::new(MeterHandle::new(
+                    NoopMeterProvider::new().meter("host-probe"),
+                )))
+                .is_ok(),
+            "a fresh slot takes its handle"
+        );
+        let meter = pipeline_meter(&fresh).expect("a filled slot hands back its meter");
+        let _counter = meter.u64_counter("host.series");
+        let _gauge = meter.f64_gauge("host.series");
+
+        let _accessor: Option<Meter> = active_meter();
+    }
 
     #[test]
     fn exports_after_shutdown_report_it() {

@@ -102,7 +102,7 @@ async fn spawn_tls_mock_with(responses: Vec<Vec<u8>>, client_roots_pem: Option<&
         .expect("the key PEM parses")
         .expect("the key is present");
     let builder = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .expect("the versions negotiate");
@@ -116,7 +116,7 @@ async fn spawn_tls_mock_with(responses: Vec<Vec<u8>>, client_roots_pem: Option<&
             roots.add_parsable_certificates(root_certs);
             let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
                 Arc::new(roots),
-                Arc::new(rustls::crypto::ring::default_provider()),
+                Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
             )
             .build()
             .expect("the client verifier builds");
@@ -719,7 +719,7 @@ async fn spawn_tls_mock_paced(answers: Vec<Vec<Vec<u8>>>) -> TlsMock {
         .expect("the key PEM parses")
         .expect("the key is present");
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .expect("the versions negotiate")
@@ -784,7 +784,7 @@ async fn spawn_tls_mock_ipv6(responses: Vec<Vec<u8>>) -> TlsMock {
         .expect("the key PEM parses")
         .expect("the key is present");
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .expect("the versions negotiate")

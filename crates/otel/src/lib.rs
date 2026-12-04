@@ -40,6 +40,23 @@
 //! [`RegistrySnapshot`]: loopctl::metrics::RegistrySnapshot
 
 #![warn(missing_docs, missing_debug_implementations)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::missing_panics_doc,
+        clippy::missing_errors_doc,
+        clippy::unnecessary_wraps,
+        clippy::clone_on_ref_ptr,
+        clippy::doc_markdown,
+        clippy::field_reassign_with_default,
+        clippy::used_underscore_items,
+        clippy::wildcard_imports,
+    )
+)]
 
 pub mod layer;
 pub mod mapping;
@@ -513,7 +530,7 @@ pub fn export_metrics(
     agent: Option<&AgentMetrics>,
     registry: &MetricsRegistry,
 ) -> Result<(), OtelInstallError> {
-    let meter = metrics::active_meter().ok_or(OtelInstallError::NoMetricsPipeline)?;
+    let meter = metrics::active_meter_handle().ok_or(OtelInstallError::NoMetricsPipeline)?;
     let registry_id = registry.generation();
     let mut recorded = metrics::record_registry(&meter, registry_id, &registry.snapshot());
     if let Some(agent) = agent {
@@ -706,8 +723,6 @@ fn compose_layer(
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::missing_panics_doc, clippy::expect_used)]
-
     use super::*;
 
     #[test]

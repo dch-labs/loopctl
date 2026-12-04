@@ -88,8 +88,12 @@
 //!
 //! The `query` field rides the turn span, which is DEBUG — a host filtering
 //! at DEBUG opts into user-content capture, mirroring `OTel`'s content-capture
-//! convention. Provider body capture remains [`forensics`](crate::provider)'s
+//! convention — unless the host turns the prompt off first through
+//! [`set_prompt_capture`], which keeps the tree at DEBUG and leaves the text
+//! out. Provider body capture remains [`forensics`](crate::provider)'s
 //! explicit, separately-targeted feature.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tracing::Level;
 
@@ -135,13 +139,15 @@ pub mod fields {
     /// it out of the standard namespace.
     pub const TURN: &str = "turn";
 
-    /// Turn input text — DEBUG-only, host-filterable.
+    /// Turn input text — DEBUG-only, host-filterable, and behind the
+    /// prompt-capture switch.
     ///
     /// Rides the DEBUG turn span, recorded when the turn is assembled
     /// — steering injections included, the same string the turn-start
     /// observers receive — so a host filtering at DEBUG opts into
-    /// user-content capture; at INFO and above the span (and the text)
-    /// never materializes.
+    /// user-content capture unless it turns the prompt off through
+    /// [`set_prompt_capture`](super::set_prompt_capture) before its first
+    /// run; at INFO and above the span (and the text) never materializes.
     pub const QUERY: &str = "query";
 
     /// Tool name as `OTel GenAI` spells it for `execute_tool` spans.
@@ -438,6 +444,35 @@ pub fn tool_span(ctx: &ToolPreContext) -> tracing::Span {
     )
 }
 
+/// Whether the turn span carries the assembled prompt under `query`.
+///
+/// On by default, so the exported turn span is what it always was. A host
+/// that filters `loopctl::engine` at `DEBUG` for the span tree and must not
+/// send the prompt turns it off through [`set_prompt_capture`] before its
+/// first run; the switch is process-wide, and a host that captures the
+/// prompt for some sinks and not others sets it once for the strictest
+/// policy it serves. Read back through [`prompt_capture`].
+static PROMPT_CAPTURE: AtomicBool = AtomicBool::new(true);
+
+/// Sets whether [`record_turn_query`] records the prompt onto the turn span.
+///
+/// Process-wide and ordered with every other call: the last call before a
+/// turn's query is assembled decides that turn. Call it before the first
+/// run; a host with no prompt-capturing sink calls `set_prompt_capture(false)`
+/// once at startup.
+pub fn set_prompt_capture(on: bool) {
+    PROMPT_CAPTURE.store(on, Ordering::Relaxed);
+}
+
+/// Whether the turn span currently records the prompt.
+///
+/// The reading a host's self-check pins: `false` after
+/// `set_prompt_capture(false)`, `true` by default and after
+/// `set_prompt_capture(true)`.
+pub fn prompt_capture() -> bool {
+    PROMPT_CAPTURE.load(Ordering::Relaxed)
+}
+
 /// Records the turn's assembled input onto the current turn span.
 ///
 /// The span opens with `query` unset because the real text is only
@@ -454,8 +489,14 @@ pub fn tool_span(ctx: &ToolPreContext) -> tracing::Span {
 /// *never assembled* rather than *assembled as nothing*.
 /// The same name check as [`record_turn_end`] keeps stray callers from
 /// writing turn text onto someone else's span, and on a host that
-/// filters the span away the record is a no-op.
+/// filters the span away the record is a no-op. With the prompt-capture
+/// switch off ([`set_prompt_capture`]) the call returns before the
+/// record and the span exports without `query`, exactly as a turn that
+/// ended before assembly does.
 pub fn record_turn_query(query: &str) {
+    if !prompt_capture() {
+        return;
+    }
     let span = tracing::Span::current();
     if span.metadata().is_none_or(|meta| meta.name() != TURN_SPAN) {
         return;
@@ -764,14 +805,140 @@ pub fn error_type(err: &crate::error::LoopError) -> &'static str {
 mod tests {
     #![allow(clippy::missing_panics_doc)]
 
-    use super::error_type;
+    use std::sync::{Arc, Mutex};
+
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+
+    use super::{
+        TurnStartContext, error_type, fields, prompt_capture, record_turn_query,
+        set_prompt_capture, turn_span,
+    };
     use crate::error::LoopError;
 
-    /// Every named class plus the wildcard: `error.type` is a wire
-    /// vocabulary — a consumer's dashboard groups by it — so an arm
-    /// drifting here drifts silently on every exporter. Constructed
-    /// from real variants, never strings, so a payload change fails
-    /// the compile rather than the assertion.
+    /// Serializes the switch tests: the prompt-capture switch is
+    /// process-wide and the crate's tests run in parallel.
+    static SWITCH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Puts the switch back to its default when a test leaves it — by
+    /// return or by a failed assertion — so no later test inherits an
+    /// off switch.
+    struct RestoreCapture;
+
+    impl Drop for RestoreCapture {
+        fn drop(&mut self) {
+            set_prompt_capture(true);
+        }
+    }
+
+    /// A layer that keeps every value recorded on a span as `name=value`.
+    ///
+    /// String values land verbatim and everything else through `Debug`, so
+    /// a test can assert on the exact set a span recorded.
+    #[derive(Default)]
+    struct RecordCollector {
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl<S: tracing::Subscriber> Layer<S> for RecordCollector {
+        fn on_record(
+            &self,
+            _span: &tracing::span::Id,
+            values: &tracing::span::Record<'_>,
+            _ctx: Context<'_, S>,
+        ) {
+            struct Collect<'a>(&'a Mutex<Vec<String>>);
+
+            impl tracing::field::Visit for Collect<'_> {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    self.push(field, value);
+                }
+
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.push(field, &format!("{value:?}"));
+                }
+            }
+
+            impl Collect<'_> {
+                fn push(&mut self, field: &tracing::field::Field, value: &str) {
+                    self.0
+                        .lock()
+                        .expect("collector lock poisoned")
+                        .push(format!("{}={}", field.name(), value));
+                }
+            }
+            values.record(&mut Collect(&self.seen));
+        }
+    }
+
+    /// Runs `record` inside a fresh turn span under a subscriber that
+    /// keeps what the span records, and returns those `name=value`
+    /// entries.
+    ///
+    /// `set_default` is thread-local, so the only records collected are
+    /// this span's; the switch lock keeps the switch itself still while
+    /// the span is live.
+    fn recorded_on_a_turn_span(record: impl FnOnce(&tracing::Span)) -> Vec<String> {
+        let collector = RecordCollector::default();
+        let subscriber = tracing_subscriber::registry().with(RecordCollector {
+            seen: Arc::clone(&collector.seen),
+        });
+        let guard = tracing::subscriber::set_default(subscriber);
+        let span = turn_span(&TurnStartContext {
+            turn: 0,
+            query: String::new(),
+        });
+        let entered = span.enter();
+        record(&span);
+        drop(entered);
+        drop(guard);
+        collector
+            .seen
+            .lock()
+            .expect("collector lock poisoned")
+            .clone()
+    }
+
+    #[test]
+    fn the_switch_off_keeps_the_prompt_off_the_turn_span() {
+        let _lock = SWITCH_TEST_LOCK.lock().expect("switch lock poisoned");
+        let _restore = RestoreCapture;
+        set_prompt_capture(true);
+        let on = recorded_on_a_turn_span(|_| record_turn_query("secret"));
+        assert_eq!(
+            on,
+            vec![format!("{}=secret", fields::QUERY)],
+            "the default records the prompt"
+        );
+        assert!(prompt_capture(), "the default reads back on");
+        set_prompt_capture(false);
+        assert!(!prompt_capture(), "the switch reads back off");
+        let off = recorded_on_a_turn_span(|span| {
+            record_turn_query("secret");
+            span.record("outcome", "ok");
+        });
+        assert_eq!(
+            off,
+            vec!["outcome=ok".to_string()],
+            "an off switch keeps the prompt off the span while the span still records everything else"
+        );
+    }
+
+    #[test]
+    fn the_switch_defaults_on_and_reads_back_what_was_set() {
+        let _lock = SWITCH_TEST_LOCK.lock().expect("switch lock poisoned");
+        let _restore = RestoreCapture;
+        assert!(prompt_capture(), "on by default");
+        set_prompt_capture(false);
+        assert!(!prompt_capture(), "reads back off");
+        set_prompt_capture(true);
+        assert!(prompt_capture(), "reads back on");
+    }
+
     #[test]
     fn error_type_names_every_bounded_class() {
         let cases: Vec<(LoopError, &str)> = vec![
@@ -826,12 +993,6 @@ mod tests {
         }
     }
 
-    /// Variants the classifier does not name collapse to `"error"` —
-    /// boundedness is a property of the match, not of today's enum, and
-    /// adding a variant must never widen the exported vocabulary. Every
-    /// current unnamed variant is constructed here so a new arm cannot
-    /// land silently either: naming one in the classifier without
-    /// moving it out of this list fails the test.
     #[test]
     fn unnamed_variants_collapse_to_the_bounded_fallback() {
         for err in [

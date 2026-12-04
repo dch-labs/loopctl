@@ -870,10 +870,12 @@ impl ApiClient for AnthropicClient {
                 Err(error) => return Err(exchange.fail(error.with_provider_meta(meta.clone()))),
             };
             exchange.on_chunk("", &resp);
+            let raw = serde_json::from_slice::<Value>(&resp).map_err(|e| {
+                exchange.report_error(ApiError::http(e.to_string()).with_provider_meta(meta))
+            })?;
+            let response = Self::build_response(&raw);
             exchange.end_ok();
-            let raw = serde_json::from_slice::<Value>(&resp)
-                .map_err(|e| ApiError::http(e.to_string()).with_provider_meta(meta))?;
-            Ok(Self::build_response(&raw))
+            Ok(response)
         })
     }
 }

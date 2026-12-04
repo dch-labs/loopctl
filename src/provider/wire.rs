@@ -192,7 +192,9 @@ pub struct WireRequestHead<'a> {
     /// can tell the route and the model apart; only the values that could
     /// be a credential are replaced, [`REDACTED_QUERY_VALUE`] standing
     /// where each was. A `user:password@` prefix on the authority is
-    /// dropped whole, since it is a credential riding the URL.
+    /// dropped whole, wherever the slashes before the authority put it —
+    /// it is read as the transport's parser reads it — since it is a
+    /// credential riding the URL.
     pub url: Cow<'a, str>,
 
     /// Every header the client applied, credential-named ones as
@@ -201,8 +203,9 @@ pub struct WireRequestHead<'a> {
     /// In the order the client applied them, by the name it used; the
     /// content type the client adds for a JSON body is among them. The
     /// transport's own additions — a `User-Agent` or `Accept-Encoding`
-    /// the HTTP client injects at the send — ride the request but are
-    /// not reported, since the head is built from what the client set.
+    /// the HTTP client injects at the send, or the Basic `Authorization`
+    /// it derives from a URL's userinfo — ride the request but are not
+    /// reported, since the head is built from what the client set.
     pub headers: Vec<(&'a str, WireHeader<'a>)>,
 
     /// The exact body bytes about to leave.
@@ -443,12 +446,29 @@ fn redacted_url(url: &str) -> Cow<'_, str> {
     }
 }
 
-/// The URL with any userinfo dropped from its authority.
+/// What a URL the transport's parser refuses is reported as.
 ///
-/// The authority runs from after the `://` to the first `/`, `?`, or `#`
-/// that closes it; everything up to its last `@` is userinfo and goes, so
-/// a credential riding the URL never reaches the host. The rest of the
-/// URL is untouched, and a URL with no userinfo is borrowed as is.
+/// Never the string itself: a string that is not a URL cannot be known to
+/// be free of a credential, and the transport refuses it anyway.
+#[cfg(all(
+    feature = "wire-tap",
+    any(
+        feature = "openai",
+        feature = "anthropic",
+        feature = "gemini",
+        feature = "bedrock"
+    )
+))]
+const UNPARSEABLE_URL: &str = "[not a url]";
+
+/// The URL as the client addresses it, with any userinfo dropped.
+///
+/// Read by the transport's own parser, so the authority is found however
+/// the slashes before it are spelled — `https:////user:pass@host` and
+/// `https:\\\\user:pass@host` carry userinfo to it as they do to the
+/// wire. A URL with none is borrowed as is; one with a `user:password@`
+/// prefix is rendered as the parser renders it, without that prefix. A URL
+/// the parser refuses is reported as [`UNPARSEABLE_URL`], never echoed.
 #[cfg(all(
     feature = "wire-tap",
     any(
@@ -459,20 +479,17 @@ fn redacted_url(url: &str) -> Cow<'_, str> {
     )
 ))]
 fn without_userinfo(url: &str) -> Cow<'_, str> {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return Cow::Borrowed(url);
+    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+        return Cow::Borrowed(UNPARSEABLE_URL);
     };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let Some(at) = rest
-        .get(..authority_end)
-        .and_then(|authority| authority.rfind('@'))
-    else {
+    if parsed.username().is_empty() && parsed.password().is_none() {
         return Cow::Borrowed(url);
-    };
-    rest.get(at.saturating_add(1)..).map_or_else(
-        || Cow::Borrowed(url),
-        |tail| Cow::Owned(format!("{scheme}://{tail}")),
-    )
+    }
+    // Both setters refuse only a URL with no host, which cannot carry
+    // userinfo in the first place.
+    parsed.set_username("").ok();
+    parsed.set_password(None).ok();
+    Cow::Owned(parsed.to_string())
 }
 
 /// A query parameter's name with its percent-escapes decoded, for the
@@ -1140,6 +1157,21 @@ mod tests {
             "https://x.test/v1/models?api%5Fkey=[REDACTED]&model=m"
         );
         assert_eq!(redacted_url("https://user@x.test/v1"), "https://x.test/v1");
+        assert_eq!(
+            redacted_url("https:////user:pass@x.test/v1?model=m"),
+            "https://x.test/v1?model=m",
+            "extra slashes before the authority hide nothing from the transport's parser"
+        );
+        assert_eq!(
+            redacted_url("https:\\\\user:pass@x.test\\v1"),
+            "https://x.test/v1",
+            "and neither do backslashes, which the parser reads as slashes"
+        );
+        assert_eq!(
+            redacted_url("not a url"),
+            "[not a url]",
+            "a URL the parser refuses is never echoed back"
+        );
         assert_eq!(
             redacted_url("https://x.test/v1?to%6ben=x"),
             "https://x.test/v1?to%6ben=[REDACTED]"

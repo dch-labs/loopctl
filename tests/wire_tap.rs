@@ -397,6 +397,24 @@ fn openai_completion() -> String {
     .to_string()
 }
 
+/// A completed Anthropic Messages answer, the non-streaming body.
+///
+/// One text block and the usage the client maps; `stop_reason` ends the
+/// message, as a served answer does.
+fn anthropic_completion() -> String {
+    serde_json::json!({
+        "id": "msg_wire",
+        "type": "message",
+        "role": "assistant",
+        "model": "wire-model",
+        "content": [{"type": "text", "text": "hi"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": null,
+        "usage": {"input_tokens": 1, "output_tokens": 1}
+    })
+    .to_string()
+}
+
 /// A completed Gemini answer, the non-streaming body.
 fn gemini_completion() -> String {
     serde_json::json!({
@@ -891,6 +909,7 @@ async fn a_2xx_body_is_reported_before_the_exchange_ends_however_decoding_goes()
     {
         for (provider, completion) in [
             ("openai", openai_completion()),
+            ("anthropic", anthropic_completion()),
             ("gemini", gemini_completion()),
         ] {
             let request = StreamRequest::new(vec![Message::user("hello")]);

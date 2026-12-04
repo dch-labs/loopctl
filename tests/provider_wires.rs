@@ -629,7 +629,7 @@ fn test_the_test_gate_reads_the_predicate_not_the_substring() {
         "#[cfg(feature = \"testing\")]",
         "#[cfg(not(test))]",
         "#[cfg(all(not(test), feature = \"x\"))]",
-        "#[cfg(all(not(test), not(feature = \"x\"))]",
+        "#[cfg(all(not(test), not(feature = \"x\")))]",
         "#[cfg(not(all(not(test), feature = \"x\")))]",
         "#[cfg(any(test, feature = \"testing\"))]",
         "#[cfg(all(feature = \"testing\", feature = \"hooks\"))]",

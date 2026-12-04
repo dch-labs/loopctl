@@ -2331,8 +2331,9 @@ impl ApiClient for BedrockClient {
                 response.bytes_stream()
             } else {
                 super::forensics::log_wire_failure(status.as_u16(), &meta);
-                let text = response.text().await.unwrap_or_default();
-                exchange.on_chunk("", text.as_bytes());
+                let body = super::read_error_body(response).await;
+                exchange.on_chunk("", &body);
+                let text = String::from_utf8_lossy(&body);
                 Err(exchange.report_error(
                     ApiError::api(format!("bedrock: HTTP {status}: {text}"))
                         .with_provider_meta(meta.clone()),
@@ -2397,8 +2398,11 @@ impl ApiClient for BedrockClient {
             exchange.on_response(status.as_u16(), response.headers());
             if !status.is_success() {
                 super::forensics::log_wire_failure(status.as_u16(), &meta);
-                let text = response.text().await.unwrap_or_default();
-                exchange.on_chunk("", text.as_bytes());
+                // The shared bounded read, so a diagnostic body reaches the
+                // tap and the error text as every other wire's does.
+                let body = super::read_error_body(response).await;
+                exchange.on_chunk("", &body);
+                let text = String::from_utf8_lossy(&body);
                 return Err(exchange.fail(
                     ApiError::api(format!("bedrock: HTTP {status}: {text}"))
                         .with_provider_meta(meta),

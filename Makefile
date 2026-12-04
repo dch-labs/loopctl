@@ -23,6 +23,7 @@ check-features:
 	cargo check --features vector_index --tests
 	cargo check --features openai,vector_index --tests
 	cargo check --features ollama,vector_index --tests
+	cargo check --features wire-tap,openai,vector_index --tests
 	cargo check --features wire-tap --tests
 	cargo check --features providers --tests
 

@@ -409,7 +409,10 @@ fn redacted_headers<'a>(
 /// any fragment pass through untouched. A parameter without a value is
 /// left alone, since there is nothing to hide, and names are compared
 /// after their percent-escapes are decoded, so a credential spelled
-/// `api%5Fkey` is recognised like `api_key`.
+/// `api%5Fkey` is recognised like `api_key`. Tab, line-feed, and
+/// carriage-return characters are dropped first, as the transport's URL
+/// parser drops them before addressing anything, so a name the configured
+/// string split across one reads here as the name that is sent.
 #[cfg(all(
     feature = "wire-tap",
     any(
@@ -421,8 +424,13 @@ fn redacted_headers<'a>(
 ))]
 fn redacted_url(url: &str) -> Cow<'_, str> {
     let stripped = without_userinfo(url);
-    let Some((base, query)) = stripped.as_ref().split_once('?') else {
-        return stripped;
+    let addressed = if stripped.contains(['\t', '\n', '\r']) {
+        Cow::Owned(stripped.replace(['\t', '\n', '\r'], ""))
+    } else {
+        stripped
+    };
+    let Some((base, query)) = addressed.as_ref().split_once('?') else {
+        return addressed;
     };
     let mut redacted = false;
     let parameters: Vec<String> = query
@@ -442,7 +450,7 @@ fn redacted_url(url: &str) -> Cow<'_, str> {
     if redacted {
         Cow::Owned(format!("{base}?{}", parameters.join("&")))
     } else {
-        stripped
+        addressed
     }
 }
 
@@ -1144,6 +1152,29 @@ mod tests {
             redacted_url("https://x.test/v1/chat?model=x&key="),
             Cow::Owned(_)
         ));
+    }
+
+    #[test]
+    fn a_control_character_inside_a_credential_name_reads_as_sent() {
+        assert_eq!(
+            redacted_url("https://x.test/v1?ke\ny=sk-secret"),
+            format!("https://x.test/v1?key={REDACTED_QUERY_VALUE}"),
+            "a line feed the configured string carried inside the name is not on the wire"
+        );
+        assert_eq!(
+            redacted_url("https://x.test/v1?to\tken=sk-secret&model=m"),
+            format!("https://x.test/v1?token={REDACTED_QUERY_VALUE}&model=m"),
+            "and neither is a tab"
+        );
+        assert_eq!(
+            redacted_url("https://x.test/v\t1?model=m"),
+            "https://x.test/v1?model=m",
+            "the parser discards them everywhere, so the report does too"
+        );
+        assert!(
+            matches!(redacted_url("https://x.test/v1?model=m"), Cow::Borrowed(_)),
+            "a clean URL is still borrowed as is"
+        );
     }
 
     #[test]

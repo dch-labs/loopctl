@@ -1907,7 +1907,9 @@ struct ThinkingProbe {
     /// The exchange opens before the send and ends with the probe's own
     /// verdict, so a host's tap sees the metadata request beside the
     /// Messages request that triggered it rather than a gap where it was.
-    /// A tapless client holds the empty slot, and the exchange is inert.
+    /// A refusal's diagnostic body, read through the shared bounded read, is
+    /// the host's before the exchange fails. A tapless client holds the
+    /// empty slot, and the exchange is inert.
     wire: super::wire::WireSlot,
 }
 
@@ -2035,8 +2037,11 @@ impl ThinkingProbe {
             return ProbeOutcome::Answered(CachedDisclosure::Undisclosed);
         }
         if !status.is_success() {
+            let body = super::read_error_body(response).await;
+            exchange.on_chunk("", &body);
+            let text = String::from_utf8_lossy(&body);
             drop(exchange.report_error(ApiError::http(format!(
-                "thinking probe refused with HTTP {status}"
+                "thinking probe refused with HTTP {status}: {text}"
             ))));
             return ProbeOutcome::Inconclusive;
         }
@@ -3204,7 +3209,14 @@ impl StreamEmitter {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "wire-tap")]
+    use super::super::wire::{
+        WireChunk, WireExchange, WireExchangeId, WireOutcome, WireRequestHead, WireResponseHead,
+        WireTap,
+    };
     use super::*;
+    #[cfg(feature = "wire-tap")]
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn the_request_build_injects_a_user_head_before_a_tool_use_opening() {
@@ -3578,12 +3590,31 @@ mod tests {
     /// [`recording_listener`] is this with the status an endpoint that has a
     /// Models API would use. A `200` carries `disclosure`; any other status
     /// answers empty, standing in for a metadata route that is down, busy, or
-    /// refusing. Messages requests always fail: the caller drives a client
-    /// repeatedly and reads back what it asked for, which is how a pin counts
-    /// how many times the Models API was consulted.
+    /// refusing — [`recording_listener_refusing`] is this with a diagnostic
+    /// body on that refusal. Messages requests always fail: the caller
+    /// drives a client repeatedly and reads back what it asked for, which is
+    /// how a pin counts how many times the Models API was consulted.
     async fn recording_listener_answering(
         disclosure: &'static str,
         probe_status: u16,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        recording_listener_refusing(disclosure, probe_status, "").await
+    }
+
+    /// A recording endpoint that answers the thinking probe with a chosen
+    /// status and, when it refuses, a diagnostic body.
+    ///
+    /// The body is what a host's tap must see before a refused probe's
+    /// exchange fails; a `200` ignores it and carries `disclosure`. Messages
+    /// requests always fail, as in the sibling.
+    async fn recording_listener_refusing(
+        disclosure: &'static str,
+        probe_status: u16,
+        diagnostic: &'static str,
     ) -> (
         String,
         std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -3610,8 +3641,10 @@ mod tests {
                     b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
                 } else if probe_status != 200 {
                     format!(
-                        "HTTP/1.1 {probe_status} Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    ).into_bytes()
+                        "HTTP/1.1 {probe_status} Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{diagnostic}",
+                        diagnostic.len()
+                    )
+                    .into_bytes()
                 } else if disclosure.is_empty() {
                     b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         .to_vec()
@@ -6850,6 +6883,60 @@ mod tests {
         );
     }
 
+    /// One request as the thinking-probe tap saw it: exchange, method, URL,
+    /// and each header's name with whether its value arrived redacted.
+    #[cfg(feature = "wire-tap")]
+    type SeenRequest = (WireExchangeId, String, String, Vec<(String, bool)>);
+
+    /// A tap keeping each exchange's requests, chunks, and ends, for the
+    /// thinking-probe pins.
+    ///
+    /// Records the request line with which of its headers arrived redacted,
+    /// every chunk's bytes, and each exchange's outcome, all keyed by the
+    /// exchange id so a pin can follow one probe from request to end.
+    #[cfg(feature = "wire-tap")]
+    #[derive(Default)]
+    struct ProbeTap {
+        requests: Mutex<Vec<SeenRequest>>,
+        chunks: Mutex<Vec<(WireExchangeId, Vec<u8>)>>,
+        ends: Mutex<Vec<(WireExchangeId, WireOutcome)>>,
+    }
+
+    #[cfg(feature = "wire-tap")]
+    impl WireTap for ProbeTap {
+        fn on_request(&self, exchange: WireExchangeId, head: WireRequestHead<'_>) {
+            let headers = head
+                .headers
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        name.to_string(),
+                        matches!(value, super::super::wire::WireHeader::Redacted),
+                    )
+                })
+                .collect();
+            self.requests.lock().expect("requests lock").push((
+                exchange,
+                head.method.to_string(),
+                head.url.into_owned(),
+                headers,
+            ));
+        }
+        fn on_response(&self, _exchange: WireExchangeId, _head: WireResponseHead<'_>) {}
+        fn on_chunk(&self, exchange: WireExchangeId, chunk: WireChunk<'_>) {
+            self.chunks
+                .lock()
+                .expect("chunks lock")
+                .push((exchange, chunk.data.to_vec()));
+        }
+        fn on_exchange_end(&self, exchange: WireExchangeId, summary: WireExchange) {
+            self.ends
+                .lock()
+                .expect("ends lock")
+                .push((exchange, summary.outcome));
+        }
+    }
+
     /// The thinking probe's own exchange reaches a host's tap beside the
     /// Messages POST that triggered it: the GET with its credential redacted,
     /// the response, the disclosure's bytes, and a completed end — once per
@@ -6857,60 +6944,9 @@ mod tests {
     #[cfg(feature = "wire-tap")]
     #[tokio::test]
     async fn the_thinking_probe_is_tapped_once_with_its_disclosure() {
-        use super::super::wire::{
-            WireChunk, WireExchange, WireExchangeId, WireOutcome, WireRequestHead,
-            WireResponseHead, WireTap,
-        };
         use futures::StreamExt;
-        use std::sync::{Arc, Mutex};
 
-        /// One request as the tap saw it: exchange, method, URL, and each
-        /// header's name with whether its value arrived redacted.
-        type SeenRequest = (WireExchangeId, String, String, Vec<(String, bool)>);
-
-        /// A tap keeping each exchange's requests, chunks, and ends.
-        #[derive(Default)]
-        struct Tap {
-            requests: Mutex<Vec<SeenRequest>>,
-            chunks: Mutex<Vec<(WireExchangeId, Vec<u8>)>>,
-            ends: Mutex<Vec<(WireExchangeId, WireOutcome)>>,
-        }
-
-        impl WireTap for Tap {
-            fn on_request(&self, exchange: WireExchangeId, head: WireRequestHead<'_>) {
-                let headers = head
-                    .headers
-                    .iter()
-                    .map(|(name, value)| {
-                        (
-                            name.to_string(),
-                            matches!(value, super::super::wire::WireHeader::Redacted),
-                        )
-                    })
-                    .collect();
-                self.requests.lock().expect("requests lock").push((
-                    exchange,
-                    head.method.to_string(),
-                    head.url.into_owned(),
-                    headers,
-                ));
-            }
-            fn on_response(&self, _exchange: WireExchangeId, _head: WireResponseHead<'_>) {}
-            fn on_chunk(&self, exchange: WireExchangeId, chunk: WireChunk<'_>) {
-                self.chunks
-                    .lock()
-                    .expect("chunks lock")
-                    .push((exchange, chunk.data.to_vec()));
-            }
-            fn on_exchange_end(&self, exchange: WireExchangeId, summary: WireExchange) {
-                self.ends
-                    .lock()
-                    .expect("ends lock")
-                    .push((exchange, summary.outcome));
-            }
-        }
-
-        let tap = Arc::new(Tap::default());
+        let tap = Arc::new(ProbeTap::default());
         let (addr, _seen, task) = recording_listener(ADAPTIVE_DISCLOSURE).await;
         let client = AnthropicClient::builder()
             .with_api_key("probe-secret")
@@ -6986,6 +7022,80 @@ mod tests {
                 .all(|(_, outcome)| *outcome == WireOutcome::Failed),
             "the Messages POSTs fail against the recording endpoint, each its own failed exchange"
         );
+    }
+
+    /// A refused thinking probe reports its diagnostic body before the
+    /// exchange fails: the host sees the refusal's bytes beside its headers
+    /// and failed summary, and the refusal stays inconclusive — never filed,
+    /// so the next request asks again.
+    #[cfg(feature = "wire-tap")]
+    #[tokio::test]
+    async fn a_refused_thinking_probe_reports_its_diagnostic_before_failing() {
+        use futures::StreamExt;
+
+        const DIAGNOSTIC: &str =
+            r#"{"error":{"type":"rate_limit_error","message":"Too many requests"}}"#;
+        let tap = Arc::new(ProbeTap::default());
+        let (addr, _seen, task) =
+            recording_listener_refusing(ADAPTIVE_DISCLOSURE, 429, DIAGNOSTIC).await;
+        let client = AnthropicClient::builder()
+            .with_api_key("probe-secret")
+            .with_base_url(format!("http://{addr}"))
+            .thinking_effort(crate::structured::ThinkingEffort::High)
+            .with_wire_tap(tap.clone())
+            .build()
+            .unwrap();
+        for _ in 0..2 {
+            let mut stream = client.stream_messages_with_options(
+                &crate::api::StreamRequest::new(vec![]),
+                crate::structured::RequestOptions::default(),
+            );
+            let _ = stream.next().await;
+        }
+        task.abort();
+
+        let requests = tap.requests.lock().expect("requests lock");
+        let probes: Vec<WireExchangeId> = requests
+            .iter()
+            .filter(|(_, method, url, _)| {
+                method == "GET" && url.ends_with("/v1/models/claude-sonnet-4-20250514")
+            })
+            .map(|(exchange, _, _, _)| *exchange)
+            .collect();
+        assert_eq!(
+            probes.len(),
+            2,
+            "a refusal is inconclusive, so every request asks again: {requests:?}"
+        );
+        drop(requests);
+        let chunks = tap.chunks.lock().expect("chunks lock");
+        for probe in &probes {
+            let diagnostic: Vec<&(WireExchangeId, Vec<u8>)> = chunks
+                .iter()
+                .filter(|(exchange, _)| exchange == probe)
+                .collect();
+            assert_eq!(
+                diagnostic.len(),
+                1,
+                "the refusal's diagnostic reaches the host once: {diagnostic:?}"
+            );
+            assert_eq!(
+                diagnostic[0].1,
+                DIAGNOSTIC.as_bytes(),
+                "as the bytes that arrived"
+            );
+        }
+        drop(chunks);
+        let ends = tap.ends.lock().expect("ends lock");
+        for probe in &probes {
+            assert_eq!(
+                ends.iter()
+                    .find(|(exchange, _)| exchange == probe)
+                    .map(|(_, outcome)| *outcome),
+                Some(WireOutcome::Failed),
+                "and the exchange fails once the bytes were the host's"
+            );
+        }
     }
 
     #[tokio::test]

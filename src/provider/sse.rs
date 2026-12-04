@@ -57,6 +57,10 @@ pub(super) struct SseReader {
     /// lines stay in place until the next frame's first line arrives, so
     /// what [`take_frame`](Self::take_frame) hands back is exactly one
     /// frame's lines even when the consumer asks after the blank line.
+    /// Only a line with nothing but its ending counts as blank — a line of
+    /// bare whitespace is a field line to the capture, as it is on the
+    /// wire — and a frame stops growing at [`SSE_MAX_BUFFER`], so a
+    /// provider that never sends a blank line cannot grow it without bound.
     /// Lines are accumulated only under the `wire-tap` feature; otherwise
     /// every frame is empty.
     pub(super) frame: Vec<u8>,
@@ -122,14 +126,20 @@ impl SseReader {
         let line = String::from_utf8(line_bytes)
             .map_err(|e| ApiError::http(format!("SSE line is not valid UTF-8: {e}")))?;
         #[cfg(feature = "wire-tap")]
-        if line.trim().is_empty() {
-            self.frame_done = true;
-        } else {
-            if self.frame_done {
-                self.frame.clear();
-                self.frame_done = false;
+        {
+            let bare = line.strip_suffix('\n').unwrap_or(&line);
+            let bare = bare.strip_suffix('\r').unwrap_or(bare);
+            if bare.is_empty() {
+                self.frame_done = true;
+            } else {
+                if self.frame_done {
+                    self.frame.clear();
+                    self.frame_done = false;
+                }
+                if self.frame.len().saturating_add(line.len()) <= SSE_MAX_BUFFER {
+                    self.frame.extend_from_slice(line.as_bytes());
+                }
             }
-            self.frame.extend_from_slice(line.as_bytes());
         }
         Ok(Some(line.trim().to_string()))
     }
@@ -268,5 +278,70 @@ mod tests {
             reader.take_line().unwrap().is_none(),
             "the fixture is drained"
         );
+    }
+
+    /// A line of bare whitespace is a field line to the capture, not a frame
+    /// boundary: the parser still reads it as blank once trimmed, but the
+    /// frame keeps it, and the next blank line ends the frame whole.
+    #[cfg(feature = "wire-tap")]
+    #[test]
+    fn a_whitespace_only_line_stays_in_the_captured_frame() {
+        let mut reader = SseReader {
+            bytes: Box::pin(futures::stream::empty()),
+            buf: b"data: x\n   \n\n".to_vec(),
+            #[cfg(feature = "openai")]
+            done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+        };
+        assert_eq!(reader.take_line().unwrap().unwrap(), "data: x");
+        assert_eq!(
+            reader.take_line().unwrap().unwrap(),
+            "",
+            "the parser still reads a whitespace-only line as blank"
+        );
+        assert!(
+            !reader.frame_done,
+            "but the capture does not end the frame on it"
+        );
+        assert_eq!(reader.take_line().unwrap().unwrap(), "");
+        assert!(reader.frame_done, "the empty line does");
+        assert_eq!(
+            reader.take_frame(),
+            b"data: x\n   \n".to_vec(),
+            "the whitespace line is part of the frame the host sees"
+        );
+    }
+
+    /// A frame stops growing at the buffer bound: a provider that never sends
+    /// a blank line cannot grow the capture without bound. Lines are admitted
+    /// whole while they fit, and the rest are dropped from the capture.
+    #[cfg(feature = "wire-tap")]
+    #[test]
+    fn a_frame_stops_growing_at_the_buffer_bound() {
+        // Twelve lines of 100 001 bytes: 1 200 012 in all, past the bound.
+        let line = format!("{}\n", "x".repeat(100_000));
+        let mut reader = SseReader {
+            bytes: Box::pin(futures::stream::empty()),
+            buf: line.repeat(12).into_bytes(),
+            #[cfg(feature = "openai")]
+            done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+        };
+        for _ in 0..12 {
+            assert!(reader.take_line().unwrap().is_some());
+        }
+        assert!(
+            reader.frame.len() <= SSE_MAX_BUFFER,
+            "the capture stays inside the bound: {}",
+            reader.frame.len()
+        );
+        assert_eq!(
+            reader.frame.len(),
+            10 * line.len(),
+            "the ten lines that fit whole are kept; the two that would cross the bound are not"
+        );
+        assert!(reader.buf.is_empty(), "every line was still parsed");
     }
 }

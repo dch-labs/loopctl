@@ -139,6 +139,9 @@ pub trait WireTap: Send + Sync {
     /// Fires exactly once per exchange, last, after every other callback;
     /// a stream its consumer dropped before the end reports
     /// [`WireOutcome::Cancelled`] here rather than never reporting.
+    /// Not fired from a drop that happens while a panic unwinds: a tap
+    /// that panicked in an earlier callback is not called again from
+    /// there, so a panicking tap never turns into a double panic.
     fn on_exchange_end(&self, exchange: WireExchangeId, summary: WireExchange);
 }
 
@@ -159,13 +162,15 @@ pub struct WireExchangeId(
 );
 
 #[cfg(feature = "wire-tap")]
-/// The request head as the client sends it.
+/// The request head as the client built it.
 ///
-/// Built by the client from the request about to leave, so every value is
-/// the wire's own — the method uppercased, the URL as addressed, the
-/// headers as applied — except that credential-named headers arrive as
-/// [`WireHeader::Redacted`] and key-like query values are replaced by
-/// [`REDACTED_QUERY_VALUE`].
+/// Assembled from the request about to leave, so every value is the
+/// wire's own — the method uppercased, the URL as addressed, the headers
+/// as applied — except that credential-named headers arrive as
+/// [`WireHeader::Redacted`], key-like query values are replaced by
+/// [`REDACTED_QUERY_VALUE`], and any userinfo is dropped from the URL.
+/// What the transport adds at the send is not among the headers; see
+/// [`headers`](Self::headers).
 #[derive(Debug)]
 pub struct WireRequestHead<'a> {
     /// The HTTP method, uppercased as sent.
@@ -174,17 +179,25 @@ pub struct WireRequestHead<'a> {
     /// and liveness probes.
     pub method: &'a str,
 
-    /// The URL as sent, except that key-like query parameters keep their
-    /// names and lose their values ([`REDACTED_QUERY_PARAMETERS`]).
+    /// The URL as addressed, without userinfo, and with key-like query
+    /// parameters keeping their names and losing their values
+    /// ([`REDACTED_QUERY_PARAMETERS`]).
     ///
-    /// The path and every other parameter are the wire's own, so a host can tell the route and the model apart; only the values that could be a credential are replaced, [`REDACTED_QUERY_VALUE`] standing where each was.
-    /// Only the values that could be a credential are replaced, [`REDACTED_QUERY_VALUE`] standing where each was.
+    /// The path and every other parameter are the wire's own, so a host
+    /// can tell the route and the model apart; only the values that could
+    /// be a credential are replaced, [`REDACTED_QUERY_VALUE`] standing
+    /// where each was. A `user:password@` prefix on the authority is
+    /// dropped whole, since it is a credential riding the URL.
     pub url: Cow<'a, str>,
 
-    /// Every header, credential-named ones as [`WireHeader::Redacted`].
+    /// Every header the client applied, credential-named ones as
+    /// [`WireHeader::Redacted`].
     ///
     /// In the order the client applied them, by the name it used; the
-    /// content type the client adds for a JSON body is among them.
+    /// content type the client adds for a JSON body is among them. The
+    /// transport's own additions — a `User-Agent` or `Accept-Encoding`
+    /// the HTTP client injects at the send — ride the request but are
+    /// not reported, since the head is built from what the client set.
     pub headers: Vec<(&'a str, WireHeader<'a>)>,
 
     /// The exact body bytes about to leave.
@@ -380,11 +393,15 @@ fn redacted_headers<'a>(
         .collect()
 }
 
-/// The URL as the host sees it: every key-like query parameter keeps its
-/// name and loses its value; a URL with none of them is borrowed as is.
+/// The URL as the host sees it: no userinfo, and every key-like query
+/// parameter keeps its name and loses its value; a URL with neither is
+/// borrowed as is.
 ///
-/// Only the query is examined — the path and any fragment pass through untouched.
-/// A parameter without a value is left alone, since there is nothing to hide.
+/// Only the authority's userinfo and the query are examined — the path and
+/// any fragment pass through untouched. A parameter without a value is
+/// left alone, since there is nothing to hide, and names are compared
+/// after their percent-escapes are decoded, so a credential spelled
+/// `api%5Fkey` is recognised like `api_key`.
 #[cfg(all(
     feature = "wire-tap",
     any(
@@ -395,15 +412,18 @@ fn redacted_headers<'a>(
     )
 ))]
 fn redacted_url(url: &str) -> Cow<'_, str> {
-    let Some((base, query)) = url.split_once('?') else {
-        return Cow::Borrowed(url);
+    let stripped = without_userinfo(url);
+    let Some((base, query)) = stripped.as_ref().split_once('?') else {
+        return stripped;
     };
     let mut redacted = false;
     let parameters: Vec<String> = query
         .split('&')
         .map(|pair| {
             if let Some((name, _value)) = pair.split_once('=')
-                && REDACTED_QUERY_PARAMETERS.contains(&name)
+                && REDACTED_QUERY_PARAMETERS
+                    .iter()
+                    .any(|known| *known == decoded_name(name))
             {
                 redacted = true;
                 return format!("{name}={REDACTED_QUERY_VALUE}");
@@ -414,8 +434,81 @@ fn redacted_url(url: &str) -> Cow<'_, str> {
     if redacted {
         Cow::Owned(format!("{base}?{}", parameters.join("&")))
     } else {
-        Cow::Borrowed(url)
+        stripped
     }
+}
+
+/// The URL with any userinfo dropped from its authority.
+///
+/// The authority runs from after the `://` to the first `/`, `?`, or `#`
+/// that closes it; everything up to its last `@` is userinfo and goes, so
+/// a credential riding the URL never reaches the host. The rest of the
+/// URL is untouched, and a URL with no userinfo is borrowed as is.
+#[cfg(all(
+    feature = "wire-tap",
+    any(
+        feature = "openai",
+        feature = "anthropic",
+        feature = "gemini",
+        feature = "bedrock"
+    )
+))]
+fn without_userinfo(url: &str) -> Cow<'_, str> {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Cow::Borrowed(url);
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let Some(at) = rest
+        .get(..authority_end)
+        .and_then(|authority| authority.rfind('@'))
+    else {
+        return Cow::Borrowed(url);
+    };
+    rest.get(at.saturating_add(1)..).map_or_else(
+        || Cow::Borrowed(url),
+        |tail| Cow::Owned(format!("{scheme}://{tail}")),
+    )
+}
+
+/// A query parameter's name with its percent-escapes decoded, for the
+/// redaction list.
+///
+/// Only spelled out when the name carries a `%`; an escape that is not
+/// two hex digits stays as written, and bytes that do not decode to UTF-8
+/// are compared lossily — a name that cannot be read cannot be matched.
+#[cfg(all(
+    feature = "wire-tap",
+    any(
+        feature = "openai",
+        feature = "anthropic",
+        feature = "gemini",
+        feature = "bedrock"
+    )
+))]
+fn decoded_name(name: &str) -> Cow<'_, str> {
+    if !name.contains('%') {
+        return Cow::Borrowed(name);
+    }
+    let mut bytes = name.bytes().peekable();
+    let mut decoded: Vec<u8> = Vec::with_capacity(name.len());
+    while let Some(byte) = bytes.next() {
+        if byte != b'%' {
+            decoded.push(byte);
+            continue;
+        }
+        let Some(high) = bytes.next_if(u8::is_ascii_hexdigit) else {
+            decoded.push(byte);
+            continue;
+        };
+        let Some(low) = bytes.next_if(u8::is_ascii_hexdigit) else {
+            decoded.push(byte);
+            decoded.push(high);
+            continue;
+        };
+        let hex = |digit: u8| char::from(digit).to_digit(16).unwrap_or_default();
+        decoded.push(u8::try_from((hex(high) << 4) | hex(low)).unwrap_or_default());
+    }
+    Cow::Owned(String::from_utf8_lossy(&decoded).into_owned())
 }
 
 /// The request head as the host sees it.
@@ -657,11 +750,11 @@ impl WireSlot {
     )
 ))]
 impl WireTapExchange {
-    /// An exchange that reaches no host: for a client that holds no tap
-    /// but still walks the hook sites.
+    /// An exchange that reaches no host: the handle a site holds when the
+    /// client holds no tap but still walks the hook sites.
     ///
-    /// Every method on it is a no-op, so the sites compile and read the same as with a tap.
-    /// The handle a site holds before it knows whether a tap is installed, or when none is.
+    /// Every method on it is a no-op, so the sites compile and read the
+    /// same as with a tap.
     #[must_use]
     pub(crate) fn detached() -> Self {
         Self { open: None }
@@ -714,11 +807,11 @@ impl WireTapExchange {
     }
 
     /// [`fail`](Self::fail) through a mutable reference, for a `map_err`
-    /// at a site that keeps the exchange in hand: the exchange ends as
-    /// failed and is left detached, so nothing after reports twice.
+    /// at a site that keeps the exchange in hand.
     ///
-    /// The binding stays usable after the call, which is what a loop needs between a fallible read and its end.
-    /// The exchange ends as failed and is left detached, so nothing after reports twice.
+    /// The exchange ends as failed and is left detached, so nothing after
+    /// reports twice, and the binding stays usable after the call — which
+    /// is what a loop needs between a fallible read and its end.
     pub(crate) fn report_error(&mut self, error: ApiError) -> ApiError {
         std::mem::take(self).fail(error)
     }
@@ -849,6 +942,12 @@ impl Drop for WireTapExchange {
             && !open.ended
         {
             open.ended = true;
+            if std::thread::panicking() {
+                // Unwinding from a tap that panicked in an earlier
+                // callback: calling it again from here would be a second
+                // panic, and a panic inside drop aborts the process.
+                return;
+            }
             let summary = WireExchange {
                 bytes_out: open.bytes_out,
                 bytes_in: open.bytes_in,
@@ -957,7 +1056,10 @@ mod tests {
         let request = &log[0];
         assert!(request.contains("authorization=<redacted>"), "{request}");
         assert!(request.contains("x-api-key=<redacted>"), "{request}");
-        assert!(request.contains("api-key=<redacted>"), "{request}");
+        assert!(
+            request.contains("\"api-key=<redacted>\""),
+            "the bare api-key header is redacted on its own, not as x-api-key's tail: {request}"
+        );
         assert!(request.contains("cookie=<redacted>"), "{request}");
         assert!(
             request.contains("proxy-authorization=<redacted>"),
@@ -1020,6 +1122,57 @@ mod tests {
             redacted_url("https://x.test/v1/chat?model=x&key="),
             Cow::Owned(_)
         ));
+    }
+
+    #[test]
+    fn a_url_loses_its_userinfo_and_reads_encoded_credential_names() {
+        assert_eq!(
+            redacted_url("https://user:pass@x.test/v1/models?model=m"),
+            "https://x.test/v1/models?model=m"
+        );
+        assert_eq!(
+            redacted_url("https://x.test/v1/models?api%5Fkey=secret&model=m"),
+            "https://x.test/v1/models?api%5Fkey=[REDACTED]&model=m"
+        );
+        assert_eq!(redacted_url("https://user@x.test/v1"), "https://x.test/v1");
+        assert_eq!(
+            redacted_url("https://x.test/v1?to%6ben=x"),
+            "https://x.test/v1?to%6ben=[REDACTED]"
+        );
+    }
+
+    /// A tap that panics from its first chunk callback and counts its ends.
+    struct PanickingTap {
+        ends: std::sync::atomic::AtomicUsize,
+    }
+
+    impl WireTap for PanickingTap {
+        fn on_request(&self, _exchange: WireExchangeId, _head: WireRequestHead<'_>) {}
+        fn on_response(&self, _exchange: WireExchangeId, _head: WireResponseHead<'_>) {}
+        fn on_chunk(&self, _exchange: WireExchangeId, _chunk: WireChunk<'_>) {
+            panic!("the tap panicked on a chunk");
+        }
+        fn on_exchange_end(&self, _exchange: WireExchangeId, _summary: WireExchange) {
+            self.ends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_drop_during_a_panic_does_not_call_the_tap_again() {
+        let tap = Arc::new(PanickingTap {
+            ends: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut exchange =
+                WireSlot::new(Some(tap.clone())).begin("GET", "https://x.test", [], b"");
+            exchange.on_chunk("", b"frame");
+        }));
+        assert!(result.is_err(), "the tap's own panic propagates");
+        assert_eq!(
+            tap.ends.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the summary callback is not fired from a drop that happens while unwinding"
+        );
     }
 
     #[test]

@@ -315,7 +315,7 @@ pub(super) async fn read_bounded_body(resp: reqwest::Response) -> Result<bytes::
 pub(super) const MAX_ERROR_BODY: usize = 8 * 1024;
 
 /// Read the diagnostic body of an error response, capped at
-/// [`MAX_ERROR_BODY`] bytes.
+/// [`MAX_ERROR_BODY`] bytes, as the raw bytes received.
 ///
 /// Two guards bound the transfer. When `Content-Length` is present and
 /// exceeds the cap, the body is refused outright — the response is dropped
@@ -323,16 +323,20 @@ pub(super) const MAX_ERROR_BODY: usize = 8 * 1024;
 /// server can send the bulk (kernel socket buffers would otherwise let a
 /// misbehaving server write far past the cap even after the client stops
 /// reading). Otherwise the body is streamed and the read stops as soon as
-/// the cap is available, which also bounds chunked responses. Decode errors
-/// are replaced lossily so a binary body still yields printable text for
-/// logs; an oversized body yields an empty string — its status alone
-/// classifies the error.
+/// the cap is available, which also bounds chunked responses.
+///
+/// The bytes are what a host's wire tap sees of a failed exchange, so a
+/// body refused outright contributes nothing and a body past the cap
+/// contributes exactly its first [`MAX_ERROR_BODY`] bytes. The caller
+/// decodes lossily for the error message, so a binary body still yields
+/// printable text for logs, and an oversized body yields an empty one —
+/// its status alone classifies the error.
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
-pub(super) async fn read_error_body(resp: reqwest::Response) -> String {
+pub(super) async fn read_error_body(resp: reqwest::Response) -> Vec<u8> {
     if let Some(len) = resp.content_length()
         && usize::try_from(len).map_or(true, |n| n > MAX_ERROR_BODY)
     {
-        return String::new();
+        return Vec::new();
     }
     let mut stream = resp.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
@@ -347,7 +351,7 @@ pub(super) async fn read_error_body(resp: reqwest::Response) -> String {
             Err(_) => break,
         }
     }
-    String::from_utf8_lossy(&buf).into_owned()
+    buf
 }
 
 /// Classify a non-success HTTP response into the matching [`ApiError`]
@@ -458,8 +462,9 @@ async fn response_failure_error(
     }
     forensics::log_wire_failure(status.as_u16(), &meta);
     exchange.on_response(resp.status().as_u16(), resp.headers());
-    let body_text = read_error_body(resp).await;
-    exchange.on_chunk("", body_text.as_bytes());
+    let body = read_error_body(resp).await;
+    exchange.on_chunk("", &body);
+    let body_text = String::from_utf8_lossy(&body).into_owned();
     let error = classify_error_response(status.as_u16(), body_text, retry_after, meta);
     std::mem::take(exchange).fail(error)
 }
@@ -2986,7 +2991,7 @@ mod tests {
             "a chunked oversized error body must retain exactly the capped prefix"
         );
         assert!(
-            text.chars().all(|c| c == 'x'),
+            text.iter().all(|&byte| byte == b'x'),
             "the retained prefix must be the body's leading bytes"
         );
         let total = written.load(Ordering::SeqCst);

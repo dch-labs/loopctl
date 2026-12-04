@@ -624,8 +624,7 @@ impl OpenAiClient {
                 &mut exchange,
             )
             .await?;
-        let body = self.probe_body(response).await?;
-        let value = Self::probe_json(&body)?;
+        let value = self.probe_document(response, &mut exchange).await?;
         let n_ctx = value
             .get("default_generation_settings")
             .and_then(|settings| settings.get("n_ctx"))
@@ -673,8 +672,7 @@ impl OpenAiClient {
                 &mut exchange,
             )
             .await?;
-        let body = self.probe_body(response).await?;
-        let value = Self::probe_json(&body)?;
+        let value = self.probe_document(response, &mut exchange).await?;
         let info = value.get("model_info")?.as_object()?;
         info.iter()
             .filter(|(key, _)| {
@@ -691,7 +689,9 @@ impl OpenAiClient {
     /// timeouts — a wedged metadata endpoint must not stall a run's
     /// start on the conversational read timeout. The request builder
     /// is supplied lazily so the payload (and its borrows) is
-    /// constructed only when the request actually runs.
+    /// constructed only when the request actually runs. A success leaves
+    /// the exchange open for the caller's body read, so that read is
+    /// reported before the exchange ends; a failure ends it here.
     async fn probe_request(
         &self,
         build: impl FnOnce() -> reqwest::RequestBuilder,
@@ -700,7 +700,6 @@ impl OpenAiClient {
         match build().timeout(PROBE_TIMEOUT).send().await {
             Ok(response) if response.status().is_success() => {
                 exchange.on_response(response.status().as_u16(), response.headers());
-                std::mem::take(exchange).end_ok();
                 Some(response)
             }
             Ok(response) => {
@@ -728,20 +727,36 @@ impl OpenAiClient {
         }
     }
 
-    /// Read a probe response's body, mapping failure to `None`.
+    /// Read and parse a probe response's body, mapping failure to `None`.
     ///
     /// The text of a successful probe response, read through the
     /// crate's bounded-body control (the same ceiling the completion
     /// paths enforce) so a hostile or malfunctioning endpoint cannot
     /// exhaust memory with an oversized metadata document; a read
     /// failure — an over-cap body included — counts as an http-shaped
-    /// probe failure and contributes nothing.
-    async fn probe_body(&self, response: reqwest::Response) -> Option<String> {
+    /// probe failure and contributes nothing. The bytes reach the
+    /// exchange before the parse, so a host's tap sees the document the
+    /// probe read, and the exchange ends here — completed when the body
+    /// parsed, failed when it did not.
+    async fn probe_document(
+        &self,
+        response: reqwest::Response,
+        exchange: &mut super::wire::WireTapExchange,
+    ) -> Option<Value> {
         let Ok(bytes) = super::read_bounded_body(response).await else {
             Self::emit_probe_failure("http", 0);
+            drop(exchange.report_error(ApiError::http("probe body could not be read")));
             return None;
         };
-        Some(String::from_utf8_lossy(&bytes).into_owned())
+        exchange.on_chunk("", &bytes);
+        let body = String::from_utf8_lossy(&bytes);
+        let value = Self::probe_json(&body);
+        if value.is_some() {
+            std::mem::take(exchange).end_ok();
+        } else {
+            drop(exchange.report_error(ApiError::http("probe body is not JSON")));
+        }
+        value
     }
 
     /// Parse a probe body as JSON, mapping a parse failure to `None`.
@@ -848,14 +863,17 @@ impl OpenAiClient {
     async fn read_listing_json(
         &self,
         response: reqwest::Response,
-        exchange: super::wire::WireTapExchange,
+        mut exchange: super::wire::WireTapExchange,
     ) -> Result<Value, ApiError> {
         let body = match super::read_bounded_body(response).await {
             Ok(body) => body,
             Err(error) => return Err(exchange.fail(error)),
         };
+        exchange.on_chunk("", &body);
+        let value =
+            serde_json::from_slice(&body).map_err(|error| exchange.report_error(error.into()))?;
         exchange.end_ok();
-        Ok(serde_json::from_slice(&body)?)
+        Ok(value)
     }
 
     /// Map an OpenAI `/models` document to listing entries.
@@ -1220,10 +1238,13 @@ impl ApiClient for OpenAiClient {
                 Err(error) => return Err(exchange.fail(error.with_provider_meta(meta.clone()))),
             };
             exchange.on_chunk("", &resp);
+            let raw = serde_json::from_slice::<Value>(&resp).map_err(|e| {
+                exchange.report_error(ApiError::http(e.to_string()).with_provider_meta(meta))
+            })?;
+            let response =
+                Self::build_response(&raw).map_err(|error| exchange.report_error(error))?;
             exchange.end_ok();
-            let raw = serde_json::from_slice::<Value>(&resp)
-                .map_err(|e| ApiError::http(e.to_string()).with_provider_meta(meta))?;
-            Self::build_response(&raw)
+            Ok(response)
         })
     }
 
@@ -1351,10 +1372,13 @@ impl ApiClient for OpenAiClient {
                 Err(error) => return Err(exchange.fail(error.with_provider_meta(meta.clone()))),
             };
             exchange.on_chunk("", &resp);
+            let raw = serde_json::from_slice::<Value>(&resp).map_err(|e| {
+                exchange.report_error(ApiError::http(e.to_string()).with_provider_meta(meta))
+            })?;
+            let response =
+                Self::build_response(&raw).map_err(|error| exchange.report_error(error))?;
             exchange.end_ok();
-            let raw = serde_json::from_slice::<Value>(&resp)
-                .map_err(|e| ApiError::http(e.to_string()).with_provider_meta(meta))?;
-            Self::build_response(&raw)
+            Ok(response)
         })
     }
 }
@@ -1392,7 +1416,8 @@ pub struct OpenAiClientBuilder {
     /// The host's wire tap, set by [`with_wire_tap`](Self::with_wire_tap).
     ///
     /// Carried into the built client as given; the builder never reads
-    /// it, and `None` is the default a client without a tap keeps.    #[cfg(feature = "wire-tap")]
+    /// it, and `None` is the default a client without a tap keeps.
+    #[cfg(feature = "wire-tap")]
     wire_tap: Option<std::sync::Arc<dyn super::wire::WireTap>>,
 
     /// Whether to request `stream_options.include_usage` on streaming requests.

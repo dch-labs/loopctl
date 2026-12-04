@@ -130,13 +130,17 @@ fn is_test_only_file(relative: &str) -> bool {
 /// Whether an attribute line is a `cfg` that is true only in test builds.
 ///
 /// The verdict is read from the expression's structure, not its spelling:
-/// `test` is test-only; `all(…)` is as strict as its strictest operand
-/// and `any(…)` as lax as its laxest, so `all(test, feature = "x")` is
-/// test-only while `any(test, feature = "x")` also compiles whenever that
-/// feature is on and gates production code; `not(…)` inverts its operand,
-/// so `not(test)` is production-only and `not(not(test))` test-only. A
-/// feature whose name contains the word (`feature = "testing"`) is a plain
-/// predicate that holds in either kind of build.
+/// the expression is evaluated with `test` set and with it unset, over
+/// every feature configuration, and a line is test code only when no
+/// configuration makes it true without `test`. So `all(test, feature = "x")`
+/// is test-only while `any(test, feature = "x")` also compiles whenever
+/// that feature is on and gates production code; `not(…)` inverts its
+/// operand, so `not(test)` is production-only and `not(not(test))`
+/// test-only, while `not(all(not(test), feature = "x"))` — true in
+/// production whenever the feature is off — is production code, not a
+/// flipped test gate. A feature whose name contains the word
+/// (`feature = "testing"`) is a plain predicate that holds in either kind
+/// of build.
 fn gates_test(attribute: &str) -> bool {
     let inner = cfg_inner(attribute).map_or_else(String::new, unquote);
     test_gate(&inner) == TestGate::OnlyInTest
@@ -179,14 +183,79 @@ fn unquote(expression: &str) -> String {
 enum TestGate {
     /// True only when `test` is set: the module never ships.
     OnlyInTest,
-    /// True only when `test` is unset: production code by exclusion.
+    /// True only when `test` is unset: production code, though not
+    /// necessarily in every configuration.
+    ///
+    /// `all(not(test), feature = "x")` lands here and still compiles only
+    /// with the feature on, so the verdict excludes nothing — it only says
+    /// the line is never test code.
     OnlyOutsideTest,
     /// True in either kind of build, depending on other predicates.
     Either,
 }
 
+/// What a `cfg` expression comes to under one setting of `test`, read over
+/// every feature configuration: true for all of them, false for all of
+/// them, or dependent on features.
+///
+/// Kept apart per setting of `test`, so a negation flips each side on its
+/// own; a conjunction is only as true as its least-true operand and a
+/// disjunction as its most-true, which is all the classification needs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Rung {
+    Always,
+    Never,
+    Depends,
+}
+
+impl Rung {
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Never, _) | (_, Self::Never) => Self::Never,
+            (Self::Always, Self::Always) => Self::Always,
+            _ => Self::Depends,
+        }
+    }
+
+    fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Always, _) | (_, Self::Always) => Self::Always,
+            (Self::Never, Self::Never) => Self::Never,
+            _ => Self::Depends,
+        }
+    }
+
+    fn not(self) -> Self {
+        match self {
+            Self::Always => Self::Never,
+            Self::Never => Self::Always,
+            Self::Depends => Self::Depends,
+        }
+    }
+}
+
 /// The verdict for one `cfg` expression.
+///
+/// The expression is evaluated twice — with `test` set and with it unset —
+/// feature predicates reading as dependent either way, so a line is test
+/// code only when no feature configuration makes it true without `test`.
+/// An expression true in no configuration at all is filed as test-only:
+/// it ships nothing either way.
 fn test_gate(expression: &str) -> TestGate {
+    let (test, production) = evaluate(expression);
+    match (test, production) {
+        (_, Rung::Never) => TestGate::OnlyInTest,
+        (Rung::Never, _) => TestGate::OnlyOutsideTest,
+        _ => TestGate::Either,
+    }
+}
+
+/// An expression's rung with `test` set and with it unset.
+///
+/// Recurses over the expression's shape — `not`, `all`, `any`, `test`, and
+/// a bare feature predicate — without evaluating any feature, so the
+/// answer holds for every configuration at once.
+fn evaluate(expression: &str) -> (Rung, Rung) {
     let expression = expression.trim();
     let operands = |opener: &str| {
         expression
@@ -198,27 +267,35 @@ fn test_gate(expression: &str) -> TestGate {
         .strip_prefix("not(")
         .and_then(|rest| rest.strip_suffix(')'))
     {
-        return match test_gate(operand) {
-            TestGate::OnlyInTest => TestGate::OnlyOutsideTest,
-            TestGate::OnlyOutsideTest => TestGate::OnlyInTest,
-            TestGate::Either => TestGate::Either,
-        };
+        let (test, production) = evaluate(operand);
+        return (test.not(), production.not());
     }
     if let Some(parts) = operands("all(") {
-        return combine(&parts, false);
+        return parts
+            .iter()
+            .fold((Rung::Always, Rung::Always), |(test, production), part| {
+                (test.and(part.0), production.and(part.1))
+            });
     }
     if let Some(parts) = operands("any(") {
-        return combine(&parts, true);
+        return parts
+            .iter()
+            .fold((Rung::Never, Rung::Never), |(test, production), part| {
+                (test.or(part.0), production.or(part.1))
+            });
     }
     if expression == "test" {
-        TestGate::OnlyInTest
+        (Rung::Always, Rung::Never)
     } else {
-        TestGate::Either
+        (Rung::Depends, Rung::Depends)
     }
 }
 
-/// The operands of an `all(…)` or `any(…)`, each with its own verdict.
-fn split_operands(inner: &str) -> Vec<TestGate> {
+/// The operands of an `all(…)` or `any(…)`, each with its pair of rungs.
+///
+/// Splits on the commas at the bracket's own depth, so a nested `all(…)`
+/// inside an `any(…)` stays one operand.
+fn split_operands(inner: &str) -> Vec<(Rung, Rung)> {
     let mut parts = Vec::new();
     let mut depth = 0_i64;
     let mut start = 0;
@@ -227,40 +304,14 @@ fn split_operands(inner: &str) -> Vec<TestGate> {
             '(' => depth += 1,
             ')' => depth -= 1,
             ',' if depth == 0 => {
-                parts.push(test_gate(&inner[start..index]));
+                parts.push(evaluate(&inner[start..index]));
                 start = index + 1;
             }
             _ => {}
         }
     }
-    parts.push(test_gate(&inner[start..]));
+    parts.push(evaluate(&inner[start..]));
     parts
-}
-
-/// A conjunction is as strict as its strictest operand and a disjunction
-/// as lax as its laxest: `all` is test-only when one operand is and
-/// production-only when one operand is; `any` is test-only only when every
-/// operand is, and production-only only when every operand is.
-fn combine(parts: &[TestGate], disjunction: bool) -> TestGate {
-    let some = |gate| parts.contains(&gate);
-    let every = |gate| parts.iter().all(|part| *part == gate);
-    let test_only = if disjunction {
-        every(TestGate::OnlyInTest)
-    } else {
-        some(TestGate::OnlyInTest)
-    };
-    let outside_only = if disjunction {
-        every(TestGate::OnlyOutsideTest)
-    } else {
-        some(TestGate::OnlyOutsideTest)
-    };
-    if test_only {
-        TestGate::OnlyInTest
-    } else if outside_only {
-        TestGate::OnlyOutsideTest
-    } else {
-        TestGate::Either
-    }
 }
 
 /// The index of the first line of the file's test module, if it has one.
@@ -569,6 +620,8 @@ fn test_the_test_gate_reads_the_predicate_not_the_substring() {
         "#[cfg(all(feature = \"hooks\", test))]",
         "#[cfg(not(not(test)))]",
         "#[cfg(any(test, all(test, feature = \"x\")))]",
+        "#[cfg(all(test, not(feature = \"x\")))]",
+        "#[cfg(not(any(not(test), feature = \"x\")))]",
     ] {
         assert!(gates_test(gating), "{gating} gates test code");
     }
@@ -576,6 +629,8 @@ fn test_the_test_gate_reads_the_predicate_not_the_substring() {
         "#[cfg(feature = \"testing\")]",
         "#[cfg(not(test))]",
         "#[cfg(all(not(test), feature = \"x\"))]",
+        "#[cfg(all(not(test), not(feature = \"x\"))]",
+        "#[cfg(not(all(not(test), feature = \"x\")))]",
         "#[cfg(any(test, feature = \"testing\"))]",
         "#[cfg(all(feature = \"testing\", feature = \"hooks\"))]",
     ] {
@@ -584,6 +639,16 @@ fn test_the_test_gate_reads_the_predicate_not_the_substring() {
             "{not_gating} gates production code"
         );
     }
+    assert_eq!(
+        test_gate("not(all(not(test), feature = \"x\")))"),
+        TestGate::Either,
+        "a negated conjunction is read by what it can be, not by flipping its parts: it holds in test builds and in production with the feature off"
+    );
+    assert_eq!(
+        test_gate("all(test, not(test))"),
+        TestGate::OnlyInTest,
+        "an expression true in no configuration ships nothing, like test-only code"
+    );
     assert_eq!(
         test_module_span(&[
             "#[cfg(any(test, feature = \"testing\"))]",

@@ -34,7 +34,7 @@
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt as _;
-use loopctl::api::ApiClient as _;
+use loopctl::api::ApiClient;
 use loopctl::api::StreamRequest;
 use loopctl::message::Message;
 use loopctl::provider::wire::{
@@ -178,6 +178,16 @@ struct WireServer {
 
 /// Serve `body` with `status` and `headers` to `count` requests.
 async fn serve(status: u16, headers: &[(&str, &str)], body: &str, count: usize) -> WireServer {
+    serve_bytes(status, headers, body.as_bytes().to_vec(), count).await
+}
+
+/// [`serve`] over raw bytes, for a body that is not UTF-8.
+async fn serve_bytes(
+    status: u16,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+    count: usize,
+) -> WireServer {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("an ephemeral port binds");
@@ -187,7 +197,8 @@ async fn serve(status: u16, headers: &[(&str, &str)], body: &str, count: usize) 
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("Connection: close\r\n\r\n");
-    let response = format!("{head}{body}");
+    let mut response = head.into_bytes();
+    response.extend_from_slice(&body);
     let received = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&received);
     tokio::spawn(async move {
@@ -195,9 +206,7 @@ async fn serve(status: u16, headers: &[(&str, &str)], body: &str, count: usize) 
             let (mut sock, _) = listener.accept().await.expect("a client arrives");
             let raw = read_request(&mut sock).await;
             recorded.lock().expect("received lock").push(raw);
-            sock.write_all(response.as_bytes())
-                .await
-                .expect("the answer leaves");
+            sock.write_all(&response).await.expect("the answer leaves");
             sock.flush().await.expect("the answer flushes");
         }
     });
@@ -269,6 +278,66 @@ fn openai_tapped(server: &WireServer, tap: &Arc<Recording>) -> OpenAiClient {
         .expect("the openai client builds")
 }
 
+/// An Anthropic Messages client over `server`, reporting to `tap`.
+fn anthropic_tapped(server: &WireServer, tap: &Arc<Recording>) -> AnthropicClient {
+    AnthropicClient::builder()
+        .with_api_key("anthropic-wire-secret")
+        .with_base_url(format!("{}/v1", server.base_url))
+        .with_model("wire-model")
+        .with_wire_tap(as_tap(tap))
+        .build()
+        .expect("the anthropic client builds")
+}
+
+/// A Gemini client over `server`, reporting to `tap`.
+fn gemini_tapped(server: &WireServer, tap: &Arc<Recording>) -> GeminiClient {
+    GeminiClient::builder()
+        .with_api_key("gemini-wire-secret")
+        .with_base_url(format!("{}/v1beta", server.base_url))
+        .with_model("wire-model")
+        .with_wire_tap(as_tap(tap))
+        .build()
+        .expect("the gemini client builds")
+}
+
+/// The tapped client of one wire, by the names the pins use.
+fn tapped(provider: &str, server: &WireServer, tap: &Arc<Recording>) -> Box<dyn ApiClient> {
+    [
+        (
+            "openai",
+            Box::new(openai_tapped(server, tap)) as Box<dyn ApiClient>,
+        ),
+        ("anthropic", Box::new(anthropic_tapped(server, tap))),
+        ("gemini", Box::new(gemini_tapped(server, tap))),
+    ]
+    .into_iter()
+    .find(|(name, _)| *name == provider)
+    .map(|(_, client)| client)
+    .expect("the wire has a tapped client")
+}
+
+/// Each wire's model listing as its endpoint serves it, with the id the
+/// client reports for the entry.
+fn listings() -> [(&'static str, &'static str, &'static str); 3] {
+    [
+        (
+            "openai",
+            r#"{"data":[{"id":"gpt-wire","object":"model","owned_by":"openai"}]}"#,
+            "gpt-wire",
+        ),
+        (
+            "anthropic",
+            r#"{"data":[{"id":"claude-wire","display_name":"Claude Wire","created_at":"2025-01-01T00:00:00Z"}],"has_more":false}"#,
+            "claude-wire",
+        ),
+        (
+            "gemini",
+            r#"{"models":[{"name":"models/gemini-wire","displayName":"Gemini Wire"}]}"#,
+            "gemini-wire",
+        ),
+    ]
+}
+
 /// A completed OpenAI chat answer, the non-streaming body.
 fn openai_completion() -> String {
     serde_json::json!({
@@ -281,6 +350,19 @@ fn openai_completion() -> String {
             "finish_reason": "stop"
         }],
         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+    })
+    .to_string()
+}
+
+/// A completed Gemini answer, the non-streaming body.
+fn gemini_completion() -> String {
+    serde_json::json!({
+        "candidates": [{
+            "content": {"parts": [{"text": "hi"}], "role": "model"},
+            "finishReason": "STOP",
+            "index": 0
+        }],
+        "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2}
     })
     .to_string()
 }
@@ -678,4 +760,285 @@ async fn an_untapped_client_sends_the_bytes_a_tapped_one_reports() {
         "a tap does not change what leaves"
     );
     assert_eq!(reported, tapped_sent, "and the tap reports exactly that");
+}
+
+/// Each wire's model listing reaches the host whole and counts toward
+/// the exchange's bytes in.
+#[tokio::test]
+async fn a_listing_body_reaches_the_tap_and_counts_toward_bytes_in() {
+    {
+        for (provider, document, id) in listings() {
+            let server = serve(200, &[("Content-Type", "application/json")], document, 1).await;
+            let tap = Recording::new();
+            let client = tapped(provider, &server, &tap);
+            let models = client.list_models().await.expect("the listing parses");
+            assert_eq!(models.len(), 1, "{provider}: one entry: {models:?}");
+            assert_eq!(models[0].id, id, "{provider}");
+
+            let chunks = tap.chunks.lock().expect("chunks lock");
+            assert_eq!(
+                chunks.len(),
+                1,
+                "{provider}: the catalog arrives once: {chunks:?}"
+            );
+            assert_eq!(
+                chunks[0].data,
+                document.as_bytes(),
+                "{provider}: whole, as the server sent it"
+            );
+            drop(chunks);
+            let ends = tap.ends.lock().expect("ends lock");
+            assert_eq!(ends[0].outcome, WireOutcome::Succeeded, "{provider}");
+            assert_eq!(
+                ends[0].bytes_in,
+                document.len() as u64,
+                "{provider}: the catalog counts toward the exchange's bytes in"
+            );
+        }
+    }
+}
+
+/// A listing the client cannot parse is reported first and fails the
+/// exchange after — the tap's outcome agrees with the caller's error.
+#[tokio::test]
+async fn a_listing_that_does_not_parse_fails_the_exchange_after_its_bytes_are_reported() {
+    {
+        for (provider, _, _) in listings() {
+            let server = serve(
+                200,
+                &[("Content-Type", "application/json")],
+                "not a catalog",
+                1,
+            )
+            .await;
+            let tap = Recording::new();
+            let client = tapped(provider, &server, &tap);
+            assert!(
+                client.list_models().await.is_err(),
+                "{provider}: the client refuses the catalog"
+            );
+
+            let chunks = tap.chunks.lock().expect("chunks lock");
+            assert_eq!(
+                chunks.len(),
+                1,
+                "{provider}: the body arrives once: {chunks:?}"
+            );
+            assert_eq!(chunks[0].data, b"not a catalog", "{provider}");
+            drop(chunks);
+            let ends = tap.ends.lock().expect("ends lock");
+            assert_eq!(
+                ends[0].outcome,
+                WireOutcome::Failed,
+                "{provider}: a body that does not parse is a failed exchange, never a completed one"
+            );
+            assert_eq!(
+                ends[0].bytes_in,
+                b"not a catalog".len() as u64,
+                "{provider}"
+            );
+        }
+    }
+}
+
+/// A completion body reaches the host before the exchange ends, and the
+/// end says how decoding went: completed when it decoded, failed when not.
+#[tokio::test]
+async fn a_2xx_body_is_reported_before_the_exchange_ends_however_decoding_goes() {
+    {
+        for (provider, completion) in [
+            ("openai", openai_completion()),
+            ("gemini", gemini_completion()),
+        ] {
+            let request = StreamRequest::new(vec![Message::user("hello")]);
+
+            // A body that decodes: its bytes, then a completed exchange.
+            {
+                let server =
+                    serve(200, &[("Content-Type", "application/json")], &completion, 1).await;
+                let tap = Recording::new();
+                let client = tapped(provider, &server, &tap);
+                client
+                    .create_message(&request)
+                    .await
+                    .expect("the completion answers");
+                let chunks = tap.chunks.lock().expect("chunks lock");
+                assert_eq!(
+                    chunks.len(),
+                    1,
+                    "{provider}: the body arrives once: {chunks:?}"
+                );
+                assert_eq!(chunks[0].data, completion.as_bytes(), "{provider}");
+                drop(chunks);
+                let ends = tap.ends.lock().expect("ends lock");
+                assert_eq!(ends[0].outcome, WireOutcome::Succeeded, "{provider}");
+                assert_eq!(ends[0].bytes_in, completion.len() as u64, "{provider}");
+            }
+
+            // One that does not: its bytes, then a failed exchange — the
+            // client's error and the tap's outcome agree.
+            let server = serve(
+                200,
+                &[("Content-Type", "application/json")],
+                r#"{"choices": "#,
+                1,
+            )
+            .await;
+            let tap = Recording::new();
+            let client = tapped(provider, &server, &tap);
+            assert!(
+                client.create_message(&request).await.is_err(),
+                "{provider}: the client refuses the body"
+            );
+            let chunks = tap.chunks.lock().expect("chunks lock");
+            assert_eq!(
+                chunks.len(),
+                1,
+                "{provider}: the body arrives once: {chunks:?}"
+            );
+            assert_eq!(chunks[0].data, br#"{"choices": "#, "{provider}");
+            drop(chunks);
+            let ends = tap.ends.lock().expect("ends lock");
+            assert_eq!(
+                ends[0].outcome,
+                WireOutcome::Failed,
+                "{provider}: a 2xx body that does not decode is a failed exchange"
+            );
+            let log = tap.log.lock().expect("log lock");
+            let shapes: Vec<&str> = log
+                .iter()
+                .map(|entry| entry.split(' ').next().unwrap_or(""))
+                .collect();
+            assert_eq!(
+                shapes,
+                vec!["request", "response", "chunk", "end"],
+                "{provider}: the body reaches the host before the end reports the failure"
+            );
+        }
+    }
+}
+
+/// Gemini's reader reports a frame at the blank line that ends it,
+/// before its JSON filter: a frame whose data does not parse, and a last
+/// frame the stream cut off before its blank line, are the host's too.
+#[tokio::test]
+async fn a_gemini_frame_whose_data_does_not_parse_still_reaches_the_tap() {
+    let malformed = "data: {not json}\n";
+    let valid = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}],\"role\":\"model\"},\"index\":0}]}\n";
+    let last = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\" there\"}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}]}\n";
+    // The stream stops on the last data line, without the blank line
+    // that would close its frame.
+    let body = format!("{malformed}\n{valid}\n{last}");
+    let server = serve(200, &[("Content-Type", "text/event-stream")], &body, 1).await;
+    let tap = Recording::new();
+    let client = gemini_tapped(&server, &tap);
+    let items =
+        drain(client.stream_messages(&StreamRequest::new(vec![Message::user("hello")]))).await;
+    assert!(
+        items.iter().all(Result::is_ok) && !items.is_empty(),
+        "the valid frames still reach the emitter: {items:?}"
+    );
+
+    let chunks = tap.chunks.lock().expect("chunks lock");
+    assert_eq!(chunks.len(), 3, "every frame, parsed or not: {chunks:?}");
+    assert_eq!(
+        chunks[0].data,
+        malformed.as_bytes(),
+        "a frame the JSON filter skips is still the host's to see"
+    );
+    assert_eq!(chunks[1].data, valid.as_bytes());
+    assert_eq!(
+        chunks[2].data,
+        last.as_bytes(),
+        "a last frame the stream cut off before its blank line is handed over at the end"
+    );
+    drop(chunks);
+    let ends = tap.ends.lock().expect("ends lock");
+    assert_eq!(ends[0].outcome, WireOutcome::Succeeded);
+    assert_eq!(
+        ends[0].bytes_in,
+        (malformed.len() + valid.len() + last.len()) as u64,
+        "the frames count their own bytes; the blank lines belong to none of them"
+    );
+}
+
+/// The redaction list is compared against decoded parameter names, so a
+/// credential spelled `api%5Fkey` loses its value like `api_key` does.
+#[tokio::test]
+async fn an_encoded_credential_name_is_redacted_like_its_plain_spelling() {
+    let server = serve(
+        200,
+        &[("Content-Type", "application/json")],
+        &openai_completion(),
+        1,
+    )
+    .await;
+    let tap = Recording::new();
+    let client = OpenAiClient::builder()
+        .with_api_key("sk-wire-secret")
+        .with_base_url(format!(
+            "{}/v1?model=wire-model&api%5Fkey=sk-wire-secret",
+            server.base_url
+        ))
+        .with_model("wire-model")
+        .with_wire_tap(as_tap(&tap))
+        .build()
+        .expect("the openai client builds");
+    drop(
+        client
+            .create_message(&StreamRequest::new(vec![Message::user("hello")]))
+            .await,
+    );
+
+    let requests = tap.requests.lock().expect("requests lock");
+    let url = &requests[0].url;
+    assert!(
+        url.contains(&format!("api%5Fkey={REDACTED_QUERY_VALUE}")),
+        "a credential name spelled percent-encoded is read like `api_key`: {url}"
+    );
+    assert!(url.contains("model=wire-model"), "{url}");
+    assert!(!url.contains("sk-wire-secret"), "{url}");
+    let received = server.received.lock().expect("received lock");
+    assert!(
+        request_line(&received[0]).contains("api%5Fkey=sk-wire-secret"),
+        "the wire still carries the real key: {}",
+        request_line(&received[0])
+    );
+}
+
+/// An error body that is not UTF-8 reaches the host as the bytes that
+/// arrived, counted one byte per byte.
+#[tokio::test]
+async fn a_binary_error_body_reaches_the_tap_as_the_bytes_that_arrived() {
+    let body = vec![0xff, 0x00, b'o', b'k'];
+    let server = serve_bytes(
+        500,
+        &[("Content-Type", "application/octet-stream")],
+        body.clone(),
+        1,
+    )
+    .await;
+    let tap = Recording::new();
+    let client = openai_tapped(&server, &tap);
+    assert!(
+        client
+            .create_message(&StreamRequest::new(vec![Message::user("hello")]))
+            .await
+            .is_err(),
+        "the client reports the failure"
+    );
+
+    let chunks = tap.chunks.lock().expect("chunks lock");
+    assert_eq!(chunks.len(), 1, "the error body arrives once: {chunks:?}");
+    assert_eq!(
+        chunks[0].data, body,
+        "the host sees the bytes that arrived, not a lossy decoding of them"
+    );
+    drop(chunks);
+    let ends = tap.ends.lock().expect("ends lock");
+    assert_eq!(ends[0].outcome, WireOutcome::Failed);
+    assert_eq!(
+        ends[0].bytes_in, 4,
+        "one byte in, one byte counted — not the three a replacement character would make"
+    );
 }

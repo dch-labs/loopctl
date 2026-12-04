@@ -735,8 +735,9 @@ impl OllamaEmbedder {
             Err(error) => return Err(exchange.fail(error)),
         };
         exchange.on_chunk("", &bytes);
+        let parsed: OllamaEmbedResponse =
+            serde_json::from_slice(&bytes).map_err(|error| exchange.report_error(error.into()))?;
         exchange.end_ok();
-        let parsed: OllamaEmbedResponse = serde_json::from_slice(&bytes)?;
         if parsed.embeddings.len() != batch.len() {
             return Err(ApiError::api(format!(
                 "ollama returned {} embeddings for {} inputs — the /api/embed batch \
@@ -777,7 +778,8 @@ pub struct OllamaEmbedderBuilder {
     /// The host's wire tap, set by [`with_wire_tap`](Self::with_wire_tap).
     ///
     /// Carried into the built client as given; the builder never reads
-    /// it, and `None` is the default a client without a tap keeps.    #[cfg(feature = "wire-tap")]
+    /// it, and `None` is the default a client without a tap keeps.
+    #[cfg(feature = "wire-tap")]
     wire_tap: Option<std::sync::Arc<dyn super::wire::WireTap>>,
 
     /// The server root, if explicitly set.
@@ -1344,8 +1346,9 @@ impl OpenAiEmbedder {
             Err(error) => return Err(exchange.fail(error)),
         };
         exchange.on_chunk("", &bytes);
+        let parsed: OpenAiEmbedResponse =
+            serde_json::from_slice(&bytes).map_err(|error| exchange.report_error(error.into()))?;
         exchange.end_ok();
-        let parsed: OpenAiEmbedResponse = serde_json::from_slice(&bytes)?;
         let usage = parsed.usage;
         let mut data = parsed.data;
         data.sort_unstable_by_key(|datum| datum.index);
@@ -1419,7 +1422,8 @@ pub struct OpenAiEmbedderBuilder {
     /// The host's wire tap, set by [`with_wire_tap`](Self::with_wire_tap).
     ///
     /// Carried into the built client as given; the builder never reads
-    /// it, and `None` is the default a client without a tap keeps.    #[cfg(feature = "wire-tap")]
+    /// it, and `None` is the default a client without a tap keeps.
+    #[cfg(feature = "wire-tap")]
     wire_tap: Option<std::sync::Arc<dyn super::wire::WireTap>>,
 }
 

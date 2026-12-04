@@ -1,6 +1,6 @@
-.PHONY: check test clippy fmt docs ci lint examples e2e e2e-providers e2e-ollama conformance check-default check-no-default package-check floors redaction-minimal search_tools-minimal digest-canonical derive-consumer darwin-clippy windows-check vector-check vector-e2e client-check doc-census
+.PHONY: check test clippy fmt docs ci lint examples e2e e2e-providers e2e-ollama conformance check-default check-no-default check-features package-check floors redaction-minimal search_tools-minimal digest-canonical derive-consumer darwin-clippy windows-check vector-check vector-e2e client-check doc-census
 
-ci: fmt package-check check check-default check-no-default clippy test docs examples redaction-minimal search_tools-minimal digest-canonical derive-consumer darwin-clippy windows-check vector-check client-check
+ci: fmt package-check check check-default check-no-default check-features clippy test docs examples redaction-minimal search_tools-minimal digest-canonical derive-consumer darwin-clippy windows-check vector-check client-check
 
 check:
 	cargo check --all-features
@@ -10,6 +10,19 @@ check-default:
 
 check-no-default:
 	cargo clippy --all-targets --no-default-features -- -D warnings
+
+# Every provider feature compiles on its own: an all-features build never
+# shows a wire-tap-only gate left on a builder every provider needs.
+check-features:
+	cargo check --features openai
+	cargo check --features anthropic
+	cargo check --features gemini
+	cargo check --features bedrock
+	cargo check --features ollama
+	cargo check --features vector_index
+	cargo check --features ollama,vector_index
+	cargo check --features wire-tap
+	cargo check --features providers
 
 test:
 	cargo test

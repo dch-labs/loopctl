@@ -224,7 +224,8 @@ pub struct BedrockClientBuilder {
     /// The host's wire tap, set by [`with_wire_tap`](Self::with_wire_tap).
     ///
     /// Carried into the built client as given; the builder never reads
-    /// it, and `None` is the default a client without a tap keeps.    #[cfg(feature = "wire-tap")]
+    /// it, and `None` is the default a client without a tap keeps.
+    #[cfg(feature = "wire-tap")]
     wire_tap: Option<std::sync::Arc<dyn super::wire::WireTap>>,
 }
 
@@ -1784,10 +1785,11 @@ impl BedrockStreamState {
 
     /// Feed raw response-body bytes; returns the decoded engine events.
     ///
-    /// Every decoded frame routes by framing headers: exception frames
-    /// surface as an error naming the exception, non-`chunk` frames
-    /// (the initial response) are skipped, and `chunk` payloads go to
-    /// the path's emitter.
+    /// Every decoded frame is reported to the wire tap first, so a
+    /// frame the routing below rejects still reaches the host; then each
+    /// routes by framing headers: exception frames surface as an error
+    /// naming the exception, non-`chunk` frames (the initial response)
+    /// are skipped, and `chunk` payloads go to the path's emitter.
     ///
     /// # Errors
     ///
@@ -1795,9 +1797,12 @@ impl BedrockStreamState {
     /// payloads that are not valid JSON.
     fn process_bytes(&mut self, bytes: &[u8]) -> Result<Vec<StreamEvent>, ApiError> {
         let mut out = Vec::new();
-        for event in self.decoder.push(bytes) {
-            #[cfg(feature = "wire-tap")]
+        let events = self.decoder.push(bytes);
+        #[cfg(feature = "wire-tap")]
+        for event in &events {
             self.exchange.on_chunk("", &event.raw);
+        }
+        for event in events {
             if event.message_type == "exception" || event.event_type == "exception" {
                 let detail = String::from_utf8_lossy(&event.payload);
                 let name = if event.exception_type.is_empty() {
@@ -2224,14 +2229,18 @@ impl ApiClient for BedrockClient {
         Box<dyn Future<Output = Result<Vec<crate::api::probe::ModelInfo>, ApiError>> + Send + '_>,
     > {
         Box::pin(async move {
-            let (response, exchange) = self.fetch_foundation_models().await?;
+            let (response, mut exchange) = self.fetch_foundation_models().await?;
             let body = match super::read_bounded_body(response).await {
                 Ok(body) => body,
                 Err(error) => return Err(exchange.fail(error)),
             };
+            exchange.on_chunk("", &body);
+            let value: serde_json::Value = serde_json::from_slice(&body)
+                .map_err(|error| exchange.report_error(error.into()))?;
+            let models =
+                parse_foundation_models(&value).map_err(|error| exchange.report_error(error))?;
             exchange.end_ok();
-            let value: serde_json::Value = serde_json::from_slice(&body)?;
-            parse_foundation_models(&value)
+            Ok(models)
         })
     }
 
@@ -2400,10 +2409,16 @@ impl ApiClient for BedrockClient {
                     }
                 };
                 exchange.on_chunk("", &body);
+                let json = serde_json::from_slice(&body).map_err(|e| {
+                    exchange.report_error(
+                        ApiError::api(format!("bedrock: response parse: {e}"))
+                            .with_provider_meta(meta),
+                    )
+                })?;
+                let converted = bedrock_non_streaming_response(&json, &model)
+                    .map_err(|error| exchange.report_error(error))?;
                 exchange.end_ok();
-                serde_json::from_slice(&body).map_err(|e| {
-                    ApiError::api(format!("bedrock: response parse: {e}")).with_provider_meta(meta)
-                })?
+                return Ok(converted);
             } else {
                 response.json().await.map_err(|e| {
                     ApiError::api(format!("bedrock: response parse: {e}")).with_provider_meta(meta)
@@ -2568,6 +2583,60 @@ mod tests {
     use super::*;
     use crate::message::{Message, MessagePart};
 
+    /// A tap that keeps every chunk's raw bytes, for the stream pins.
+    #[cfg(feature = "wire-tap")]
+    #[derive(Default)]
+    struct FrameTap {
+        chunks: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+    }
+
+    #[cfg(feature = "wire-tap")]
+    impl super::super::wire::WireTap for FrameTap {
+        fn on_request(
+            &self,
+            _exchange: super::super::wire::WireExchangeId,
+            _head: super::super::wire::WireRequestHead<'_>,
+        ) {
+        }
+        fn on_response(
+            &self,
+            _exchange: super::super::wire::WireExchangeId,
+            _head: super::super::wire::WireResponseHead<'_>,
+        ) {
+        }
+        fn on_chunk(
+            &self,
+            _exchange: super::super::wire::WireExchangeId,
+            chunk: super::super::wire::WireChunk<'_>,
+        ) {
+            self.chunks
+                .lock()
+                .expect("chunks lock")
+                .push((chunk.event.to_string(), chunk.data.to_vec()));
+        }
+        fn on_exchange_end(
+            &self,
+            _exchange: super::super::wire::WireExchangeId,
+            _summary: super::super::wire::WireExchange,
+        ) {
+        }
+    }
+
+    /// A stream state over a tapped exchange, opened on the invoke route.
+    #[cfg(feature = "wire-tap")]
+    fn tapped_stream(tap: &std::sync::Arc<FrameTap>) -> BedrockStreamState {
+        let slot = super::super::wire::WireSlot::new(Some(
+            std::sync::Arc::clone(tap) as std::sync::Arc<dyn super::super::wire::WireTap>
+        ));
+        let exchange = slot.begin(
+            "POST",
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/wire/stream",
+            [],
+            br#"{"messages":[]}"#,
+        );
+        BedrockStreamState::new(BedrockPath::Converse).with_wire_exchange(exchange)
+    }
+
     /// A host's tap sees every frame of a Bedrock stream exactly as it
     /// arrived — prelude, headers, payload, and CRC — with an empty event,
     /// since the AWS event-stream framing names its events in headers rather
@@ -2575,56 +2644,8 @@ mod tests {
     #[cfg(feature = "wire-tap")]
     #[test]
     fn a_bedrock_exchange_is_tapped_with_raw_frames() {
-        use super::super::wire::{
-            WireChunk, WireExchange, WireRequestHead, WireResponseHead, WireTap,
-        };
-        use std::sync::{Arc, Mutex};
-
-        #[derive(Default)]
-        struct Tap {
-            chunks: Mutex<Vec<(String, Vec<u8>)>>,
-        }
-
-        impl WireTap for Tap {
-            fn on_request(
-                &self,
-                _exchange: super::super::wire::WireExchangeId,
-                _head: WireRequestHead<'_>,
-            ) {
-            }
-            fn on_response(
-                &self,
-                _exchange: super::super::wire::WireExchangeId,
-                _head: WireResponseHead<'_>,
-            ) {
-            }
-            fn on_chunk(
-                &self,
-                _exchange: super::super::wire::WireExchangeId,
-                chunk: WireChunk<'_>,
-            ) {
-                self.chunks
-                    .lock()
-                    .expect("chunks lock")
-                    .push((chunk.event.to_string(), chunk.data.to_vec()));
-            }
-            fn on_exchange_end(
-                &self,
-                _exchange: super::super::wire::WireExchangeId,
-                _summary: WireExchange,
-            ) {
-            }
-        }
-
-        let tap = Arc::new(Tap::default());
-        let slot = super::super::wire::WireSlot::new(Some(tap.clone() as Arc<dyn WireTap>));
-        let exchange = slot.begin(
-            "POST",
-            "https://bedrock-runtime.us-east-1.amazonaws.com/model/wire/stream",
-            [],
-            br#"{"messages":[]}"#,
-        );
-        let mut state = BedrockStreamState::new(BedrockPath::Converse).with_wire_exchange(exchange);
+        let tap = std::sync::Arc::new(FrameTap::default());
+        let mut state = tapped_stream(&tap);
         let frame = build_frame("chunk", br#"{"text":"hi"}"#);
         let _events = state
             .process_bytes(&frame)
@@ -2637,6 +2658,34 @@ mod tests {
             chunks[0].1, frame,
             "the chunk is the whole frame as it arrived"
         );
+    }
+
+    /// Every frame of one network chunk reaches the host before the first
+    /// one's failure ends the stream: an exception frame followed by a
+    /// complete frame in the same read is two chunks and one error, never
+    /// one chunk with the second frame lost behind the error.
+    #[cfg(feature = "wire-tap")]
+    #[test]
+    fn every_frame_of_a_chunk_is_reported_before_a_failing_one_ends_the_stream() {
+        let tap = std::sync::Arc::new(FrameTap::default());
+        let mut state = tapped_stream(&tap);
+        let exception = build_exception_frame("overloaded_error", br#"{"message":"slow down"}"#);
+        let after = build_frame("chunk", br#"{"text":"hi"}"#);
+        let mut wire = exception.clone();
+        wire.extend_from_slice(&after);
+        let error = state
+            .process_bytes(&wire)
+            .expect_err("the exception frame fails the stream");
+        assert!(error.to_string().contains("overloaded_error"), "{error}");
+
+        let chunks = tap.chunks.lock().expect("chunks lock");
+        assert_eq!(
+            chunks.len(),
+            2,
+            "both decoded frames are the host's before routing: {chunks:?}"
+        );
+        assert_eq!(chunks[0].1, exception, "the failing frame first");
+        assert_eq!(chunks[1].1, after, "and the frame behind it");
     }
 
     /// The default budget body-builder tests exercise.

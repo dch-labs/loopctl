@@ -514,6 +514,7 @@ impl AnthropicClient {
             cache: std::sync::Arc::clone(&self.thinking_capabilities),
             model: model.to_string(),
             configured_max_tokens: self.max_tokens,
+            wire: self.wire_slot(),
         }
     }
 
@@ -662,14 +663,18 @@ impl ApiClient for AnthropicClient {
         Box<dyn Future<Output = Result<Vec<crate::api::probe::ModelInfo>, ApiError>> + Send + '_>,
     > {
         Box::pin(async move {
-            let (response, exchange) = self.fetch_model_listing().await?;
+            let (response, mut exchange) = self.fetch_model_listing().await?;
             let body = match super::read_bounded_body(response).await {
                 Ok(body) => body,
                 Err(error) => return Err(exchange.fail(error)),
             };
+            exchange.on_chunk("", &body);
+            let value: Value = serde_json::from_slice(&body)
+                .map_err(|error| exchange.report_error(error.into()))?;
+            let models =
+                Self::parse_models(&value).map_err(|error| exchange.report_error(error))?;
             exchange.end_ok();
-            let value: Value = serde_json::from_slice(&body)?;
-            Self::parse_models(&value)
+            Ok(models)
         })
     }
 
@@ -923,7 +928,8 @@ pub struct AnthropicClientBuilder {
     /// The host's wire tap, set by [`with_wire_tap`](Self::with_wire_tap).
     ///
     /// Carried into the built client as given; the builder never reads
-    /// it, and `None` is the default a client without a tap keeps.    #[cfg(feature = "wire-tap")]
+    /// it, and `None` is the default a client without a tap keeps.
+    #[cfg(feature = "wire-tap")]
     wire_tap: Option<std::sync::Arc<dyn super::wire::WireTap>>,
 
     /// Error-reporting state for values seeded by the provider-profile
@@ -1821,9 +1827,10 @@ fn apply_model_thinking(body: &mut Value, wire: ThinkingWire, configured_max_tok
 ///
 /// Owns everything a probe needs so both request paths can run it from
 /// inside their `'static` async blocks: the client's pooled HTTP handle, its
-/// credential, the model's metadata URL, and the cache shared with the
-/// client. Built only for a request that resolved a thinking effort, so an
-/// effort-less client pays neither the probe nor the clones.
+/// credential, the model's metadata URL, the cache shared with the client,
+/// and the client's wire slot. Built only for a request that resolved a
+/// thinking effort, so an effort-less client pays neither the probe nor the
+/// clones.
 struct ThinkingProbe {
     /// The client's pooled HTTP handle, shared with completion requests.
     ///
@@ -1880,6 +1887,15 @@ struct ThinkingProbe {
     /// re-derived from the body, which by then carries the raised figure and
     /// cannot say which of its two values the caller chose.
     configured_max_tokens: u32,
+
+    /// The client's wire slot, so the probe's own GET is reported like any
+    /// other request.
+    ///
+    /// The exchange opens before the send and ends with the probe's own
+    /// verdict, so a host's tap sees the metadata request beside the
+    /// Messages request that triggered it rather than a gap where it was.
+    /// A tapless client holds the empty slot, and the exchange is inert.
+    wire: super::wire::WireSlot,
 }
 
 impl ThinkingProbe {
@@ -1968,36 +1984,59 @@ impl ThinkingProbe {
     ///
     /// [`MAX_RESPONSE_BODY`]: super::MAX_RESPONSE_BODY
     async fn fetch(&self) -> ProbeOutcome {
-        let Ok(response) = self
+        let Ok(key) = reqwest::header::HeaderValue::from_str(&self.api_key) else {
+            return ProbeOutcome::Inconclusive;
+        };
+        let version = reqwest::header::HeaderValue::from_static(ANTHROPIC_VERSION);
+        let mut exchange = self.wire.begin(
+            "GET",
+            &self.url,
+            [("x-api-key", &key), ("anthropic-version", &version)],
+            &[],
+        );
+        let response = match self
             .http
             .get(&self.url)
-            .header("x-api-key", &self.api_key)
+            .header("x-api-key", key)
             .header(
                 reqwest::header::HeaderName::from_static("anthropic-version"),
-                reqwest::header::HeaderValue::from_static(ANTHROPIC_VERSION),
+                version,
             )
             .timeout(CAPABILITIES_PROBE_TIMEOUT)
             .send()
             .await
-        else {
-            return ProbeOutcome::Inconclusive;
+        {
+            Ok(response) => response,
+            Err(error) => {
+                drop(exchange.report_error(ApiError::http(error.to_string())));
+                return ProbeOutcome::Inconclusive;
+            }
         };
         let status = response.status();
+        exchange.on_response(status.as_u16(), response.headers());
         if matches!(
             status,
             reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
         ) {
+            exchange.end_ok();
             return ProbeOutcome::Answered(CachedDisclosure::Undisclosed);
         }
         if !status.is_success() {
+            drop(exchange.report_error(ApiError::http(format!(
+                "thinking probe refused with HTTP {status}"
+            ))));
             return ProbeOutcome::Inconclusive;
         }
         let Ok(bytes) = super::read_bounded_body(response).await else {
+            drop(exchange.report_error(ApiError::http("thinking probe body could not be read")));
             return ProbeOutcome::Inconclusive;
         };
+        exchange.on_chunk("", &bytes);
         let Ok(model) = serde_json::from_slice::<Value>(&bytes) else {
+            drop(exchange.report_error(ApiError::http("thinking probe body is not JSON")));
             return ProbeOutcome::Answered(CachedDisclosure::Undisclosed);
         };
+        exchange.end_ok();
         let types = model.pointer("/capabilities/thinking/types");
         let disclosed = |name: &str| {
             types
@@ -6785,6 +6824,144 @@ mod tests {
                 && probes[0].contains("x-api-key: k"),
             "the probe addresses the client's own model with the client's own credential: {}",
             probes[0]
+        );
+    }
+
+    /// The thinking probe's own exchange reaches a host's tap beside the
+    /// Messages POST that triggered it: the GET with its credential redacted,
+    /// the response, the disclosure's bytes, and a completed end — once per
+    /// model, never once per request.
+    #[cfg(feature = "wire-tap")]
+    #[tokio::test]
+    async fn the_thinking_probe_is_tapped_once_with_its_disclosure() {
+        use super::super::wire::{
+            WireChunk, WireExchange, WireExchangeId, WireOutcome, WireRequestHead,
+            WireResponseHead, WireTap,
+        };
+        use futures::StreamExt;
+        use std::sync::{Arc, Mutex};
+
+        /// One request as the tap saw it: exchange, method, URL, and each
+        /// header's name with whether its value arrived redacted.
+        type SeenRequest = (WireExchangeId, String, String, Vec<(String, bool)>);
+
+        /// A tap keeping each exchange's requests, chunks, and ends.
+        #[derive(Default)]
+        struct Tap {
+            requests: Mutex<Vec<SeenRequest>>,
+            chunks: Mutex<Vec<(WireExchangeId, Vec<u8>)>>,
+            ends: Mutex<Vec<(WireExchangeId, WireOutcome)>>,
+        }
+
+        impl WireTap for Tap {
+            fn on_request(&self, exchange: WireExchangeId, head: WireRequestHead<'_>) {
+                let headers = head
+                    .headers
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            name.to_string(),
+                            matches!(value, super::super::wire::WireHeader::Redacted),
+                        )
+                    })
+                    .collect();
+                self.requests.lock().expect("requests lock").push((
+                    exchange,
+                    head.method.to_string(),
+                    head.url.into_owned(),
+                    headers,
+                ));
+            }
+            fn on_response(&self, _exchange: WireExchangeId, _head: WireResponseHead<'_>) {}
+            fn on_chunk(&self, exchange: WireExchangeId, chunk: WireChunk<'_>) {
+                self.chunks
+                    .lock()
+                    .expect("chunks lock")
+                    .push((exchange, chunk.data.to_vec()));
+            }
+            fn on_exchange_end(&self, exchange: WireExchangeId, summary: WireExchange) {
+                self.ends
+                    .lock()
+                    .expect("ends lock")
+                    .push((exchange, summary.outcome));
+            }
+        }
+
+        let tap = Arc::new(Tap::default());
+        let (addr, _seen, task) = recording_listener(ADAPTIVE_DISCLOSURE).await;
+        let client = AnthropicClient::builder()
+            .with_api_key("probe-secret")
+            .with_base_url(format!("http://{addr}"))
+            .thinking_effort(crate::structured::ThinkingEffort::High)
+            .with_wire_tap(tap.clone())
+            .build()
+            .unwrap();
+        for _ in 0..2 {
+            let mut stream = client.stream_messages_with_options(
+                &crate::api::StreamRequest::new(vec![]),
+                crate::structured::RequestOptions::default(),
+            );
+            let _ = stream.next().await;
+        }
+        task.abort();
+
+        let requests = tap.requests.lock().expect("requests lock");
+        let probes: Vec<&SeenRequest> = requests
+            .iter()
+            .filter(|(_, method, url, _)| {
+                method == "GET" && url.ends_with("/v1/models/claude-sonnet-4-20250514")
+            })
+            .collect();
+        assert_eq!(
+            probes.len(),
+            1,
+            "the disclosure exchange opens once per model, not once per request: {requests:?}"
+        );
+        let (probe, _, _, headers) = probes[0].clone();
+        let header = |name: &str| {
+            headers
+                .iter()
+                .find(|(seen, _)| seen.eq_ignore_ascii_case(name))
+                .map(|(_, redacted)| *redacted)
+        };
+        assert_eq!(
+            header("x-api-key"),
+            Some(true),
+            "the credential is redacted by name"
+        );
+        assert_eq!(
+            header("anthropic-version"),
+            Some(false),
+            "a version header is not a credential"
+        );
+        drop(requests);
+        let chunks = tap.chunks.lock().expect("chunks lock");
+        let disclosed: Vec<&(WireExchangeId, Vec<u8>)> =
+            chunks.iter().filter(|(id, _)| *id == probe).collect();
+        assert_eq!(
+            disclosed.len(),
+            1,
+            "the disclosure's bytes reach the host once"
+        );
+        assert_eq!(
+            disclosed[0].1,
+            ADAPTIVE_DISCLOSURE.as_bytes(),
+            "whole, as the probe read it"
+        );
+        drop(chunks);
+        let ends = tap.ends.lock().expect("ends lock");
+        assert_eq!(
+            ends.iter()
+                .find(|(id, _)| *id == probe)
+                .map(|(_, outcome)| *outcome),
+            Some(WireOutcome::Succeeded),
+            "the exchange ends completed once the disclosure parsed"
+        );
+        assert!(
+            ends.iter()
+                .filter(|(id, _)| *id != probe)
+                .all(|(_, outcome)| *outcome == WireOutcome::Failed),
+            "the Messages POSTs fail against the recording endpoint, each its own failed exchange"
         );
     }
 

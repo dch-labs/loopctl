@@ -790,3 +790,139 @@ async fn ollama_trailing_slash_base_url_forms_a_single_slash_endpoint() {
         "a trailing-slash base URL posts to /api/embed, never /api//embed"
     );
 }
+
+/// The embedders' exchanges through a host's tap: the response body as the
+/// bytes that arrived, and an end that says whether they decoded.
+#[cfg(feature = "wire-tap")]
+mod exchange_pins {
+    #![allow(clippy::pedantic)]
+
+    use std::sync::{Arc, Mutex};
+
+    use loopctl::provider::embeddings::{OllamaEmbedder, OpenAiEmbedder};
+    use loopctl::provider::wire::{
+        WireChunk, WireExchange, WireExchangeId, WireOutcome, WireRequestHead, WireResponseHead,
+        WireTap,
+    };
+
+    /// A tap keeping every exchange's chunks and ends.
+    #[derive(Default)]
+    struct Recording {
+        chunks: Mutex<Vec<(WireExchangeId, Vec<u8>)>>,
+        ends: Mutex<Vec<(WireExchangeId, u64, WireOutcome)>>,
+    }
+
+    impl WireTap for Recording {
+        fn on_request(&self, _exchange: WireExchangeId, _head: WireRequestHead<'_>) {}
+        fn on_response(&self, _exchange: WireExchangeId, _head: WireResponseHead<'_>) {}
+        fn on_chunk(&self, exchange: WireExchangeId, chunk: WireChunk<'_>) {
+            self.chunks
+                .lock()
+                .expect("chunks lock")
+                .push((exchange, chunk.data.to_vec()));
+        }
+        fn on_exchange_end(&self, exchange: WireExchangeId, summary: WireExchange) {
+            self.ends.lock().expect("ends lock").push((
+                exchange,
+                summary.bytes_in,
+                summary.outcome,
+            ));
+        }
+    }
+
+    fn as_tap(recording: &Arc<Recording>) -> Arc<dyn WireTap> {
+        let clone: Arc<Recording> = Arc::clone(recording);
+        clone
+    }
+
+    #[tokio::test]
+    async fn an_embed_response_reaches_the_tap_and_completes_the_exchange() {
+        let server = httpmock::MockServer::start_async().await;
+        let body = super::openai_body(&[(1.0, 0)]);
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::POST).path("/embeddings");
+                then.status(200).body(body.clone());
+            })
+            .await;
+        let tap = Arc::new(Recording::default());
+        let embedder = OpenAiEmbedder::builder()
+            .with_api_key("sk-wire-test")
+            .with_base_url(server.base_url())
+            .with_wire_tap(as_tap(&tap))
+            .build()
+            .unwrap();
+        let embeddings = embedder.embed_texts(&["one text"]).await.unwrap();
+        assert_eq!(embeddings.len(), 1);
+
+        let chunks = tap.chunks.lock().expect("chunks lock");
+        assert_eq!(chunks.len(), 1, "the body arrives once: {chunks:?}");
+        assert_eq!(chunks[0].1, body.as_bytes(), "whole, as the server sent it");
+        drop(chunks);
+        let ends = tap.ends.lock().expect("ends lock");
+        assert_eq!(ends.len(), 1);
+        assert_eq!(
+            ends[0].1,
+            body.len() as u64,
+            "the body counts toward bytes in"
+        );
+        assert_eq!(ends[0].2, WireOutcome::Succeeded);
+    }
+
+    /// Both embedders: a body that does not parse is the host's first, and
+    /// then fails the exchange — the tap never records a completed exchange
+    /// for a call that returned an error.
+    #[tokio::test]
+    async fn an_embed_body_that_does_not_parse_fails_the_exchange_after_its_bytes() {
+        {
+            let server = httpmock::MockServer::start_async().await;
+            server
+                .mock_async(|when, then| {
+                    when.method(httpmock::Method::POST).path("/embeddings");
+                    then.status(200).body("not json");
+                })
+                .await;
+            let tap = Arc::new(Recording::default());
+            let embedder = OpenAiEmbedder::builder()
+                .with_api_key("sk-wire-test")
+                .with_base_url(server.base_url())
+                .with_wire_tap(as_tap(&tap))
+                .build()
+                .unwrap();
+            assert!(embedder.embed_texts(&["one text"]).await.is_err());
+            let chunks = tap.chunks.lock().expect("chunks lock");
+            assert_eq!(chunks.len(), 1, "{chunks:?}");
+            assert_eq!(chunks[0].1, b"not json");
+            drop(chunks);
+            let ends = tap.ends.lock().expect("ends lock");
+            assert_eq!(ends[0].2, WireOutcome::Failed, "the openai embedder");
+            drop(ends);
+        }
+
+        #[cfg(feature = "ollama")]
+        {
+            let server = httpmock::MockServer::start_async().await;
+            server
+                .mock_async(|when, then| {
+                    when.method(httpmock::Method::POST).path("/api/embed");
+                    then.status(200).body("not json");
+                })
+                .await;
+            let tap = Arc::new(Recording::default());
+            let embedder = OllamaEmbedder::builder()
+                .with_model("wire-test-embed")
+                .with_dim(3)
+                .with_base_url(server.base_url())
+                .with_wire_tap(as_tap(&tap))
+                .build()
+                .unwrap();
+            assert!(embedder.embed_texts(&["one text"]).await.is_err());
+            let chunks = tap.chunks.lock().expect("chunks lock");
+            assert_eq!(chunks.len(), 1, "{chunks:?}");
+            assert_eq!(chunks[0].1, b"not json");
+            drop(chunks);
+            let ends = tap.ends.lock().expect("ends lock");
+            assert_eq!(ends[0].2, WireOutcome::Failed, "the ollama embedder");
+        }
+    }
+}

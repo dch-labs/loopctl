@@ -700,6 +700,13 @@ impl ApiClient for GeminiClient {
                 };
                 emitter.process_chunk(&data);
                 if emitter.error_recorded() {
+                    // The provider's error frame: handed over before the
+                    // loop ends, since the blank line that would end it is
+                    // never read. The end that follows reports the failure.
+                    let frame = sse.take_frame();
+                    if !frame.is_empty() {
+                        exchange.on_chunk("", &frame);
+                    }
                     break;
                 }
                 let events = emitter.drain();

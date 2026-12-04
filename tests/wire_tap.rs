@@ -1186,3 +1186,67 @@ async fn a_stream_dropped_after_its_terminal_event_completes_the_exchange() {
         );
     }
 }
+
+/// A provider's in-band error frame reaches the host before the exchange
+/// fails: Gemini ends its loop on the error before the frame's blank line
+/// is read, so the frame in hand is handed over first.
+///
+/// The caller still receives the error and the tap still records a failed
+/// exchange — the frame simply precedes the end, as every other frame does.
+#[tokio::test]
+async fn a_gemini_error_frame_reaches_the_tap_before_the_exchange_fails() {
+    let error = concat!(
+        "data: {\"error\":{\"code\":429,\"message\":\"quota exceeded\",\"status\":\"RESOURCE_EXHAUSTED\"}}\n",
+        "\n",
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"never seen\"}],\"role\":\"model\"},\"index\":0}]}\n",
+        "\n",
+    );
+    let server = serve(200, &[("Content-Type", "text/event-stream")], error, 1).await;
+    let tap = Recording::new();
+    let client = gemini_tapped(&server, &tap);
+    let items =
+        drain(client.stream_messages(&StreamRequest::new(vec![Message::user("hello")]))).await;
+    assert!(
+        items.iter().any(Result::is_err),
+        "the caller receives the provider's error: {items:?}"
+    );
+
+    let chunks = tap.chunks.lock().expect("chunks lock");
+    assert_eq!(
+        chunks.len(),
+        1,
+        "the error frame, and nothing after it: {chunks:?}"
+    );
+    assert!(
+        chunks[0].data.starts_with(b"data: {\"error\":"),
+        "the provider's error body is the host's: {:?}",
+        String::from_utf8_lossy(&chunks[0].data)
+    );
+    drop(chunks);
+    let ends = tap.ends.lock().expect("ends lock");
+    assert_eq!(ends[0].outcome, WireOutcome::Failed);
+    assert_eq!(
+        ends[0].bytes_in,
+        chunks_len(error),
+        "the error frame counts toward the exchange's bytes in"
+    );
+    let log = tap.log.lock().expect("log lock");
+    let shapes: Vec<&str> = log
+        .iter()
+        .map(|entry| entry.split(' ').next().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        shapes,
+        vec!["request", "response", "chunk", "end"],
+        "the frame precedes the end that reports the failure"
+    );
+}
+
+/// The bytes of the first frame in a stream fixture: everything before the
+/// blank line, which belongs to no frame.
+fn chunks_len(stream: &str) -> u64 {
+    stream
+        .split("\n\n")
+        .next()
+        .map_or(0, |frame| frame.len() as u64 + 1)
+}

@@ -1907,9 +1907,10 @@ struct ThinkingProbe {
     /// The exchange opens before the send and ends with the probe's own
     /// verdict, so a host's tap sees the metadata request beside the
     /// Messages request that triggered it rather than a gap where it was.
-    /// A refusal's diagnostic body, read through the shared bounded read, is
-    /// the host's before the exchange fails. A tapless client holds the
-    /// empty slot, and the exchange is inert.
+    /// A refusal's diagnostic body, read through the shared bounded read,
+    /// is the host's before the exchange fails — under a live tap only, so
+    /// a tapless client holds the empty slot, reads no body for the tap,
+    /// and proceeds at once.
     wire: super::wire::WireSlot,
 }
 
@@ -2037,11 +2038,15 @@ impl ThinkingProbe {
             return ProbeOutcome::Answered(CachedDisclosure::Undisclosed);
         }
         if !status.is_success() {
-            let body = super::read_error_body(response).await;
-            exchange.on_chunk("", &body);
-            let text = String::from_utf8_lossy(&body);
+            let diagnostic = if self.wire.is_live() {
+                let body = super::read_error_body(response).await;
+                exchange.on_chunk("", &body);
+                format!(": {}", String::from_utf8_lossy(&body))
+            } else {
+                String::new()
+            };
             drop(exchange.report_error(ApiError::http(format!(
-                "thinking probe refused with HTTP {status}: {text}"
+                "thinking probe refused with HTTP {status}{diagnostic}"
             ))));
             return ProbeOutcome::Inconclusive;
         }
@@ -7021,6 +7026,106 @@ mod tests {
                 .filter(|(id, _)| *id != probe)
                 .all(|(_, outcome)| *outcome == WireOutcome::Failed),
             "the Messages POSTs fail against the recording endpoint, each its own failed exchange"
+        );
+    }
+
+    /// An endpoint that refuses the thinking probe with a body it never
+    /// sends, and fails Messages requests at once.
+    ///
+    /// The probe's answer declares one byte and withholds it, so a client
+    /// that reads a refusal's body waits on the probe's own deadline; the
+    /// Messages answer is immediate, so when the POST arrives says whether
+    /// the client waited. Every request line is recorded for the caller.
+    async fn refusing_probe_with_a_withheld_body() -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = match sock.read(&mut buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => continue,
+                };
+                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let line = text.lines().next().unwrap_or("").to_string();
+                recorded.lock().unwrap().push(line);
+                if text.starts_with("GET /v1/models") {
+                    sock.write_all(
+                        b"HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                    held.push(sock);
+                } else {
+                    sock.write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                    drop(sock.shutdown().await);
+                }
+            }
+        });
+        (addr, seen, task)
+    }
+
+    /// A tapless client does not wait on a refused probe's body: the Messages
+    /// POST goes out before the probe's own deadline though the refusal
+    /// declares a byte it never sends, and the refusal stays inconclusive —
+    /// the next request asks again.
+    ///
+    /// Reading the body is the tap's cost alone; without the gate a tapless
+    /// effort-enabled request sat in that read until the probe's deadline
+    /// before its first POST left.
+    #[tokio::test]
+    async fn a_tapless_client_does_not_wait_on_a_refused_probe_s_body() {
+        use futures::StreamExt;
+
+        let (addr, seen, task) = refusing_probe_with_a_withheld_body().await;
+        let client = AnthropicClient::builder()
+            .with_api_key("probe-secret")
+            .with_base_url(format!("http://{addr}"))
+            .thinking_effort(crate::structured::ThinkingEffort::High)
+            .build()
+            .unwrap();
+        let request = || crate::api::StreamRequest::new(Vec::new());
+        let started = std::time::Instant::now();
+        let mut stream = client
+            .stream_messages_with_options(&request(), crate::structured::RequestOptions::default());
+        let _ = stream.next().await;
+        let waited = started.elapsed();
+        assert!(
+            waited < CAPABILITIES_PROBE_TIMEOUT,
+            "the fallback waited on the probe's withheld body: {waited:?}"
+        );
+        let mut stream = client
+            .stream_messages_with_options(&request(), crate::structured::RequestOptions::default());
+        let _ = stream.next().await;
+        task.abort();
+
+        let asked = seen.lock().unwrap().clone();
+        let probes = asked
+            .iter()
+            .filter(|line| line.starts_with("GET /v1/models/"))
+            .count();
+        let posts = asked
+            .iter()
+            .filter(|line| line.starts_with("POST "))
+            .count();
+        assert_eq!(
+            (probes, posts),
+            (2, 2),
+            "every request probes again and then posts: {asked:?}"
         );
     }
 

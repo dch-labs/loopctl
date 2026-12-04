@@ -148,6 +148,12 @@ pub struct BedrockClient {
     /// Reused across requests for connection pooling.
     http: reqwest::Client,
 
+    /// The host's wire tap, installed with
+    /// [`with_wire_tap`](BedrockClientBuilder::with_wire_tap) under the
+    /// `wire-tap` feature; `None` sends and reads as the client always has.
+    #[cfg(feature = "wire-tap")]
+    wire_tap: Option<std::sync::Arc<dyn super::wire::WireTap>>,
+
     /// The rate-limit snapshot from the most recent response.
     ///
     /// Advisory state refreshed per response (both invoke paths, open of
@@ -214,6 +220,13 @@ pub struct BedrockClientBuilder {
     /// injected via [`with_http_client`](Self::with_http_client). Applied
     /// by [`build`](Self::build) when it constructs the client.
     http: super::HttpClientConfig,
+
+    /// The host's wire tap, set by [`with_wire_tap`](Self::with_wire_tap).
+    ///
+    /// Carried into the built client as given; the builder never reads
+    /// it, and `None` is the default a client without a tap keeps.
+    #[cfg(feature = "wire-tap")]
+    wire_tap: Option<std::sync::Arc<dyn super::wire::WireTap>>,
 }
 
 impl std::fmt::Debug for SigV4Headers {
@@ -349,6 +362,21 @@ impl BedrockClientBuilder {
         self
     }
 
+    /// Install a tap on every exchange this client makes: each request's
+    /// head and body bytes as sent, the response's head, every stream
+    /// frame as it arrived, and one summary at the end, with credential
+    /// headers and key-like query values redacted by name.
+    ///
+    /// A client built without a tap sends and reads exactly as before. A
+    /// live tap reads the signed request back once it is built, so the
+    /// head the tap reports is the head that leaves, signature and all.
+    #[must_use]
+    #[cfg(feature = "wire-tap")]
+    pub fn with_wire_tap(mut self, tap: std::sync::Arc<dyn super::wire::WireTap>) -> Self {
+        self.wire_tap = Some(tap);
+        self
+    }
+
     /// Set the maximum idle connections kept alive per host.
     ///
     /// Defaults to reqwest's built-in default (unlimited). Ignored when a
@@ -427,6 +455,8 @@ impl BedrockClientBuilder {
             path: self.path,
             http,
             rate_limit: crate::provider::RateLimitSlot::default(),
+            #[cfg(feature = "wire-tap")]
+            wire_tap: self.wire_tap,
         })
     }
 }
@@ -989,6 +1019,11 @@ struct AwsEvent {
     ///
     /// The JSON chunk for `chunk` events; empty for `initial-response`.
     payload: Vec<u8>,
+
+    /// The frame exactly as it arrived — prelude, headers, payload, and
+    /// CRC — for a host's wire tap under the `wire-tap` feature.
+    #[cfg(feature = "wire-tap")]
+    raw: Vec<u8>,
 }
 
 /// The outcome of one decoding step over the buffer front.
@@ -1073,6 +1108,8 @@ impl AwsEventStreamDecoder {
             .get(headers_end..payload_end)
             .unwrap_or(&[])
             .to_vec();
+        #[cfg(feature = "wire-tap")]
+        let raw = self.buf.get(..total_len).unwrap_or(&[]).to_vec();
         self.buf.drain(..total_len);
         DecodeStep::Event(AwsEvent {
             event_type: headers
@@ -1089,6 +1126,8 @@ impl AwsEventStreamDecoder {
                 .map_or_default(|(_, v)| v.clone()),
             request_id: frame_request_id(&headers),
             payload,
+            #[cfg(feature = "wire-tap")]
+            raw,
         })
     }
 }
@@ -1688,6 +1727,10 @@ struct BedrockStreamState {
     /// id on the frame itself overrides it. Default for streams built
     /// without a response (unit tests drive the state directly).
     provider_meta: crate::api::error::ProviderMeta,
+
+    /// The wire exchange the stream reports to, under the `wire-tap`
+    /// feature; detached unless a tap is installed.
+    exchange: super::wire::WireTapExchange,
 }
 
 impl BedrockStreamState {
@@ -1702,6 +1745,7 @@ impl BedrockStreamState {
             anthropic_emitter: crate::provider::anthropic::StreamEmitter::default(),
             converse_emitter: ConverseStreamEmitter::default(),
             provider_meta: crate::api::error::ProviderMeta::new(),
+            exchange: super::wire::WireTapExchange::detached(),
         }
     }
 
@@ -1712,12 +1756,42 @@ impl BedrockStreamState {
         self
     }
 
+    /// Report the stream to `exchange`: every decoded frame as a raw chunk.
+    ///
+    /// The state owns the exchange from the first byte until
+    /// [`end_wire_ok`](Self::end_wire_ok) or
+    /// [`report_wire_error`](Self::report_wire_error) ends it, so a frame
+    /// is reported exactly where it is decoded and nowhere else.
+    fn with_wire_exchange(mut self, exchange: super::wire::WireTapExchange) -> Self {
+        self.exchange = exchange;
+        self
+    }
+
+    /// End the stream's exchange as failed and hand the error back.
+    ///
+    /// For the `map_err` at a stream read or decode site, which reports
+    /// the failure once and leaves the state holding a detached exchange.
+    fn report_wire_error(&mut self, error: ApiError) -> ApiError {
+        self.exchange.report_error(error)
+    }
+
+    /// End the stream's exchange as completed.
+    ///
+    /// Called when the provider's terminal event is in hand and again once
+    /// the body is read to the end, whichever comes first, so a consumer
+    /// that stops at the terminal event still sees a completed exchange.
+    /// The state is left detached, so the second call reports nothing.
+    fn end_wire_ok(&mut self) {
+        std::mem::take(&mut self.exchange).end_ok();
+    }
+
     /// Feed raw response-body bytes; returns the decoded engine events.
     ///
-    /// Every decoded frame routes by framing headers: exception frames
-    /// surface as an error naming the exception, non-`chunk` frames
-    /// (the initial response) are skipped, and `chunk` payloads go to
-    /// the path's emitter.
+    /// Every decoded frame is reported to the wire tap first, so a
+    /// frame the routing below rejects still reaches the host; then each
+    /// routes by framing headers: exception frames surface as an error
+    /// naming the exception, non-`chunk` frames (the initial response)
+    /// are skipped, and `chunk` payloads go to the path's emitter.
     ///
     /// # Errors
     ///
@@ -1725,7 +1799,12 @@ impl BedrockStreamState {
     /// payloads that are not valid JSON.
     fn process_bytes(&mut self, bytes: &[u8]) -> Result<Vec<StreamEvent>, ApiError> {
         let mut out = Vec::new();
-        for event in self.decoder.push(bytes) {
+        let events = self.decoder.push(bytes);
+        #[cfg(feature = "wire-tap")]
+        for event in &events {
+            self.exchange.on_chunk("", &event.raw);
+        }
+        for event in events {
             if event.message_type == "exception" || event.event_type == "exception" {
                 let detail = String::from_utf8_lossy(&event.payload);
                 let name = if event.exception_type.is_empty() {
@@ -1866,7 +1945,9 @@ impl BedrockClient {
     /// cannot form a header value, [`ApiError::http`] on transport
     /// failure or probe deadline, or the classified variant for a
     /// non-success status.
-    async fn fetch_foundation_models(&self) -> Result<reqwest::Response, ApiError> {
+    async fn fetch_foundation_models(
+        &self,
+    ) -> Result<(reqwest::Response, super::wire::WireTapExchange), ApiError> {
         use sha2::Digest as _;
 
         let creds = crate::error::recover_guard(self.credentials.read()).clone();
@@ -1912,6 +1993,7 @@ impl BedrockClient {
             &foundation_models_url(&self.region),
             &headers,
             Some(&self.rate_limit),
+            &self.wire_slot(),
         )
         .await
     }
@@ -2054,12 +2136,30 @@ impl BedrockClient {
         self.path.unwrap_or_else(|| auto_path(model))
     }
 
-    /// Sign and POST a request body, returning the raw response.
+    /// The client's wire slot: the tap the host installed, or none.
+    ///
+    /// Every exchange the client opens draws its tap from here, so one
+    /// installed tap sees every request the client makes; with none
+    /// installed the slot is empty and each exchange reports nothing. The
+    /// `wire-tap` feature off compiles the slot to the empty shape.
+    fn wire_slot(&self) -> super::wire::WireSlot {
+        #[cfg(feature = "wire-tap")]
+        return super::wire::WireSlot::new(self.wire_tap.clone());
+        #[cfg(not(feature = "wire-tap"))]
+        super::wire::WireSlot::default()
+    }
+
+    /// Sign and POST a request body, returning the raw response beside the
+    /// wire exchange a tap reports under the `wire-tap` feature.
     ///
     /// # Errors
     ///
     /// Returns [`ApiError`] on transport failure.
-    async fn signed_post(&self, url: &str, body: &[u8]) -> Result<reqwest::Response, ApiError> {
+    async fn signed_post(
+        &self,
+        url: &str,
+        body: &[u8],
+    ) -> Result<(reqwest::Response, super::wire::WireTapExchange), ApiError> {
         let credentials = self.credentials();
         let request = apply_sigv4(
             self.http.post(url),
@@ -2070,10 +2170,32 @@ impl BedrockClient {
             credentials.session_token.as_deref(),
             body,
         )?;
-        request.body(body.to_vec()).send().await.map_err(|e| {
-            super::forensics::log_transport_failure(&e.to_string());
-            ApiError::api(format!("bedrock: request failed: {e}"))
-        })
+        let wire = self.wire_slot();
+        let mut exchange = super::wire::WireTapExchange::detached();
+        let sent = if wire.is_live() {
+            let request = request
+                .body(body.to_vec())
+                .build()
+                .map_err(|error| ApiError::api(format!("bedrock: request build: {error}")))?;
+            exchange = wire.begin(
+                "POST",
+                url,
+                request
+                    .headers()
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value)),
+                body,
+            );
+            self.http.execute(request).await
+        } else {
+            request.body(body.to_vec()).send().await
+        };
+        let response = sent.map_err(|error| {
+            exchange.report_error(ApiError::api(format!("bedrock: request failed: {error}")));
+            super::forensics::log_transport_failure(&error.to_string());
+            ApiError::api(format!("bedrock: request failed: {error}"))
+        })?;
+        Ok((response, exchange))
     }
 }
 
@@ -2109,10 +2231,18 @@ impl ApiClient for BedrockClient {
         Box<dyn Future<Output = Result<Vec<crate::api::probe::ModelInfo>, ApiError>> + Send + '_>,
     > {
         Box::pin(async move {
-            let response = self.fetch_foundation_models().await?;
-            let body = super::read_bounded_body(response).await?;
-            let value: serde_json::Value = serde_json::from_slice(&body)?;
-            parse_foundation_models(&value)
+            let (response, mut exchange) = self.fetch_foundation_models().await?;
+            let body = match super::read_bounded_body(response).await {
+                Ok(body) => body,
+                Err(error) => return Err(exchange.fail(error)),
+            };
+            exchange.on_chunk("", &body);
+            let value: serde_json::Value = serde_json::from_slice(&body)
+                .map_err(|error| exchange.report_error(error.into()))?;
+            let models =
+                parse_foundation_models(&value).map_err(|error| exchange.report_error(error))?;
+            exchange.end_ok();
+            Ok(models)
         })
     }
 
@@ -2122,8 +2252,9 @@ impl ApiClient for BedrockClient {
     {
         Box::pin(async move {
             let started = std::time::Instant::now();
-            let response = self.fetch_foundation_models().await?;
+            let (response, exchange) = self.fetch_foundation_models().await?;
             let meta = crate::provider::forensics::capture_provider_meta(response.headers());
+            exchange.end_ok();
             let mut report = crate::api::probe::PingReport::new(started.elapsed());
             if let Some(rate_limit) = meta.rate_limit {
                 report = report.with_rate_limit(rate_limit);
@@ -2154,6 +2285,7 @@ impl ApiClient for BedrockClient {
         let region = self.region.clone();
         let credentials = self.credentials();
         let rate_limit = self.rate_limit.clone();
+        let tap = self.wire_slot();
 
         Box::pin(async_stream::try_stream! {
             let bytes = serde_json::to_vec(&body)
@@ -2167,39 +2299,75 @@ impl ApiClient for BedrockClient {
                 credentials.session_token.as_deref(),
                 &bytes,
             )?;
-            let response = req
-                .body(bytes)
-                .send()
-                .await
-                .map_err(|e| {
-                    super::forensics::log_transport_failure(&e.to_string());
-                    ApiError::api(format!("bedrock: request failed: {e}"))
-                })?;
+            let mut exchange = super::wire::WireTapExchange::detached();
+            let sent = if tap.is_live() {
+                let request = req
+                    .body(bytes.clone())
+                    .build()
+                    .map_err(|e| ApiError::api(format!("bedrock: request build: {e}")))?;
+                exchange = tap.begin(
+                    "POST",
+                    &url,
+                    request.headers().iter().map(|(name, value)| (name.as_str(), value)),
+                    &bytes,
+                );
+                client.execute(request).await
+            } else {
+                req.body(bytes).send().await
+            };
+            let response = sent.map_err(|error| {
+                exchange.report_error(ApiError::api(format!(
+                    "bedrock: request failed: {error}"
+                )));
+                super::forensics::log_transport_failure(&error.to_string());
+                ApiError::api(format!("bedrock: request failed: {error}"))
+            })?;
             use futures::StreamExt as _;
             let status = response.status();
             let meta = super::forensics::capture_provider_meta(response.headers());
             rate_limit.record(response.headers());
+            exchange.on_response(status.as_u16(), response.headers());
             let mut byte_stream = if status.is_success() {
                 response.bytes_stream()
             } else {
                 super::forensics::log_wire_failure(status.as_u16(), &meta);
-                let text = response.text().await.unwrap_or_default();
-                Err(ApiError::api(format!(
-                    "bedrock: HTTP {status}: {text}"
-                ))
-                .with_provider_meta(meta.clone()))?
+                let body = super::read_error_body(response).await;
+                exchange.on_chunk("", &body);
+                let text = String::from_utf8_lossy(&body);
+                Err(exchange.report_error(
+                    ApiError::api(format!("bedrock: HTTP {status}: {text}"))
+                        .with_provider_meta(meta.clone()),
+                ))?
             };
-            let mut state = BedrockStreamState::new(path).with_provider_meta(meta.clone());
+            let mut state = BedrockStreamState::new(path)
+                .with_provider_meta(meta.clone())
+                .with_wire_exchange(exchange);
             while let Some(chunk) = byte_stream.next().await {
-                let bytes = chunk.map_err(|e| {
-                    ApiError::api(format!("bedrock: stream read: {e}"))
-                        .with_provider_meta(meta.clone())
-                })?;
-                for ev in state.process_bytes(bytes.as_ref())? {
+                let bytes = match chunk {
+                    Ok(bytes) => bytes,
+                    Err(error) => Err(state.report_wire_error(
+                        ApiError::api(format!("bedrock: stream read: {error}"))
+                            .with_provider_meta(meta.clone()),
+                    ))?,
+                };
+                let events = state
+                    .process_bytes(bytes.as_ref())
+                    .map_err(|error| state.report_wire_error(error))?;
+                if events
+                    .iter()
+                    .any(|ev| matches!(ev, StreamEvent::MessageStop))
+                {
+                    state.end_wire_ok();
+                }
+                for ev in events {
                     yield ev;
                 }
             }
-            for ev in state.finish()? {
+            let finish = state
+                .finish()
+                .map_err(|error| state.report_wire_error(error))?;
+            state.end_wire_ok();
+            for ev in finish {
                 yield ev;
             }
         })
@@ -2223,21 +2391,51 @@ impl ApiClient for BedrockClient {
         Box::pin(async move {
             let bytes = serde_json::to_vec(&body)
                 .map_err(|e| ApiError::api(format!("bedrock: serialize: {e}")))?;
-            let response = self.signed_post(&url, &bytes).await?;
+            let (response, mut exchange) = self.signed_post(&url, &bytes).await?;
             let status = response.status();
             let meta = super::forensics::capture_provider_meta(response.headers());
             self.rate_limit.record(response.headers());
+            exchange.on_response(status.as_u16(), response.headers());
             if !status.is_success() {
                 super::forensics::log_wire_failure(status.as_u16(), &meta);
-                let text = response.text().await.unwrap_or_default();
-                return Err(ApiError::api(format!("bedrock: HTTP {status}: {text}"))
-                    .with_provider_meta(meta));
+                // The shared bounded read, so a diagnostic body reaches the
+                // tap and the error text as every other wire's does.
+                let body = super::read_error_body(response).await;
+                exchange.on_chunk("", &body);
+                let text = String::from_utf8_lossy(&body);
+                return Err(exchange.fail(
+                    ApiError::api(format!("bedrock: HTTP {status}: {text}"))
+                        .with_provider_meta(meta),
+                ));
             }
             // Non-streaming invoke: the response body is the model's JSON
             // directly (no event framing).
-            let json: serde_json::Value = response.json().await.map_err(|e| {
-                ApiError::api(format!("bedrock: response parse: {e}")).with_provider_meta(meta)
-            })?;
+            let json: serde_json::Value = if self.wire_slot().is_live() {
+                let body = match response.bytes().await {
+                    Ok(body) => body,
+                    Err(error) => {
+                        return Err(exchange.fail(
+                            ApiError::api(format!("bedrock: response parse: {error}"))
+                                .with_provider_meta(meta),
+                        ));
+                    }
+                };
+                exchange.on_chunk("", &body);
+                let json = serde_json::from_slice(&body).map_err(|e| {
+                    exchange.report_error(
+                        ApiError::api(format!("bedrock: response parse: {e}"))
+                            .with_provider_meta(meta),
+                    )
+                })?;
+                let converted = bedrock_non_streaming_response(&json, &model)
+                    .map_err(|error| exchange.report_error(error))?;
+                exchange.end_ok();
+                return Ok(converted);
+            } else {
+                response.json().await.map_err(|e| {
+                    ApiError::api(format!("bedrock: response parse: {e}")).with_provider_meta(meta)
+                })?
+            };
             bedrock_non_streaming_response(&json, &model)
         })
     }
@@ -2396,6 +2594,111 @@ mod tests {
     #![allow(clippy::duration_suboptimal_units)]
     use super::*;
     use crate::message::{Message, MessagePart};
+
+    /// A tap that keeps every chunk's raw bytes, for the stream pins.
+    #[cfg(feature = "wire-tap")]
+    #[derive(Default)]
+    struct FrameTap {
+        chunks: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+    }
+
+    #[cfg(feature = "wire-tap")]
+    impl super::super::wire::WireTap for FrameTap {
+        fn on_request(
+            &self,
+            _exchange: super::super::wire::WireExchangeId,
+            _head: super::super::wire::WireRequestHead<'_>,
+        ) {
+        }
+        fn on_response(
+            &self,
+            _exchange: super::super::wire::WireExchangeId,
+            _head: super::super::wire::WireResponseHead<'_>,
+        ) {
+        }
+        fn on_chunk(
+            &self,
+            _exchange: super::super::wire::WireExchangeId,
+            chunk: super::super::wire::WireChunk<'_>,
+        ) {
+            self.chunks
+                .lock()
+                .expect("chunks lock")
+                .push((chunk.event.to_string(), chunk.data.to_vec()));
+        }
+        fn on_exchange_end(
+            &self,
+            _exchange: super::super::wire::WireExchangeId,
+            _summary: super::super::wire::WireExchange,
+        ) {
+        }
+    }
+
+    /// A stream state over a tapped exchange, opened on the invoke route.
+    #[cfg(feature = "wire-tap")]
+    fn tapped_stream(tap: &std::sync::Arc<FrameTap>) -> BedrockStreamState {
+        let slot = super::super::wire::WireSlot::new(Some(
+            std::sync::Arc::clone(tap) as std::sync::Arc<dyn super::super::wire::WireTap>
+        ));
+        let exchange = slot.begin(
+            "POST",
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/wire/stream",
+            [],
+            br#"{"messages":[]}"#,
+        );
+        BedrockStreamState::new(BedrockPath::Converse).with_wire_exchange(exchange)
+    }
+
+    /// A host's tap sees every frame of a Bedrock stream exactly as it
+    /// arrived — prelude, headers, payload, and CRC — with an empty event,
+    /// since the AWS event-stream framing names its events in headers rather
+    /// than in an SSE `event:` line the tap could parse.
+    #[cfg(feature = "wire-tap")]
+    #[test]
+    fn a_bedrock_exchange_is_tapped_with_raw_frames() {
+        let tap = std::sync::Arc::new(FrameTap::default());
+        let mut state = tapped_stream(&tap);
+        let frame = build_frame("chunk", br#"{"text":"hi"}"#);
+        let _events = state
+            .process_bytes(&frame)
+            .expect("a well-formed frame decodes");
+
+        let chunks = tap.chunks.lock().expect("chunks lock");
+        assert_eq!(chunks.len(), 1, "one chunk per frame: {chunks:?}");
+        assert_eq!(chunks[0].0, "", "a raw frame has no SSE event name");
+        assert_eq!(
+            chunks[0].1, frame,
+            "the chunk is the whole frame as it arrived"
+        );
+    }
+
+    /// Every frame of one network chunk reaches the host before the first
+    /// one's failure ends the stream: an exception frame followed by a
+    /// complete frame in the same read is two chunks and one error, never
+    /// one chunk with the second frame lost behind the error.
+    #[cfg(feature = "wire-tap")]
+    #[test]
+    fn every_frame_of_a_chunk_is_reported_before_a_failing_one_ends_the_stream() {
+        let tap = std::sync::Arc::new(FrameTap::default());
+        let mut state = tapped_stream(&tap);
+        let exception = build_exception_frame("overloaded_error", br#"{"message":"slow down"}"#);
+        let after = build_frame("chunk", br#"{"text":"hi"}"#);
+        let mut wire = exception.clone();
+        wire.extend_from_slice(&after);
+        let error = state
+            .process_bytes(&wire)
+            .expect_err("the exception frame fails the stream");
+        assert!(error.to_string().contains("overloaded_error"), "{error}");
+
+        let chunks = tap.chunks.lock().expect("chunks lock");
+        assert_eq!(
+            chunks.len(),
+            2,
+            "both decoded frames are the host's before routing: {chunks:?}"
+        );
+        assert_eq!(chunks[0].1, exception, "the failing frame first");
+        assert_eq!(chunks[1].1, after, "and the frame behind it");
+    }
 
     /// The default budget body-builder tests exercise.
     ///

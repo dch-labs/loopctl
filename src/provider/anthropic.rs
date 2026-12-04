@@ -136,6 +136,12 @@ pub struct AnthropicClient {
     /// across all requests for connection pooling.
     http: reqwest::Client,
 
+    /// The host's wire tap, installed with
+    /// [`with_wire_tap`](AnthropicClientBuilder::with_wire_tap) under the `wire-tap`
+    /// feature; `None` sends and reads as the client always has.
+    #[cfg(feature = "wire-tap")]
+    wire_tap: Option<std::sync::Arc<dyn super::wire::WireTap>>,
+
     /// The Anthropic API key used for authentication.
     ///
     /// Sent as the `x-api-key` header on every request. Set via
@@ -299,6 +305,19 @@ impl AnthropicClient {
             .build()
     }
 
+    /// The client's wire slot: the tap the host installed, or none.
+    ///
+    /// Every exchange the client opens draws its tap from here, so one
+    /// installed tap sees every request the client makes; with none
+    /// installed the slot is empty and each exchange reports nothing. The
+    /// `wire-tap` feature off compiles the slot to the empty shape.
+    fn wire_slot(&self) -> super::wire::WireSlot {
+        #[cfg(feature = "wire-tap")]
+        return super::wire::WireSlot::new(self.wire_tap.clone());
+        #[cfg(not(feature = "wire-tap"))]
+        super::wire::WireSlot::default()
+    }
+
     /// Send a POST request to the Anthropic Messages API endpoint.
     ///
     /// Shared by [`stream_messages`](ApiClient::stream_messages),
@@ -325,7 +344,8 @@ impl AnthropicClient {
         api_key: &str,
         body: &Value,
         rate_limit: Option<&super::RateLimitSlot>,
-    ) -> Result<reqwest::Response, ApiError> {
+        wire: &super::wire::WireSlot,
+    ) -> Result<(reqwest::Response, super::wire::WireTapExchange), ApiError> {
         let mut key_header = reqwest::header::HeaderValue::from_str(api_key)
             .map_err(|e| ApiError::auth_invalid_key(format!("invalid api key header: {e}")))?;
         key_header.set_sensitive(true);
@@ -344,6 +364,7 @@ impl AnthropicClient {
             ],
             body,
             rate_limit,
+            wire,
         )
         .await
     }
@@ -399,10 +420,19 @@ impl AnthropicClient {
     /// Returns [`ApiError::auth_invalid_key`] when the key cannot form
     /// a header value, [`ApiError::http`] on transport failure or probe
     /// deadline, or the classified variant for a non-success status.
-    async fn fetch_model_listing(&self) -> Result<reqwest::Response, ApiError> {
+    async fn fetch_model_listing(
+        &self,
+    ) -> Result<(reqwest::Response, super::wire::WireTapExchange), ApiError> {
         let headers = self.credential_headers()?;
         let url = format!("{}/v1/models", self.base_url);
-        super::get_checked(&self.http, &url, &headers, Some(&self.rate_limit)).await
+        super::get_checked(
+            &self.http,
+            &url,
+            &headers,
+            Some(&self.rate_limit),
+            &self.wire_slot(),
+        )
+        .await
     }
 
     /// Map a `/v1/models` document to listing entries.
@@ -484,6 +514,7 @@ impl AnthropicClient {
             cache: std::sync::Arc::clone(&self.thinking_capabilities),
             model: model.to_string(),
             configured_max_tokens: self.max_tokens,
+            wire: self.wire_slot(),
         }
     }
 
@@ -632,10 +663,18 @@ impl ApiClient for AnthropicClient {
         Box<dyn Future<Output = Result<Vec<crate::api::probe::ModelInfo>, ApiError>> + Send + '_>,
     > {
         Box::pin(async move {
-            let response = self.fetch_model_listing().await?;
-            let body = super::read_bounded_body(response).await?;
-            let value: Value = serde_json::from_slice(&body)?;
-            Self::parse_models(&value)
+            let (response, mut exchange) = self.fetch_model_listing().await?;
+            let body = match super::read_bounded_body(response).await {
+                Ok(body) => body,
+                Err(error) => return Err(exchange.fail(error)),
+            };
+            exchange.on_chunk("", &body);
+            let value: Value = serde_json::from_slice(&body)
+                .map_err(|error| exchange.report_error(error.into()))?;
+            let models =
+                Self::parse_models(&value).map_err(|error| exchange.report_error(error))?;
+            exchange.end_ok();
+            Ok(models)
         })
     }
 
@@ -645,8 +684,9 @@ impl ApiClient for AnthropicClient {
     {
         Box::pin(async move {
             let started = std::time::Instant::now();
-            let response = self.fetch_model_listing().await?;
+            let (response, exchange) = self.fetch_model_listing().await?;
             let meta = crate::provider::forensics::capture_provider_meta(response.headers());
+            exchange.end_ok();
             let mut report = crate::api::probe::PingReport::new(started.elapsed());
             if let Some(rate_limit) = meta.rate_limit {
                 report = report.with_rate_limit(rate_limit);
@@ -720,6 +760,7 @@ impl ApiClient for AnthropicClient {
         let http = self.http.clone();
         let rate_limit = self.rate_limit.clone();
         let probe = effort.is_some().then(|| self.thinking_probe(&model));
+        let tap = self.wire_slot();
 
         Box::pin(async_stream::try_stream! {
             let mut body = body;
@@ -727,8 +768,8 @@ impl ApiClient for AnthropicClient {
                 let wire = probe.resolve(effort).await?;
                 apply_model_thinking(&mut body, wire, probe.configured_max_tokens);
             }
-            let resp =
-                Self::post_messages(&http, &url, &api_key, &body, Some(&rate_limit)).await?;
+            let (resp, mut exchange) =
+                Self::post_messages(&http, &url, &api_key, &body, Some(&rate_limit), &tap).await?;
             let meta = crate::provider::forensics::capture_provider_meta(resp.headers());
             let mut sse = SseReader::from_response(resp);
             let mut emitter = StreamEmitter::default();
@@ -736,21 +777,34 @@ impl ApiClient for AnthropicClient {
             while let Some((event_type, data)) = sse
                 .next_event()
                 .await
-                .map_err(|e| e.with_provider_meta(meta.clone()))?
+                .map_err(|error| exchange.report_error(error.with_provider_meta(meta.clone())))?
             {
+                exchange.on_chunk(&event_type, &sse.take_frame());
                 emitter.process_event(&event_type, data);
                 if emitter.error_recorded() {
                     break;
                 }
-                for ev in emitter.drain() {
+                let events = emitter.drain();
+                if events
+                    .iter()
+                    .any(|ev| matches!(ev, StreamEvent::MessageStop))
+                {
+                    std::mem::take(&mut exchange).end_ok();
+                }
+                for ev in events {
                     yield ev;
                 }
             }
 
-            for ev in emitter
+            let finish = emitter
                 .finish()
-                .map_err(|e| e.with_provider_meta(meta.clone()))?
-            {
+                .map_err(|error| exchange.report_error(error.with_provider_meta(meta.clone())))?;
+            // The body is read to its end and decoded, so the exchange is
+            // complete before its terminal events leave: a consumer that
+            // stops at the MessageStop still sees it completed, never
+            // cancelled.
+            exchange.end_ok();
+            for ev in finish {
                 yield ev;
             }
         })
@@ -801,21 +855,27 @@ impl ApiClient for AnthropicClient {
                 let wire = probe.resolve(effort).await?;
                 apply_model_thinking(&mut body, wire, probe.configured_max_tokens);
             }
-            let resp = Self::post_messages(
+            let (resp, mut exchange) = Self::post_messages(
                 &self.http,
                 &url,
                 &self.api_key,
                 &body,
                 Some(&self.rate_limit),
+                &self.wire_slot(),
             )
             .await?;
             let meta = crate::provider::forensics::capture_provider_meta(resp.headers());
-            let resp = super::read_bounded_body(resp)
-                .await
-                .map_err(|e| e.with_provider_meta(meta.clone()))?;
-            let raw = serde_json::from_slice::<Value>(&resp)
-                .map_err(|e| ApiError::http(e.to_string()).with_provider_meta(meta))?;
-            Ok(Self::build_response(&raw))
+            let resp = match super::read_bounded_body(resp).await {
+                Ok(resp) => resp,
+                Err(error) => return Err(exchange.fail(error.with_provider_meta(meta.clone()))),
+            };
+            exchange.on_chunk("", &resp);
+            let raw = serde_json::from_slice::<Value>(&resp).map_err(|e| {
+                exchange.report_error(ApiError::http(e.to_string()).with_provider_meta(meta))
+            })?;
+            let response = Self::build_response(&raw);
+            exchange.end_ok();
+            Ok(response)
         })
     }
 }
@@ -878,6 +938,13 @@ pub struct AnthropicClientBuilder {
     /// injected via [`with_http_client`](Self::with_http_client).
     http: super::HttpClientConfig,
 
+    /// The host's wire tap, set by [`with_wire_tap`](Self::with_wire_tap).
+    ///
+    /// Carried into the built client as given; the builder never reads
+    /// it, and `None` is the default a client without a tap keeps.
+    #[cfg(feature = "wire-tap")]
+    wire_tap: Option<std::sync::Arc<dyn super::wire::WireTap>>,
+
     /// Error-reporting state for values seeded by the provider-profile
     /// builders.
     ///
@@ -897,6 +964,8 @@ impl Default for AnthropicClientBuilder {
             replay_reasoning: false,
             prompt_caching: false,
             http: super::HttpClientConfig::default(),
+            #[cfg(feature = "wire-tap")]
+            wire_tap: None,
             seed: super::ProfileSeed::default(),
         }
     }
@@ -1094,6 +1163,21 @@ impl AnthropicClientBuilder {
         self
     }
 
+    /// Install a tap on every exchange this client makes: each request's
+    /// head and body bytes as sent, the response's head, every streamed
+    /// frame as it arrived, and one summary at the end, with credential
+    /// headers and key-like query values redacted by name.
+    ///
+    /// A client built without a tap sends and reads exactly as before. A
+    /// live tap serializes the request body in the client rather than in
+    /// the transport, so the bytes the tap reports are the bytes that leave.
+    #[must_use]
+    #[cfg(feature = "wire-tap")]
+    pub fn with_wire_tap(mut self, tap: std::sync::Arc<dyn super::wire::WireTap>) -> Self {
+        self.wire_tap = Some(tap);
+        self
+    }
+
     /// Set the maximum idle connections kept alive per host.
     ///
     /// Defaults to reqwest's built-in default (unlimited). Ignored when a
@@ -1172,6 +1256,8 @@ impl AnthropicClientBuilder {
             replay_reasoning: self.replay_reasoning,
             prompt_caching: self.prompt_caching,
             rate_limit: super::RateLimitSlot::default(),
+            #[cfg(feature = "wire-tap")]
+            wire_tap: self.wire_tap,
         })
     }
 }
@@ -1754,9 +1840,10 @@ fn apply_model_thinking(body: &mut Value, wire: ThinkingWire, configured_max_tok
 ///
 /// Owns everything a probe needs so both request paths can run it from
 /// inside their `'static` async blocks: the client's pooled HTTP handle, its
-/// credential, the model's metadata URL, and the cache shared with the
-/// client. Built only for a request that resolved a thinking effort, so an
-/// effort-less client pays neither the probe nor the clones.
+/// credential, the model's metadata URL, the cache shared with the client,
+/// and the client's wire slot. Built only for a request that resolved a
+/// thinking effort, so an effort-less client pays neither the probe nor the
+/// clones.
 struct ThinkingProbe {
     /// The client's pooled HTTP handle, shared with completion requests.
     ///
@@ -1813,6 +1900,18 @@ struct ThinkingProbe {
     /// re-derived from the body, which by then carries the raised figure and
     /// cannot say which of its two values the caller chose.
     configured_max_tokens: u32,
+
+    /// The client's wire slot, so the probe's own GET is reported like any
+    /// other request.
+    ///
+    /// The exchange opens before the send and ends with the probe's own
+    /// verdict, so a host's tap sees the metadata request beside the
+    /// Messages request that triggered it rather than a gap where it was.
+    /// A refusal's diagnostic body, read through the shared bounded read,
+    /// is the host's before the exchange fails — under a live tap only, so
+    /// a tapless client holds the empty slot, reads no body for the tap,
+    /// and proceeds at once.
+    wire: super::wire::WireSlot,
 }
 
 impl ThinkingProbe {
@@ -1901,36 +2000,66 @@ impl ThinkingProbe {
     ///
     /// [`MAX_RESPONSE_BODY`]: super::MAX_RESPONSE_BODY
     async fn fetch(&self) -> ProbeOutcome {
-        let Ok(response) = self
+        let Ok(key) = reqwest::header::HeaderValue::from_str(&self.api_key) else {
+            return ProbeOutcome::Inconclusive;
+        };
+        let version = reqwest::header::HeaderValue::from_static(ANTHROPIC_VERSION);
+        let mut exchange = self.wire.begin(
+            "GET",
+            &self.url,
+            [("x-api-key", &key), ("anthropic-version", &version)],
+            &[],
+        );
+        let response = match self
             .http
             .get(&self.url)
-            .header("x-api-key", &self.api_key)
+            .header("x-api-key", key)
             .header(
                 reqwest::header::HeaderName::from_static("anthropic-version"),
-                reqwest::header::HeaderValue::from_static(ANTHROPIC_VERSION),
+                version,
             )
             .timeout(CAPABILITIES_PROBE_TIMEOUT)
             .send()
             .await
-        else {
-            return ProbeOutcome::Inconclusive;
+        {
+            Ok(response) => response,
+            Err(error) => {
+                drop(exchange.report_error(ApiError::http(error.to_string())));
+                return ProbeOutcome::Inconclusive;
+            }
         };
         let status = response.status();
+        exchange.on_response(status.as_u16(), response.headers());
         if matches!(
             status,
             reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
         ) {
+            exchange.end_ok();
             return ProbeOutcome::Answered(CachedDisclosure::Undisclosed);
         }
         if !status.is_success() {
+            let diagnostic = if self.wire.is_live() {
+                let body = super::read_error_body(response).await;
+                exchange.on_chunk("", &body);
+                format!(": {}", String::from_utf8_lossy(&body))
+            } else {
+                String::new()
+            };
+            drop(exchange.report_error(ApiError::http(format!(
+                "thinking probe refused with HTTP {status}{diagnostic}"
+            ))));
             return ProbeOutcome::Inconclusive;
         }
         let Ok(bytes) = super::read_bounded_body(response).await else {
+            drop(exchange.report_error(ApiError::http("thinking probe body could not be read")));
             return ProbeOutcome::Inconclusive;
         };
+        exchange.on_chunk("", &bytes);
         let Ok(model) = serde_json::from_slice::<Value>(&bytes) else {
+            drop(exchange.report_error(ApiError::http("thinking probe body is not JSON")));
             return ProbeOutcome::Answered(CachedDisclosure::Undisclosed);
         };
+        exchange.end_ok();
         let types = model.pointer("/capabilities/thinking/types");
         let disclosed = |name: &str| {
             types
@@ -3085,7 +3214,14 @@ impl StreamEmitter {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "wire-tap")]
+    use super::super::wire::{
+        WireChunk, WireExchange, WireExchangeId, WireOutcome, WireRequestHead, WireResponseHead,
+        WireTap,
+    };
     use super::*;
+    #[cfg(feature = "wire-tap")]
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn the_request_build_injects_a_user_head_before_a_tool_use_opening() {
@@ -3459,12 +3595,31 @@ mod tests {
     /// [`recording_listener`] is this with the status an endpoint that has a
     /// Models API would use. A `200` carries `disclosure`; any other status
     /// answers empty, standing in for a metadata route that is down, busy, or
-    /// refusing. Messages requests always fail: the caller drives a client
-    /// repeatedly and reads back what it asked for, which is how a pin counts
-    /// how many times the Models API was consulted.
+    /// refusing — [`recording_listener_refusing`] is this with a diagnostic
+    /// body on that refusal. Messages requests always fail: the caller
+    /// drives a client repeatedly and reads back what it asked for, which is
+    /// how a pin counts how many times the Models API was consulted.
     async fn recording_listener_answering(
         disclosure: &'static str,
         probe_status: u16,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        recording_listener_refusing(disclosure, probe_status, "").await
+    }
+
+    /// A recording endpoint that answers the thinking probe with a chosen
+    /// status and, when it refuses, a diagnostic body.
+    ///
+    /// The body is what a host's tap must see before a refused probe's
+    /// exchange fails; a `200` ignores it and carries `disclosure`. Messages
+    /// requests always fail, as in the sibling.
+    async fn recording_listener_refusing(
+        disclosure: &'static str,
+        probe_status: u16,
+        diagnostic: &'static str,
     ) -> (
         String,
         std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -3491,8 +3646,10 @@ mod tests {
                     b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
                 } else if probe_status != 200 {
                     format!(
-                        "HTTP/1.1 {probe_status} Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    ).into_bytes()
+                        "HTTP/1.1 {probe_status} Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{diagnostic}",
+                        diagnostic.len()
+                    )
+                    .into_bytes()
                 } else if disclosure.is_empty() {
                     b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         .to_vec()
@@ -4893,6 +5050,9 @@ mod tests {
             buf: "event: ping\n".into(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
         assert_eq!(reader.take_line().unwrap().unwrap(), "event: ping");
         assert!(reader.buf.is_empty());
@@ -4905,6 +5065,9 @@ mod tests {
             buf: "partial".into(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
         assert!(reader.take_line().unwrap().is_none());
     }
@@ -4916,6 +5079,9 @@ mod tests {
             buf: "line1\nline2\n".into(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
         assert_eq!(reader.take_line().unwrap().unwrap(), "line1");
         assert_eq!(reader.take_line().unwrap().unwrap(), "line2");
@@ -4928,6 +5094,9 @@ mod tests {
             buf: "data: hi\r\n".into(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
         assert_eq!(reader.take_line().unwrap().unwrap(), "data: hi");
     }
@@ -4951,6 +5120,9 @@ mod tests {
                 .into_bytes(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
         assert_eq!(
             reader.take_line().unwrap(),
@@ -4970,6 +5142,9 @@ mod tests {
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
         let result = reader.next_event().await.unwrap();
         assert!(result.is_some());
@@ -4988,6 +5163,9 @@ mod tests {
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
         let result = reader.next_event().await.unwrap();
         assert!(result.is_some());
@@ -5014,6 +5192,9 @@ mod tests {
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
         let result = reader.next_event().await.unwrap();
         assert!(result.is_some());
@@ -5031,6 +5212,9 @@ mod tests {
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
         let result = reader.next_event().await;
         assert!(result.is_err(), "should error on buffer overflow");
@@ -6377,6 +6561,9 @@ mod tests {
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
         let parsed = reader.next_event().await.expect("reader must not err");
         let (_, payload) = parsed.expect("the event must be delivered");
@@ -6699,6 +6886,321 @@ mod tests {
             "the probe addresses the client's own model with the client's own credential: {}",
             probes[0]
         );
+    }
+
+    /// One request as the thinking-probe tap saw it: exchange, method, URL,
+    /// and each header's name with whether its value arrived redacted.
+    #[cfg(feature = "wire-tap")]
+    type SeenRequest = (WireExchangeId, String, String, Vec<(String, bool)>);
+
+    /// A tap keeping each exchange's requests, chunks, and ends, for the
+    /// thinking-probe pins.
+    ///
+    /// Records the request line with which of its headers arrived redacted,
+    /// every chunk's bytes, and each exchange's outcome, all keyed by the
+    /// exchange id so a pin can follow one probe from request to end.
+    #[cfg(feature = "wire-tap")]
+    #[derive(Default)]
+    struct ProbeTap {
+        requests: Mutex<Vec<SeenRequest>>,
+        chunks: Mutex<Vec<(WireExchangeId, Vec<u8>)>>,
+        ends: Mutex<Vec<(WireExchangeId, WireOutcome)>>,
+    }
+
+    #[cfg(feature = "wire-tap")]
+    impl WireTap for ProbeTap {
+        fn on_request(&self, exchange: WireExchangeId, head: WireRequestHead<'_>) {
+            let headers = head
+                .headers
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        name.to_string(),
+                        matches!(value, super::super::wire::WireHeader::Redacted),
+                    )
+                })
+                .collect();
+            self.requests.lock().expect("requests lock").push((
+                exchange,
+                head.method.to_string(),
+                head.url.into_owned(),
+                headers,
+            ));
+        }
+        fn on_response(&self, _exchange: WireExchangeId, _head: WireResponseHead<'_>) {}
+        fn on_chunk(&self, exchange: WireExchangeId, chunk: WireChunk<'_>) {
+            self.chunks
+                .lock()
+                .expect("chunks lock")
+                .push((exchange, chunk.data.to_vec()));
+        }
+        fn on_exchange_end(&self, exchange: WireExchangeId, summary: WireExchange) {
+            self.ends
+                .lock()
+                .expect("ends lock")
+                .push((exchange, summary.outcome));
+        }
+    }
+
+    /// The thinking probe's own exchange reaches a host's tap beside the
+    /// Messages POST that triggered it: the GET with its credential redacted,
+    /// the response, the disclosure's bytes, and a completed end — once per
+    /// model, never once per request.
+    #[cfg(feature = "wire-tap")]
+    #[tokio::test]
+    async fn the_thinking_probe_is_tapped_once_with_its_disclosure() {
+        use futures::StreamExt;
+
+        let tap = Arc::new(ProbeTap::default());
+        let (addr, _seen, task) = recording_listener(ADAPTIVE_DISCLOSURE).await;
+        let client = AnthropicClient::builder()
+            .with_api_key("probe-secret")
+            .with_base_url(format!("http://{addr}"))
+            .thinking_effort(crate::structured::ThinkingEffort::High)
+            .with_wire_tap(tap.clone())
+            .build()
+            .unwrap();
+        for _ in 0..2 {
+            let mut stream = client.stream_messages_with_options(
+                &crate::api::StreamRequest::new(vec![]),
+                crate::structured::RequestOptions::default(),
+            );
+            let _ = stream.next().await;
+        }
+        task.abort();
+
+        let requests = tap.requests.lock().expect("requests lock");
+        let probes: Vec<&SeenRequest> = requests
+            .iter()
+            .filter(|(_, method, url, _)| {
+                method == "GET" && url.ends_with("/v1/models/claude-sonnet-4-20250514")
+            })
+            .collect();
+        assert_eq!(
+            probes.len(),
+            1,
+            "the disclosure exchange opens once per model, not once per request: {requests:?}"
+        );
+        let (probe, _, _, headers) = probes[0].clone();
+        let header = |name: &str| {
+            headers
+                .iter()
+                .find(|(seen, _)| seen.eq_ignore_ascii_case(name))
+                .map(|(_, redacted)| *redacted)
+        };
+        assert_eq!(
+            header("x-api-key"),
+            Some(true),
+            "the credential is redacted by name"
+        );
+        assert_eq!(
+            header("anthropic-version"),
+            Some(false),
+            "a version header is not a credential"
+        );
+        drop(requests);
+        let chunks = tap.chunks.lock().expect("chunks lock");
+        let disclosed: Vec<&(WireExchangeId, Vec<u8>)> =
+            chunks.iter().filter(|(id, _)| *id == probe).collect();
+        assert_eq!(
+            disclosed.len(),
+            1,
+            "the disclosure's bytes reach the host once"
+        );
+        assert_eq!(
+            disclosed[0].1,
+            ADAPTIVE_DISCLOSURE.as_bytes(),
+            "whole, as the probe read it"
+        );
+        drop(chunks);
+        let ends = tap.ends.lock().expect("ends lock");
+        assert_eq!(
+            ends.iter()
+                .find(|(id, _)| *id == probe)
+                .map(|(_, outcome)| *outcome),
+            Some(WireOutcome::Succeeded),
+            "the exchange ends completed once the disclosure parsed"
+        );
+        assert!(
+            ends.iter()
+                .filter(|(id, _)| *id != probe)
+                .all(|(_, outcome)| *outcome == WireOutcome::Failed),
+            "the Messages POSTs fail against the recording endpoint, each its own failed exchange"
+        );
+    }
+
+    /// An endpoint that refuses the thinking probe with a body it never
+    /// sends, and fails Messages requests at once.
+    ///
+    /// The probe's answer declares one byte and withholds it, so a client
+    /// that reads a refusal's body waits on the probe's own deadline; the
+    /// Messages answer is immediate, so when the POST arrives says whether
+    /// the client waited. Every request line is recorded for the caller.
+    async fn refusing_probe_with_a_withheld_body() -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = match sock.read(&mut buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => continue,
+                };
+                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let line = text.lines().next().unwrap_or("").to_string();
+                recorded.lock().unwrap().push(line);
+                if text.starts_with("GET /v1/models") {
+                    sock.write_all(
+                        b"HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                    held.push(sock);
+                } else {
+                    sock.write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                    drop(sock.shutdown().await);
+                }
+            }
+        });
+        (addr, seen, task)
+    }
+
+    /// A tapless client does not wait on a refused probe's body: the Messages
+    /// POST goes out before the probe's own deadline though the refusal
+    /// declares a byte it never sends, and the refusal stays inconclusive —
+    /// the next request asks again.
+    ///
+    /// Reading the body is the tap's cost alone; without the gate a tapless
+    /// effort-enabled request sat in that read until the probe's deadline
+    /// before its first POST left.
+    #[tokio::test]
+    async fn a_tapless_client_does_not_wait_on_a_refused_probe_s_body() {
+        use futures::StreamExt;
+
+        let (addr, seen, task) = refusing_probe_with_a_withheld_body().await;
+        let client = AnthropicClient::builder()
+            .with_api_key("probe-secret")
+            .with_base_url(format!("http://{addr}"))
+            .thinking_effort(crate::structured::ThinkingEffort::High)
+            .build()
+            .unwrap();
+        let request = || crate::api::StreamRequest::new(Vec::new());
+        let started = std::time::Instant::now();
+        let mut stream = client
+            .stream_messages_with_options(&request(), crate::structured::RequestOptions::default());
+        let _ = stream.next().await;
+        let waited = started.elapsed();
+        assert!(
+            waited < CAPABILITIES_PROBE_TIMEOUT,
+            "the fallback waited on the probe's withheld body: {waited:?}"
+        );
+        let mut stream = client
+            .stream_messages_with_options(&request(), crate::structured::RequestOptions::default());
+        let _ = stream.next().await;
+        task.abort();
+
+        let asked = seen.lock().unwrap().clone();
+        let probes = asked
+            .iter()
+            .filter(|line| line.starts_with("GET /v1/models/"))
+            .count();
+        let posts = asked
+            .iter()
+            .filter(|line| line.starts_with("POST "))
+            .count();
+        assert_eq!(
+            (probes, posts),
+            (2, 2),
+            "every request probes again and then posts: {asked:?}"
+        );
+    }
+
+    /// A refused thinking probe reports its diagnostic body before the
+    /// exchange fails: the host sees the refusal's bytes beside its headers
+    /// and failed summary, and the refusal stays inconclusive — never filed,
+    /// so the next request asks again.
+    #[cfg(feature = "wire-tap")]
+    #[tokio::test]
+    async fn a_refused_thinking_probe_reports_its_diagnostic_before_failing() {
+        use futures::StreamExt;
+
+        const DIAGNOSTIC: &str =
+            r#"{"error":{"type":"rate_limit_error","message":"Too many requests"}}"#;
+        let tap = Arc::new(ProbeTap::default());
+        let (addr, _seen, task) =
+            recording_listener_refusing(ADAPTIVE_DISCLOSURE, 429, DIAGNOSTIC).await;
+        let client = AnthropicClient::builder()
+            .with_api_key("probe-secret")
+            .with_base_url(format!("http://{addr}"))
+            .thinking_effort(crate::structured::ThinkingEffort::High)
+            .with_wire_tap(tap.clone())
+            .build()
+            .unwrap();
+        for _ in 0..2 {
+            let mut stream = client.stream_messages_with_options(
+                &crate::api::StreamRequest::new(vec![]),
+                crate::structured::RequestOptions::default(),
+            );
+            let _ = stream.next().await;
+        }
+        task.abort();
+
+        let requests = tap.requests.lock().expect("requests lock");
+        let probes: Vec<WireExchangeId> = requests
+            .iter()
+            .filter(|(_, method, url, _)| {
+                method == "GET" && url.ends_with("/v1/models/claude-sonnet-4-20250514")
+            })
+            .map(|(exchange, _, _, _)| *exchange)
+            .collect();
+        assert_eq!(
+            probes.len(),
+            2,
+            "a refusal is inconclusive, so every request asks again: {requests:?}"
+        );
+        drop(requests);
+        let chunks = tap.chunks.lock().expect("chunks lock");
+        for probe in &probes {
+            let diagnostic: Vec<&(WireExchangeId, Vec<u8>)> = chunks
+                .iter()
+                .filter(|(exchange, _)| exchange == probe)
+                .collect();
+            assert_eq!(
+                diagnostic.len(),
+                1,
+                "the refusal's diagnostic reaches the host once: {diagnostic:?}"
+            );
+            assert_eq!(
+                diagnostic[0].1,
+                DIAGNOSTIC.as_bytes(),
+                "as the bytes that arrived"
+            );
+        }
+        drop(chunks);
+        let ends = tap.ends.lock().expect("ends lock");
+        for probe in &probes {
+            assert_eq!(
+                ends.iter()
+                    .find(|(exchange, _)| exchange == probe)
+                    .map(|(_, outcome)| *outcome),
+                Some(WireOutcome::Failed),
+                "and the exchange fails once the bytes were the host's"
+            );
+        }
     }
 
     #[tokio::test]
@@ -7203,6 +7705,9 @@ mod tests {
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
         let parsed = reader.next_event().await.expect("reader must not err");
         let (_, payload) = parsed.expect("the event must be delivered");
@@ -7428,6 +7933,9 @@ mod tests {
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
         let parsed = reader.next_event().await.expect("reader must not err");
         let (event_type, payload) = parsed.expect("the event must be delivered");

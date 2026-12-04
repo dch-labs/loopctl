@@ -76,6 +76,12 @@ pub struct GeminiClient {
     /// across all requests for connection pooling.
     http: reqwest::Client,
 
+    /// The host's wire tap, installed with
+    /// [`with_wire_tap`](GeminiClientBuilder::with_wire_tap) under the `wire-tap`
+    /// feature; `None` sends and reads as the client always has.
+    #[cfg(feature = "wire-tap")]
+    wire_tap: Option<std::sync::Arc<dyn super::wire::WireTap>>,
+
     /// The Gemini API key used for authentication.
     ///
     /// Sent as the `x-goog-api-key` header on every request. Set via
@@ -257,7 +263,9 @@ impl GeminiClient {
     /// Returns [`ApiError::auth_invalid_key`] when the key cannot form
     /// a header value, [`ApiError::http`] on transport failure or probe
     /// deadline, or the classified variant for a non-success status.
-    async fn fetch_model_listing(&self) -> Result<reqwest::Response, ApiError> {
+    async fn fetch_model_listing(
+        &self,
+    ) -> Result<(reqwest::Response, super::wire::WireTapExchange), ApiError> {
         let mut key_header = reqwest::header::HeaderValue::from_str(&self.api_key)
             .map_err(|e| ApiError::auth_invalid_key(format!("invalid api key header: {e}")))?;
         key_header.set_sensitive(true);
@@ -270,6 +278,7 @@ impl GeminiClient {
                 key_header,
             )],
             Some(&self.rate_limit),
+            &self.wire_slot(),
         )
         .await
     }
@@ -417,6 +426,19 @@ impl GeminiClient {
         }
     }
 
+    /// The client's wire slot: the tap the host installed, or none.
+    ///
+    /// Every exchange the client opens draws its tap from here, so one
+    /// installed tap sees every request the client makes; with none
+    /// installed the slot is empty and each exchange reports nothing. The
+    /// `wire-tap` feature off compiles the slot to the empty shape.
+    fn wire_slot(&self) -> super::wire::WireSlot {
+        #[cfg(feature = "wire-tap")]
+        return super::wire::WireSlot::new(self.wire_tap.clone());
+        #[cfg(not(feature = "wire-tap"))]
+        super::wire::WireSlot::default()
+    }
+
     /// Send a POST request and return the raw response.
     ///
     /// Shared by both [`ApiClient::stream_messages`] and
@@ -437,7 +459,8 @@ impl GeminiClient {
         api_key: &str,
         body: &Value,
         rate_limit: Option<&super::RateLimitSlot>,
-    ) -> Result<reqwest::Response, ApiError> {
+        wire: &super::wire::WireSlot,
+    ) -> Result<(reqwest::Response, super::wire::WireTapExchange), ApiError> {
         let mut key_header = reqwest::header::HeaderValue::from_str(api_key)
             .map_err(|e| ApiError::auth_invalid_key(format!("invalid api key header: {e}")))?;
         key_header.set_sensitive(true);
@@ -450,6 +473,7 @@ impl GeminiClient {
             )],
             body,
             rate_limit,
+            wire,
         )
         .await
     }
@@ -535,10 +559,18 @@ impl ApiClient for GeminiClient {
         Box<dyn Future<Output = Result<Vec<crate::api::probe::ModelInfo>, ApiError>> + Send + '_>,
     > {
         Box::pin(async move {
-            let response = self.fetch_model_listing().await?;
-            let body = super::read_bounded_body(response).await?;
-            let value: serde_json::Value = serde_json::from_slice(&body)?;
-            Self::parse_models(&value)
+            let (response, mut exchange) = self.fetch_model_listing().await?;
+            let body = match super::read_bounded_body(response).await {
+                Ok(body) => body,
+                Err(error) => return Err(exchange.fail(error)),
+            };
+            exchange.on_chunk("", &body);
+            let value: serde_json::Value = serde_json::from_slice(&body)
+                .map_err(|error| exchange.report_error(error.into()))?;
+            let models =
+                Self::parse_models(&value).map_err(|error| exchange.report_error(error))?;
+            exchange.end_ok();
+            Ok(models)
         })
     }
 
@@ -548,8 +580,9 @@ impl ApiClient for GeminiClient {
     {
         Box::pin(async move {
             let started = std::time::Instant::now();
-            let response = self.fetch_model_listing().await?;
+            let (response, exchange) = self.fetch_model_listing().await?;
             let meta = crate::provider::forensics::capture_provider_meta(response.headers());
+            exchange.end_ok();
             let mut report = crate::api::probe::PingReport::new(started.elapsed());
             if let Some(rate_limit) = meta.rate_limit {
                 report = report.with_rate_limit(rate_limit);
@@ -587,21 +620,27 @@ impl ApiClient for GeminiClient {
         let url = self.generate_url();
 
         Box::pin(async move {
-            let resp = Self::post_content(
+            let (resp, mut exchange) = Self::post_content(
                 &self.http,
                 &url,
                 &self.api_key,
                 &body,
                 Some(&self.rate_limit),
+                &self.wire_slot(),
             )
             .await?;
             let meta = crate::provider::forensics::capture_provider_meta(resp.headers());
-            let resp = super::read_bounded_body(resp)
-                .await
-                .map_err(|e| e.with_provider_meta(meta.clone()))?;
-            let raw = serde_json::from_slice::<Value>(&resp)
-                .map_err(|e| ApiError::http(e.to_string()).with_provider_meta(meta))?;
-            Ok(Self::build_response(&raw))
+            let resp = match super::read_bounded_body(resp).await {
+                Ok(resp) => resp,
+                Err(error) => return Err(exchange.fail(error.with_provider_meta(meta.clone()))),
+            };
+            exchange.on_chunk("", &resp);
+            let raw = serde_json::from_slice::<Value>(&resp).map_err(|e| {
+                exchange.report_error(ApiError::http(e.to_string()).with_provider_meta(meta))
+            })?;
+            let response = Self::build_response(&raw);
+            exchange.end_ok();
+            Ok(response)
         })
     }
 
@@ -641,32 +680,56 @@ impl ApiClient for GeminiClient {
         let http = self.http.clone();
         let api_key = self.api_key.clone();
         let rate_limit = self.rate_limit.clone();
+        let tap = self.wire_slot();
 
         Box::pin(async_stream::try_stream! {
-            let resp =
-                Self::post_content(&http, &url, &api_key, &body, Some(&rate_limit)).await?;
+            let (resp, mut exchange) =
+                Self::post_content(&http, &url, &api_key, &body, Some(&rate_limit), &tap).await?;
             let meta = crate::provider::forensics::capture_provider_meta(resp.headers());
             let mut sse = SseReader::from_response(resp);
             let mut emitter = StreamEmitter::default();
 
-            while let Some(data) = sse
-                .next_gemini_data()
-                .await
-                .map_err(|e| e.with_provider_meta(meta.clone()))?
-            {
+            loop {
+                let next = sse
+                    .next_gemini_data(|frame| exchange.on_chunk("", frame))
+                    .await;
+                let Some(data) =
+                    next.map_err(|error| exchange.report_error(error.with_provider_meta(meta.clone())))?
+                else {
+                    break;
+                };
                 emitter.process_chunk(&data);
                 if emitter.error_recorded() {
+                    // The provider's error frame: handed over before the
+                    // loop ends, since the blank line that would end it is
+                    // never read. The end that follows reports the failure.
+                    let frame = sse.take_frame();
+                    if !frame.is_empty() {
+                        exchange.on_chunk("", &frame);
+                    }
                     break;
                 }
-                for ev in emitter.drain() {
+                let events = emitter.drain();
+                if events
+                    .iter()
+                    .any(|ev| matches!(ev, StreamEvent::MessageStop))
+                {
+                    std::mem::take(&mut exchange).end_ok();
+                }
+                for ev in events {
                     yield ev;
                 }
             }
 
-            for ev in emitter
+            let finish = emitter
                 .finish()
-                .map_err(|e| e.with_provider_meta(meta.clone()))?
-            {
+                .map_err(|error| exchange.report_error(error.with_provider_meta(meta.clone())))?;
+            // The body is read to its end and decoded, so the exchange is
+            // complete before its terminal events leave: a consumer that
+            // stops at the MessageStop still sees it completed, never
+            // cancelled.
+            exchange.end_ok();
+            for ev in finish {
                 yield ev;
             }
         })
@@ -703,21 +766,27 @@ impl ApiClient for GeminiClient {
             .unwrap_or_else(|| crate::error::recover_guard(self.model.lock()).clone());
         let url = self.generate_url_for_model(&model);
         Box::pin(async move {
-            let resp = Self::post_content(
+            let (resp, mut exchange) = Self::post_content(
                 &self.http,
                 &url,
                 &self.api_key,
                 &body,
                 Some(&self.rate_limit),
+                &self.wire_slot(),
             )
             .await?;
             let meta = crate::provider::forensics::capture_provider_meta(resp.headers());
-            let resp = super::read_bounded_body(resp)
-                .await
-                .map_err(|e| e.with_provider_meta(meta.clone()))?;
-            let raw = serde_json::from_slice::<Value>(&resp)
-                .map_err(|e| ApiError::http(e.to_string()).with_provider_meta(meta))?;
-            Ok(Self::build_response(&raw))
+            let resp = match super::read_bounded_body(resp).await {
+                Ok(resp) => resp,
+                Err(error) => return Err(exchange.fail(error.with_provider_meta(meta.clone()))),
+            };
+            exchange.on_chunk("", &resp);
+            let raw = serde_json::from_slice::<Value>(&resp).map_err(|e| {
+                exchange.report_error(ApiError::http(e.to_string()).with_provider_meta(meta))
+            })?;
+            let response = Self::build_response(&raw);
+            exchange.end_ok();
+            Ok(response)
         })
     }
 }
@@ -768,6 +837,13 @@ pub struct GeminiClientBuilder {
     /// internally-built `reqwest::Client`, or an externally-supplied client
     /// injected via [`with_http_client`](Self::with_http_client).
     http: super::HttpClientConfig,
+
+    /// The host's wire tap, set by [`with_wire_tap`](Self::with_wire_tap).
+    ///
+    /// Carried into the built client as given; the builder never reads
+    /// it, and `None` is the default a client without a tap keeps.
+    #[cfg(feature = "wire-tap")]
+    wire_tap: Option<std::sync::Arc<dyn super::wire::WireTap>>,
 }
 
 impl Default for GeminiClientBuilder {
@@ -779,6 +855,8 @@ impl Default for GeminiClientBuilder {
             include_thoughts: false,
             thinking_effort: None,
             http: super::HttpClientConfig::default(),
+            #[cfg(feature = "wire-tap")]
+            wire_tap: None,
         }
     }
 }
@@ -892,6 +970,21 @@ impl GeminiClientBuilder {
         self
     }
 
+    /// Install a tap on every exchange this client makes: each request's
+    /// head and body bytes as sent, the response's head, every streamed
+    /// frame as it arrived, and one summary at the end, with credential
+    /// headers and key-like query values redacted by name.
+    ///
+    /// A client built without a tap sends and reads exactly as before. A
+    /// live tap serializes the request body in the client rather than in
+    /// the transport, so the bytes the tap reports are the bytes that leave.
+    #[must_use]
+    #[cfg(feature = "wire-tap")]
+    pub fn with_wire_tap(mut self, tap: std::sync::Arc<dyn super::wire::WireTap>) -> Self {
+        self.wire_tap = Some(tap);
+        self
+    }
+
     /// Set the maximum idle connections kept alive per host.
     ///
     /// Defaults to reqwest's built-in default (unlimited). Ignored when a
@@ -952,6 +1045,8 @@ impl GeminiClientBuilder {
             include_thoughts: self.include_thoughts,
             thinking_effort: self.thinking_effort,
             rate_limit: super::RateLimitSlot::default(),
+            #[cfg(feature = "wire-tap")]
+            wire_tap: self.wire_tap,
         })
     }
 }
@@ -1219,15 +1314,23 @@ use super::sse::SseReader;
 impl SseReader {
     /// Extract the next SSE `data:` payload as parsed JSON.
     ///
-    /// Returns `Ok(None)` at end-of-stream.
+    /// Returns `Ok(None)` at end-of-stream. Every completed frame is handed
+    /// to `on_frame` at the blank line that ends it — before the JSON
+    /// filter below, so a frame whose data does not parse still reaches
+    /// the caller — and a last frame the stream cut off before its blank
+    /// line is handed over at the end.
     ///
     /// # Errors
     ///
     /// Returns [`ApiError`] if the underlying HTTP stream fails.
-    async fn next_gemini_data(&mut self) -> Result<Option<Value>, ApiError> {
+    async fn next_gemini_data(
+        &mut self,
+        mut on_frame: impl FnMut(&[u8]),
+    ) -> Result<Option<Value>, ApiError> {
         loop {
             while let Some(line) = self.take_line()? {
                 if line.is_empty() {
+                    self.hand_frame_to(&mut on_frame);
                     continue;
                 }
                 if let Some(data) = super::sse_data_payload(&line) {
@@ -1244,8 +1347,20 @@ impl SseReader {
                 }
             }
             if self.next_chunk().await?.is_none() {
+                self.hand_frame_to(&mut on_frame);
                 return Ok(None);
             }
+        }
+    }
+
+    /// Hand the frame in hand to the consumer, when it holds any lines.
+    ///
+    /// An empty frame — two blank lines in a row, or a stream that ended
+    /// on a blank line — is not worth a callback.
+    fn hand_frame_to(&mut self, on_frame: &mut impl FnMut(&[u8])) {
+        let frame = self.take_frame();
+        if !frame.is_empty() {
+            on_frame(&frame);
         }
     }
 }
@@ -4382,6 +4497,9 @@ mod tests {
             buf: "data: hello\n".into(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
         assert_eq!(reader.take_line().unwrap().unwrap(), "data: hello");
         assert!(reader.buf.is_empty());
@@ -4394,6 +4512,9 @@ mod tests {
             buf: "partial".into(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
         assert!(reader.take_line().unwrap().is_none());
     }
@@ -4405,6 +4526,9 @@ mod tests {
             buf: "line1\nline2\n".into(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
         assert_eq!(reader.take_line().unwrap().unwrap(), "line1");
         assert_eq!(reader.take_line().unwrap().unwrap(), "line2");
@@ -4417,6 +4541,9 @@ mod tests {
             buf: "data: hi\r\n".into(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
         assert_eq!(reader.take_line().unwrap().unwrap(), "data: hi");
     }
@@ -4463,6 +4590,9 @@ mod tests {
             buf: "data: {\"candidates\":[]}\n\n".to_string().into_bytes(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
         assert_eq!(
             reader.take_line().unwrap(),
@@ -4482,8 +4612,11 @@ mod tests {
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
-        let result = reader.next_gemini_data().await.unwrap();
+        let result = reader.next_gemini_data(|_| {}).await.unwrap();
         assert!(result.is_some());
         let json = result.unwrap();
         assert!(json["candidates"].is_array());
@@ -4499,9 +4632,12 @@ mod tests {
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
         // First call should skip malformed and return the valid one.
-        let result = reader.next_gemini_data().await.unwrap();
+        let result = reader.next_gemini_data(|_| {}).await.unwrap();
         assert!(result.is_some());
         let json = result.unwrap();
         assert_eq!(json["ok"], true);
@@ -4516,8 +4652,11 @@ mod tests {
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
-        let result = reader.next_gemini_data().await;
+        let result = reader.next_gemini_data(|_| {}).await;
         assert!(result.is_err(), "should error on buffer overflow");
         let err_msg = result.unwrap_err().to_string();
         assert!(
@@ -5511,9 +5650,12 @@ mod tests {
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
         let parsed = reader
-            .next_gemini_data()
+            .next_gemini_data(|_| {})
             .await
             .expect("reader must not err");
         assert!(
@@ -5706,9 +5848,12 @@ mod tests {
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
         let parsed = reader
-            .next_gemini_data()
+            .next_gemini_data(|_| {})
             .await
             .expect("reader must not err");
         assert_eq!(

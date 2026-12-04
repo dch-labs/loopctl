@@ -890,4 +890,202 @@ mod client_probe {
             "a server that accepts and never answers is a failed probe, fail-soft"
         );
     }
+
+    /// The context-window probe's exchanges through a host's tap: the
+    /// document as the bytes that arrived, and an end that says how the
+    /// read went — completed when it parsed, failed when it did not or
+    /// could not be read.
+    #[cfg(feature = "wire-tap")]
+    mod tapped {
+        use std::sync::{Arc, Mutex};
+
+        use loopctl::api::ApiClient as _;
+        use loopctl::provider::OpenAiClient;
+        use loopctl::provider::wire::{
+            WireChunk, WireExchange, WireExchangeId, WireOutcome, WireRequestHead,
+            WireResponseHead, WireTap,
+        };
+
+        /// One request as the tap saw it: exchange, method, URL, body bytes.
+        type SeenRequest = (WireExchangeId, String, String, Vec<u8>);
+
+        /// A tap keeping each exchange's request line, chunks, and end.
+        #[derive(Default)]
+        struct Recording {
+            requests: Mutex<Vec<SeenRequest>>,
+            chunks: Mutex<Vec<(WireExchangeId, Vec<u8>)>>,
+            ends: Mutex<Vec<(WireExchangeId, u64, WireOutcome)>>,
+        }
+
+        impl WireTap for Recording {
+            fn on_request(&self, exchange: WireExchangeId, head: WireRequestHead<'_>) {
+                self.requests.lock().expect("requests lock").push((
+                    exchange,
+                    head.method.to_string(),
+                    head.url.into_owned(),
+                    head.body.to_vec(),
+                ));
+            }
+            fn on_response(&self, _exchange: WireExchangeId, _head: WireResponseHead<'_>) {}
+            fn on_chunk(&self, exchange: WireExchangeId, chunk: WireChunk<'_>) {
+                self.chunks
+                    .lock()
+                    .expect("chunks lock")
+                    .push((exchange, chunk.data.to_vec()));
+            }
+            fn on_exchange_end(&self, exchange: WireExchangeId, summary: WireExchange) {
+                self.ends.lock().expect("ends lock").push((
+                    exchange,
+                    summary.bytes_in,
+                    summary.outcome,
+                ));
+            }
+        }
+
+        /// The probe client over the mock server, reporting to `tap`.
+        async fn tapped_client(base: &str, tap: &Arc<Recording>) -> OpenAiClient {
+            let tap_object: Arc<Recording> = Arc::clone(tap);
+            OpenAiClient::builder()
+                .with_api_key("probe-key")
+                .with_base_url(format!("{base}/v1"))
+                .with_model("probe-model")
+                .with_wire_tap(tap_object)
+                .build()
+                .expect("the tapped probe client builds")
+        }
+
+        #[tokio::test]
+        async fn the_window_probe_is_tapped_with_its_document() {
+            let server = httpmock::MockServer::start_async().await;
+            let props = r#"{"default_generation_settings":{"n_ctx":8192}}"#;
+            server
+                .mock_async(|when, then| {
+                    when.method(httpmock::Method::GET).path("/props");
+                    then.status(200).body(props);
+                })
+                .await;
+            let tap = Arc::new(Recording::default());
+            let client = tapped_client(&server.base_url(), &tap).await;
+            let window = client
+                .model_context_window()
+                .await
+                .expect("the props document answers a window");
+            assert_eq!(window, 8_192);
+
+            let requests = tap.requests.lock().expect("requests lock");
+            assert_eq!(
+                requests.len(),
+                1,
+                "the probe is its own exchange: {requests:?}"
+            );
+            assert_eq!(requests[0].1, "GET");
+            assert!(requests[0].2.ends_with("/props"), "{}", requests[0].2);
+            assert!(requests[0].3.is_empty(), "a GET probe sends no body");
+            let chunks = tap.chunks.lock().expect("chunks lock");
+            assert_eq!(chunks.len(), 1, "the document arrives once: {chunks:?}");
+            assert_eq!(chunks[0].1, props.as_bytes(), "as the bytes the probe read");
+            drop(chunks);
+            let ends = tap.ends.lock().expect("ends lock");
+            assert_eq!(ends.len(), 1);
+            assert_eq!(ends[0].1, props.len() as u64);
+            assert_eq!(
+                ends[0].2,
+                WireOutcome::Succeeded,
+                "the exchange ends once the body parsed"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_probe_document_that_does_not_parse_fails_the_exchange_after_its_bytes() {
+            let server = httpmock::MockServer::start_async().await;
+            server
+                .mock_async(|when, then| {
+                    when.method(httpmock::Method::GET).path("/props");
+                    then.status(200).body("not json at all");
+                })
+                .await;
+            server
+                .mock_async(|when, then| {
+                    when.method(httpmock::Method::POST).path("/api/show");
+                    then.status(404);
+                })
+                .await;
+            let tap = Arc::new(Recording::default());
+            let client = tapped_client(&server.base_url(), &tap).await;
+            assert_eq!(
+                client.model_context_window().await,
+                None,
+                "the probe stays fail-soft"
+            );
+
+            let requests = tap.requests.lock().expect("requests lock");
+            let props_id = requests[0].0;
+            let show_id = requests[1].0;
+            assert_ne!(props_id, show_id, "each probe is its own exchange");
+            assert_eq!(requests[1].1, "POST");
+            assert_eq!(
+                requests[1].3, br#"{"model":"probe-model"}"#,
+                "the show probe's body is reported as serialized under the tap"
+            );
+            drop(requests);
+            let chunks = tap.chunks.lock().expect("chunks lock");
+            assert_eq!(chunks.len(), 1, "only the props body was read: {chunks:?}");
+            assert_eq!(chunks[0], (props_id, b"not json at all".to_vec()));
+            drop(chunks);
+            let ends = tap.ends.lock().expect("ends lock");
+            assert_eq!(ends.len(), 2, "both probes end");
+            assert_eq!(
+                ends[0],
+                (
+                    props_id,
+                    b"not json at all".len() as u64,
+                    WireOutcome::Failed
+                ),
+                "a document that does not parse is reported, then fails the exchange"
+            );
+            assert_eq!(
+                ends[1],
+                (show_id, 0, WireOutcome::Failed),
+                "a refused probe fails its exchange with nothing read"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_oversized_probe_document_fails_the_exchange_without_a_chunk() {
+            let server = httpmock::MockServer::start_async().await;
+            let pad = "x".repeat(11 * 1024 * 1024);
+            server
+                .mock_async(|when, then| {
+                    when.method(httpmock::Method::GET).path("/props");
+                    then.status(200).json_body(serde_json::json!({
+                        "default_generation_settings": { "n_ctx": 4_096_u64 },
+                        "pad": pad,
+                    }));
+                })
+                .await;
+            server
+                .mock_async(|when, then| {
+                    when.method(httpmock::Method::POST).path("/api/show");
+                    then.status(404);
+                })
+                .await;
+            let tap = Arc::new(Recording::default());
+            let client = tapped_client(&server.base_url(), &tap).await;
+            assert_eq!(client.model_context_window().await, None);
+
+            let chunks = tap.chunks.lock().expect("chunks lock");
+            assert!(
+                chunks.is_empty(),
+                "a body refused by the bound contributes nothing: {chunks:?}"
+            );
+            drop(chunks);
+            let ends = tap.ends.lock().expect("ends lock");
+            assert_eq!(ends.len(), 2);
+            assert_eq!(
+                (ends[0].1, ends[0].2),
+                (0, WireOutcome::Failed),
+                "a body that could not be read fails the exchange — never completes it"
+            );
+        }
+    }
 }

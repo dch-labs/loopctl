@@ -515,7 +515,7 @@ struct OllamaEmbedResponse {
 /// # Ok::<(), loopctl::api::error::ApiError>(())
 /// ```
 #[cfg(feature = "ollama")]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OllamaEmbedder {
     /// The connection-pooled HTTP client, built once with the configured
     /// timeouts.
@@ -523,6 +523,12 @@ pub struct OllamaEmbedder {
     /// Reused across batches so a multi-batch call keeps its connections
     /// warm.
     http: reqwest::Client,
+
+    /// The host's wire tap, installed with
+    /// [`with_wire_tap`](OllamaEmbedderBuilder::with_wire_tap) under the `wire-tap` feature;
+    /// `None` sends and reads as the embedder always has.
+    #[cfg(feature = "wire-tap")]
+    wire_tap: Option<std::sync::Arc<dyn super::wire::WireTap>>,
 
     /// The server root the `/api/embed` endpoint hangs off.
     ///
@@ -552,7 +558,31 @@ pub struct OllamaEmbedder {
 }
 
 #[cfg(feature = "ollama")]
+impl std::fmt::Debug for OllamaEmbedder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OllamaEmbedder")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("dim", &self.dim)
+            .field("normalized", &self.normalized)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "ollama")]
 impl OllamaEmbedder {
+    /// The embedder's wire slot: the tap the host installed, or none.
+    ///
+    /// Every batch the embedder posts draws its tap from here, so one
+    /// installed tap sees every request the embedder makes; with none
+    /// installed the slot is empty and each exchange reports nothing. The
+    /// `wire-tap` feature off compiles the slot to the empty shape.
+    fn wire_slot(&self) -> super::wire::WireSlot {
+        #[cfg(feature = "wire-tap")]
+        return super::wire::WireSlot::new(self.wire_tap.clone());
+        #[cfg(not(feature = "wire-tap"))]
+        super::wire::WireSlot::default()
+    }
     /// The dimension every embedding this embedder returns carries.
     ///
     /// Fixed at build time to the model's geometry; inherent so callers
@@ -681,12 +711,13 @@ impl OllamaEmbedder {
             model: &self.model,
             input: batch,
         };
-        let response = super::post_json_checked(
+        let (response, mut exchange) = super::post_json_checked(
             &self.http,
             &self.endpoint(),
             &[],
             &serde_json::to_value(body)?,
             None,
+            &self.wire_slot(),
         )
         .await
         .map_err(|error| match error {
@@ -700,8 +731,14 @@ impl OllamaEmbedder {
             }
             other => other,
         })?;
-        let bytes = read_body_bounded(response, response_budget(self.dim)).await?;
-        let parsed: OllamaEmbedResponse = serde_json::from_slice(&bytes)?;
+        let bytes = match read_body_bounded(response, response_budget(self.dim)).await {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(exchange.fail(error)),
+        };
+        exchange.on_chunk("", &bytes);
+        let parsed: OllamaEmbedResponse =
+            serde_json::from_slice(&bytes).map_err(|error| exchange.report_error(error.into()))?;
+        exchange.end_ok();
         if parsed.embeddings.len() != batch.len() {
             return Err(ApiError::api(format!(
                 "ollama returned {} embeddings for {} inputs — the /api/embed batch \
@@ -738,6 +775,13 @@ pub struct OllamaEmbedderBuilder {
     /// and timeout semantics cannot drift between the chat and embedding
     /// clients.
     http: super::HttpClientConfig,
+
+    /// The host's wire tap, set by [`with_wire_tap`](Self::with_wire_tap).
+    ///
+    /// Carried into the built client as given; the builder never reads
+    /// it, and `None` is the default a client without a tap keeps.
+    #[cfg(feature = "wire-tap")]
+    wire_tap: Option<std::sync::Arc<dyn super::wire::WireTap>>,
 
     /// The server root, if explicitly set.
     ///
@@ -836,6 +880,21 @@ impl OllamaEmbedderBuilder {
         self
     }
 
+    /// Install a tap on every exchange this embedder makes: each request's
+    /// head and body bytes as sent, the response's head, the whole response
+    /// body, and one summary at the end, with credential headers redacted
+    /// by name.
+    ///
+    /// A live tap serializes the request body in the embedder rather than
+    /// in the transport, so the bytes the tap reports are the bytes that
+    /// leave; without one the embedder sends and reads exactly as before.
+    #[must_use]
+    #[cfg(feature = "wire-tap")]
+    pub fn with_wire_tap(mut self, tap: std::sync::Arc<dyn super::wire::WireTap>) -> Self {
+        self.wire_tap = Some(tap);
+        self
+    }
+
     /// Validate and build the embedder.
     ///
     /// Checks the model is present and non-blank, the dimension is at
@@ -879,6 +938,8 @@ impl OllamaEmbedderBuilder {
             model,
             dim,
             normalized: self.normalized,
+            #[cfg(feature = "wire-tap")]
+            wire_tap: self.wire_tap,
         })
     }
 }
@@ -1033,6 +1094,12 @@ pub struct OpenAiEmbedder {
     /// warm.
     http: reqwest::Client,
 
+    /// The host's wire tap, installed with
+    /// [`with_wire_tap`](OpenAiEmbedderBuilder::with_wire_tap) under the `wire-tap` feature;
+    /// `None` sends and reads as the embedder always has.
+    #[cfg(feature = "wire-tap")]
+    wire_tap: Option<std::sync::Arc<dyn super::wire::WireTap>>,
+
     /// The API key sent as the sensitive `Authorization: Bearer` header.
     ///
     /// Never rendered by the manual [`Debug`](std::fmt::Debug) impl —
@@ -1086,6 +1153,18 @@ impl std::fmt::Debug for OpenAiEmbedder {
 }
 
 impl OpenAiEmbedder {
+    /// The embedder's wire slot: the tap the host installed, or none.
+    ///
+    /// Every batch the embedder posts draws its tap from here, so one
+    /// installed tap sees every request the embedder makes; with none
+    /// installed the slot is empty and each exchange reports nothing. The
+    /// `wire-tap` feature off compiles the slot to the empty shape.
+    fn wire_slot(&self) -> super::wire::WireSlot {
+        #[cfg(feature = "wire-tap")]
+        return super::wire::WireSlot::new(self.wire_tap.clone());
+        #[cfg(not(feature = "wire-tap"))]
+        super::wire::WireSlot::default()
+    }
     /// The dimension every embedding this embedder returns carries.
     ///
     /// The Matryoshka truncation when one is set, the model's native
@@ -1254,16 +1333,23 @@ impl OpenAiEmbedder {
         };
         let authorization = bearer_header(&self.api_key)?;
         let headers = [(reqwest::header::AUTHORIZATION, authorization)];
-        let response = super::post_json_checked(
+        let (response, mut exchange) = super::post_json_checked(
             &self.http,
             &self.endpoint(),
             &headers,
             &serde_json::to_value(body)?,
             None,
+            &self.wire_slot(),
         )
         .await?;
-        let bytes = read_body_bounded(response, response_budget(self.dim)).await?;
-        let parsed: OpenAiEmbedResponse = serde_json::from_slice(&bytes)?;
+        let bytes = match read_body_bounded(response, response_budget(self.dim)).await {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(exchange.fail(error)),
+        };
+        exchange.on_chunk("", &bytes);
+        let parsed: OpenAiEmbedResponse =
+            serde_json::from_slice(&bytes).map_err(|error| exchange.report_error(error.into()))?;
+        exchange.end_ok();
         let usage = parsed.usage;
         let mut data = parsed.data;
         data.sort_unstable_by_key(|datum| datum.index);
@@ -1333,6 +1419,13 @@ pub struct OpenAiEmbedderBuilder {
     ///
     /// The same embedded struct every provider builder carries.
     http: super::HttpClientConfig,
+
+    /// The host's wire tap, set by [`with_wire_tap`](Self::with_wire_tap).
+    ///
+    /// Carried into the built client as given; the builder never reads
+    /// it, and `None` is the default a client without a tap keeps.
+    #[cfg(feature = "wire-tap")]
+    wire_tap: Option<std::sync::Arc<dyn super::wire::WireTap>>,
 }
 
 impl Default for OpenAiEmbedderBuilder {
@@ -1349,6 +1442,8 @@ impl Default for OpenAiEmbedderBuilder {
             dimensions: None,
             normalized: false,
             http: super::HttpClientConfig::default(),
+            #[cfg(feature = "wire-tap")]
+            wire_tap: None,
         }
     }
 }
@@ -1439,6 +1534,21 @@ impl OpenAiEmbedderBuilder {
         self
     }
 
+    /// Install a tap on every exchange this embedder makes: each request's
+    /// head and body bytes as sent, the response's head, the whole response
+    /// body, and one summary at the end, with credential headers redacted
+    /// by name.
+    ///
+    /// A live tap serializes the request body in the embedder rather than
+    /// in the transport, so the bytes the tap reports are the bytes that
+    /// leave; without one the embedder sends and reads exactly as before.
+    #[must_use]
+    #[cfg(feature = "wire-tap")]
+    pub fn with_wire_tap(mut self, tap: std::sync::Arc<dyn super::wire::WireTap>) -> Self {
+        self.wire_tap = Some(tap);
+        self
+    }
+
     /// Validate and build the embedder.
     ///
     /// Checks the API key is present, the model is non-blank, the
@@ -1495,6 +1605,8 @@ impl OpenAiEmbedderBuilder {
             dim,
             dimensions: self.dimensions,
             normalized: self.normalized,
+            #[cfg(feature = "wire-tap")]
+            wire_tap: self.wire_tap,
         })
     }
 }

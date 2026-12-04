@@ -49,6 +49,43 @@ pub(super) struct SseReader {
     /// providers have the sentinel, hence the gate.
     #[cfg(feature = "openai")]
     pub(super) done_marker_seen: bool,
+
+    /// The raw bytes of the frame in progress — the `event:` and `data:`
+    /// lines as received, newlines included — for a host's wire tap.
+    ///
+    /// Blank lines end a frame and are never part of one: the frame's
+    /// lines stay in place until the next frame's first line arrives, so
+    /// what [`take_frame`](Self::take_frame) hands back is exactly one
+    /// frame's lines even when the consumer asks after the blank line.
+    /// Only a line with nothing but its ending counts as blank — a line of
+    /// bare whitespace is a field line to the capture, as it is on the
+    /// wire — and a frame stops growing at [`SSE_MAX_BUFFER`], so a
+    /// provider that never sends a blank line cannot grow it without
+    /// bound; once a line would cross the bound, the rest of that frame is
+    /// refused with it, so the host never sees a frame's head joined to a
+    /// later line's bytes.
+    /// Lines are accumulated only under the `wire-tap` feature; otherwise
+    /// every frame is empty.
+    pub(super) frame: Vec<u8>,
+
+    /// Whether the last line read was the blank line that completed a
+    /// frame, so the next non-blank line starts a fresh frame.
+    ///
+    /// A blank line does not erase the frame it completed: the consumer
+    /// may still ask for that frame after the blank line, so the frame's
+    /// lines stay in place until the next frame's first line arrives, and
+    /// this flag is what tells that line to clear the accumulator first.
+    /// Reading a frame does not clear the flag; only a non-blank line does.
+    pub(super) frame_done: bool,
+
+    /// Whether a line of the frame in progress was refused by the bound,
+    /// so the rest of that frame is refused with it.
+    ///
+    /// Set when the next line would cross [`SSE_MAX_BUFFER`] and cleared
+    /// when a new frame's first line arrives, so what
+    /// [`take_frame`](Self::take_frame) hands back is the prefix that fit,
+    /// whole lines only — never a frame's head joined to a later line.
+    pub(super) frame_truncated: bool,
 }
 
 impl SseReader {
@@ -67,7 +104,18 @@ impl SseReader {
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         }
+    }
+
+    /// The raw bytes of the frame just consumed, for the wire tap.
+    ///
+    /// Drains the accumulator, so a frame is handed back once; with the
+    /// feature off every frame is empty and nothing was accumulated.
+    pub(super) fn take_frame(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.frame)
     }
 
     /// Pop the first `\n`-terminated line from the byte buffer and decode it.
@@ -90,6 +138,29 @@ impl SseReader {
         let line_bytes: Vec<u8> = self.buf.drain(..rest_start).collect();
         let line = String::from_utf8(line_bytes)
             .map_err(|e| ApiError::http(format!("SSE line is not valid UTF-8: {e}")))?;
+        #[cfg(feature = "wire-tap")]
+        {
+            let bare = line.strip_suffix('\n').unwrap_or(&line);
+            let bare = bare.strip_suffix('\r').unwrap_or(bare);
+            if bare.is_empty() {
+                self.frame_done = true;
+            } else {
+                if self.frame_done {
+                    self.frame.clear();
+                    self.frame_done = false;
+                    self.frame_truncated = false;
+                }
+                if self.frame_truncated {
+                    // A line the bound refused: the rest of this frame is
+                    // refused with it, so the host never sees nonadjacent
+                    // bytes joined as one frame.
+                } else if self.frame.len().saturating_add(line.len()) <= SSE_MAX_BUFFER {
+                    self.frame.extend_from_slice(line.as_bytes());
+                } else {
+                    self.frame_truncated = true;
+                }
+            }
+        }
         Ok(Some(line.trim().to_string()))
     }
 
@@ -150,6 +221,9 @@ mod tests {
             buf: vec![0xFF, 0xFE, 0xFD, b'\n'],
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
         let result = reader.take_line();
         assert!(result.is_err(), "invalid UTF-8 must surface as an error");
@@ -163,6 +237,9 @@ mod tests {
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
         let err = reader
             .next_chunk()
@@ -181,8 +258,149 @@ mod tests {
             buf: b"data: hello\n".to_vec(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
         };
         let line = reader.take_line().unwrap().unwrap();
         assert_eq!(line, "data: hello");
+    }
+
+    /// The wire tap's frame is the frame's raw lines and nothing else: a
+    /// blank line ends it without joining it, and a frame is handed back
+    /// once, empty on a second ask.
+    #[cfg(feature = "wire-tap")]
+    #[test]
+    fn take_frame_hands_back_one_frames_raw_lines_without_the_blank_line() {
+        let mut reader = SseReader {
+            bytes: Box::pin(futures::stream::empty()),
+            buf: b"event: x\ndata: 1\r\n\ndata: 2\n\n".to_vec(),
+            #[cfg(feature = "openai")]
+            done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
+        };
+        assert_eq!(reader.take_line().unwrap().unwrap(), "event: x");
+        assert_eq!(reader.take_line().unwrap().unwrap(), "data: 1");
+        assert_eq!(reader.take_frame(), b"event: x\ndata: 1\r\n".to_vec());
+        assert_eq!(reader.take_frame(), Vec::<u8>::new());
+        assert_eq!(reader.take_line().unwrap().unwrap(), "");
+        assert_eq!(
+            reader.take_frame(),
+            Vec::<u8>::new(),
+            "a taken frame stays taken past its blank line"
+        );
+        assert_eq!(reader.take_line().unwrap().unwrap(), "data: 2");
+        assert_eq!(reader.take_line().unwrap().unwrap(), "");
+        assert_eq!(
+            reader.take_frame(),
+            b"data: 2\n".to_vec(),
+            "a frame asked for after its blank line is still whole"
+        );
+        assert!(
+            reader.take_line().unwrap().is_none(),
+            "the fixture is drained"
+        );
+    }
+
+    /// A line of bare whitespace is a field line to the capture, not a frame
+    /// boundary: the parser still reads it as blank once trimmed, but the
+    /// frame keeps it, and the next blank line ends the frame whole.
+    #[cfg(feature = "wire-tap")]
+    #[test]
+    fn a_whitespace_only_line_stays_in_the_captured_frame() {
+        let mut reader = SseReader {
+            bytes: Box::pin(futures::stream::empty()),
+            buf: b"data: x\n   \n\n".to_vec(),
+            #[cfg(feature = "openai")]
+            done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
+        };
+        assert_eq!(reader.take_line().unwrap().unwrap(), "data: x");
+        assert_eq!(
+            reader.take_line().unwrap().unwrap(),
+            "",
+            "the parser still reads a whitespace-only line as blank"
+        );
+        assert!(
+            !reader.frame_done,
+            "but the capture does not end the frame on it"
+        );
+        assert_eq!(reader.take_line().unwrap().unwrap(), "");
+        assert!(reader.frame_done, "the empty line does");
+        assert_eq!(
+            reader.take_frame(),
+            b"data: x\n   \n".to_vec(),
+            "the whitespace line is part of the frame the host sees"
+        );
+    }
+
+    /// A frame stops growing at the buffer bound: a provider that never sends
+    /// a blank line cannot grow the capture without bound. Lines are admitted
+    /// whole while they fit, and once one would cross the bound the rest of
+    /// that frame is refused with it, so a later small line is never joined
+    /// onto the frame's head; the next frame starts clean.
+    #[cfg(feature = "wire-tap")]
+    #[test]
+    fn a_frame_stops_growing_at_the_buffer_bound() {
+        // Twelve lines of 100 001 bytes — 1 200 012 in all, past the bound —
+        // then a small line the bound would admit on its own, the blank line
+        // that ends the frame, and a fresh frame after it.
+        let line = format!("{}\n", "x".repeat(100_000));
+        let buf: Vec<u8> = line
+            .repeat(12)
+            .into_bytes()
+            .into_iter()
+            .chain(b"data: {}\n\ndata: next\n\n".iter().copied())
+            .collect();
+        let mut reader = SseReader {
+            bytes: Box::pin(futures::stream::empty()),
+            buf,
+            #[cfg(feature = "openai")]
+            done_marker_seen: false,
+            frame: Vec::new(),
+            frame_done: false,
+            frame_truncated: false,
+        };
+        for _ in 0..12 {
+            assert!(reader.take_line().unwrap().is_some());
+        }
+        assert!(
+            reader.frame.len() <= SSE_MAX_BUFFER,
+            "the capture stays inside the bound: {}",
+            reader.frame.len()
+        );
+        assert_eq!(
+            reader.frame.len(),
+            10 * line.len(),
+            "the ten lines that fit whole are kept; the two that would cross the bound are not"
+        );
+        assert!(reader.frame_truncated, "and the frame knows it was cut");
+        assert_eq!(reader.take_line().unwrap().unwrap(), "data: {}");
+        assert_eq!(
+            reader.frame.len(),
+            10 * line.len(),
+            "a small line after a refused one is refused too: the host never sees the frame's head joined to a later line's bytes"
+        );
+        assert_eq!(reader.take_line().unwrap().unwrap(), "");
+        let prefix = reader.frame.clone();
+        assert_eq!(
+            prefix.len(),
+            10 * line.len(),
+            "the prefix that fit, whole lines only"
+        );
+        assert_eq!(
+            reader.take_frame(),
+            prefix,
+            "the frame handed over is that prefix"
+        );
+        assert_eq!(reader.take_line().unwrap().unwrap(), "data: next");
+        assert!(!reader.frame_truncated, "the next frame starts clean");
+        assert_eq!(reader.take_line().unwrap().unwrap(), "");
+        assert_eq!(reader.take_frame(), b"data: next\n".to_vec());
+        assert!(reader.buf.is_empty(), "every line was still parsed");
     }
 }

@@ -3418,6 +3418,7 @@ impl<C: ApiClient> crate::engine::core::Loop for BareLoop<C> {
                         Self::millis_u64(failed_after),
                         Some(&reset_error),
                     );
+                    self.managers.observers().join_pending().await;
                     return Err(reset_error);
                 }
 
@@ -3432,9 +3433,6 @@ impl<C: ApiClient> crate::engine::core::Loop for BareLoop<C> {
                 self.steering.open_run();
                 let _slot_guard = steering::SteeringCloseGuard::new(Arc::clone(&self.steering));
                 self.machine.accept_input(input);
-                // Turn indices are per-run, so the per-turn marks need
-                // telling: a fresh run's turn 0 must not read as the
-                // previous run's turn 0. `seen` keeps its loop-wide meaning.
                 crate::error::recover_guard(self.first_calls.lock()).begin_run();
                 self.deferred_transient_tokens = 0;
                 self.overflow_retry = None;
@@ -3555,6 +3553,7 @@ impl<C: ApiClient> crate::engine::core::Loop for BareLoop<C> {
                 u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
                 error,
             );
+            self.managers.observers().join_pending().await;
             self.cancelled.reset();
             self.steering.close_run();
 

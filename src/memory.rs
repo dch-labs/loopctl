@@ -34,8 +34,9 @@
 //!   [`extract`](extractor::extract) / [`extract_into`](extractor::extract_into)
 //!   read a ledger's newest complete record, and
 //!   [`ExtractionObserver`] automates the
-//!   pass at run end on a best-effort spawned task (see its docs for the
-//!   flush race and shutdown caveats).
+//!   pass at run end on a task `run()` joins before returning, bounded by
+//!   its extract timeout — best effort: a failure or a timeout is logged,
+//!   never propagated (see its docs for the flush race).
 //! - **[`score`]** — the shared retrieval scorer
 //!   [`score_entry`](score::score_entry) every flat-list backend ranks
 //!   with, so results order identically across stores.

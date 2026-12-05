@@ -14,13 +14,16 @@
 //! [`Hybrid`](ExtractionStrategy::Hybrid) strategies take a
 //! caller-supplied [`ApiClient`], so this module adds no dependencies.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::Deserialize;
 
 use crate::api::{ApiClient, StreamRequest};
-use crate::error::LoopError;
+use crate::error::{LoopError, recover_guard};
 use crate::memory::LoopMemory;
 use crate::memory::entry::{MemoryCategory, MemoryEntry, PROVIDER_DERIVED_TAG};
 use crate::memory::trajectory::{TrajectoryOutcome, TrajectoryRecord, outcome_label};
@@ -374,25 +377,34 @@ pub async fn extract_into(
     Ok((written, candidates))
 }
 
-/// Observer that runs extraction when a run ends.
+/// Observer that runs extraction when a run ends, and that `run()` waits
+/// for.
 ///
 /// Register it alongside a
 /// [`TrajectoryObserver`](crate::memory::trajectory::TrajectoryObserver)
 /// pointing at the same trajectory ledger: at `on_run_end` it reads the
 /// last complete record from the ledger, mines it with the configured
-/// strategy, and writes the results into the configured store on a
-/// spawned task — session teardown never waits on extraction. Because the
-/// trajectory writer queues records asynchronously, the just-finished
-/// record may not be flushed yet when this observer fires; the pass is
-/// best-effort and may then silently mine the previous run's record
-/// (consolidation folds any duplicate lesson away) — nothing in the logs
-/// distinguishes that case, since the observer has no run id to compare
-/// against. Register this observer after the trajectory observer to
-/// minimize the window. The same best-effort contract covers runtime
-/// shutdown: an extraction task still queued when the host drops the
-/// tokio runtime is lost without executing and without a log — hosts
-/// that require every run's extraction should call [`extract_into`]
-/// directly instead of relying on the observer.
+/// strategy, and writes the results into the configured store on a task
+/// the run joins before `run()` returns — so a learned memory is in the
+/// store by the time the host sees the run end. The wait is bounded by
+/// the extract timeout ([`DEFAULT_EXTRACT_TIMEOUT`], 30 seconds;
+/// [`with_extract_timeout`](Self::with_extract_timeout) changes it): a
+/// pass still running when it elapses is cancelled and logged, and a
+/// failed pass is logged — never does a pass fail the run. The pass stays
+/// best-effort in one more way: because the trajectory writer queues
+/// records asynchronously, the just-finished record may not be flushed
+/// yet when this observer fires, and the pass may then silently mine the
+/// previous run's record (consolidation folds any duplicate lesson away) —
+/// nothing in the logs distinguishes that case, since the observer has no
+/// run id to compare against. Register this observer after the trajectory
+/// observer to minimize the window. Hosts who require every run's
+/// extraction regardless of timeouts still call [`extract_into`] directly.
+///
+/// One instance serves one loop. The pass a run end leaves running is
+/// kept in a single slot the next run end overwrites, so an instance
+/// shared between loops that run at once would detach one loop's pass;
+/// several loops learn into one pool by holding one store behind an
+/// `Arc` and giving each loop its own observer over it.
 pub struct ExtractionObserver {
     /// The extraction configuration applied to each mined record.
     ///
@@ -420,23 +432,52 @@ pub struct ExtractionObserver {
     /// Where mined memories are written.
     ///
     /// Held behind an `Arc` so several loops can learn into one shared pool.
-    /// Writes happen on the spawned extraction task, never on the thread
-    /// firing the observer.
+    /// Writes happen on the extraction task the run joins at `finalize`,
+    /// never on the thread firing the observer.
     store: Arc<dyn LoopMemory>,
+
+    /// The extraction task the last run end left running, if any.
+    ///
+    /// Kept here rather than dropped so
+    /// [`join_pending`](LoopObserver::join_pending) can await it before
+    /// `run()` returns; taken by that join and cleared by
+    /// [`reset`](LoopObserver::reset). A poisoned lock is recovered, since
+    /// a panic while holding it must not wedge the next run end.
+    pending: Mutex<Option<tokio::task::JoinHandle<()>>>,
+
+    /// How long `run()` waits for the extraction pass.
+    ///
+    /// `Some` bounds the wait: a pass still running when it elapses is
+    /// cancelled and logged. `None` keeps the detached behaviour the
+    /// observer had before — the pass runs on its own and teardown does
+    /// not wait — for hosts who would rather not. The default is
+    /// [`DEFAULT_EXTRACT_TIMEOUT`].
+    extract_timeout: Option<Duration>,
 }
+
+/// How long `run()` waits for an extraction pass by default.
+///
+/// Long enough for a heuristic pass over any ledger and for one provider
+/// round trip, short enough that a wedged provider delays the host's run
+/// end by half a minute at most.
+pub const DEFAULT_EXTRACT_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl ExtractionObserver {
     /// Build an observer mining `trajectory_path` into `store`.
     ///
     /// Uses the [`Heuristic`](ExtractionStrategy::Heuristic) strategy; add
     /// a client with [`with_client`](Self::with_client) to enable the LLM
-    /// strategies.
+    /// strategies. The observer is built for one loop — to learn into one
+    /// pool from several loops, share `store` behind its `Arc` and build
+    /// one observer per loop over it.
     pub fn new(trajectory_path: impl Into<PathBuf>, store: Arc<dyn LoopMemory>) -> Self {
         Self {
             config: ExtractionConfig::default(),
             trajectory_path: trajectory_path.into(),
             client: None,
             store,
+            pending: Mutex::new(None),
+            extract_timeout: Some(DEFAULT_EXTRACT_TIMEOUT),
         }
     }
 
@@ -462,6 +503,19 @@ impl ExtractionObserver {
         self.config = config;
         self
     }
+
+    /// Bound how long `run()` waits for the extraction pass.
+    ///
+    /// `run()` returns once the pass completes or this elapses — a pass
+    /// still running is cancelled and logged, never propagated. `None`
+    /// restores the detached behaviour the observer had before: the pass
+    /// runs on its own and teardown does not wait. The default is
+    /// [`DEFAULT_EXTRACT_TIMEOUT`].
+    #[must_use]
+    pub fn with_extract_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
+        self.extract_timeout = timeout.into();
+        self
+    }
 }
 
 impl LoopObserver for ExtractionObserver {
@@ -473,25 +527,27 @@ impl LoopObserver for ExtractionObserver {
         "memory-extractor"
     }
 
-    /// Mine the ledger's newest record into the store, off-thread.
+    /// Mine the ledger's newest record into the store, on a task the run
+    /// joins at `finalize`.
     ///
-    /// The pass runs on a spawned task so run teardown never waits on
-    /// extraction; without a tokio runtime in context it skips with a
-    /// warning instead of panicking. The whole contract is best-effort —
-    /// see the struct docs for the flush race and shutdown-loss caveats.
+    /// Without a tokio runtime in context the pass is skipped with a
+    /// warning instead of panicking. The task is kept in `pending` for
+    /// [`join_pending`](Self::join_pending), which `run()` awaits under
+    /// the extract timeout — the whole contract stays best-effort: a
+    /// failure, a panic, or a timeout is logged, never propagated.
     fn on_run_end(&self, _ctx: &RunEndContext) {
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        if tokio::runtime::Handle::try_current().is_err() {
             tracing::warn!(
                 target: "loopctl::memory",
                 "memory extraction skipped: no tokio runtime is running"
             );
             return;
-        };
+        }
         let config = self.config.clone();
         let path = self.trajectory_path.clone();
         let client = self.client.clone();
         let store = Arc::clone(&self.store);
-        let spawned = handle.spawn(async move {
+        let spawned = tokio::spawn(async move {
             match last_complete_record(&path).await {
                 Ok(Some(record)) => {
                     if let Err(err) =
@@ -515,8 +571,68 @@ impl LoopObserver for ExtractionObserver {
                 ),
             }
         });
-        drop(spawned);
+        *recover_guard(self.pending.lock()) = Some(spawned);
     }
+
+    /// Await the extraction pass under the extract timeout.
+    ///
+    /// A finished pass returns at once; a panicked one is logged from its
+    /// payload and dropped; a pass still running when the timeout elapses
+    /// is cancelled and logged as abandoned. With no timeout configured the
+    /// pass is left running and the join returns immediately — the detached
+    /// behaviour. Nothing here propagates to the run.
+    fn join_pending(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let Some(bound) = self.extract_timeout else {
+                return;
+            };
+            let pending = recover_guard(self.pending.lock()).take();
+            let Some(task) = pending else {
+                return;
+            };
+            let abort = task.abort_handle();
+            match tokio::time::timeout(bound, task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(join_error)) => tracing::warn!(
+                    target: "loopctl::memory",
+                    panic = %panic_message(join_error),
+                    "background memory extraction panicked"
+                ),
+                Err(_) => {
+                    abort.abort();
+                    tracing::warn!(
+                        target: "loopctl::memory",
+                        timeout_ms = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX),
+                        "background memory extraction timed out and was cancelled"
+                    );
+                }
+            }
+        })
+    }
+
+    /// Forget any extraction task still running, for a new session.
+    ///
+    /// Dropping the handle detaches the task rather than cancelling it; a
+    /// session reset is not a reason to abandon a pass already writing.
+    fn reset(&self) {
+        *recover_guard(self.pending.lock()) = None;
+    }
+}
+
+/// The message of a panicked extraction task, for the log.
+///
+/// A string payload is quoted as-is; anything else is named; a task that
+/// was cancelled rather than panicked says so.
+fn panic_message(error: tokio::task::JoinError) -> String {
+    if !error.is_panic() {
+        return "extraction task was cancelled".to_string();
+    }
+    let payload = error.into_panic();
+    payload
+        .downcast_ref::<&'static str>()
+        .map(|message| (*message).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string panic payload".to_string())
 }
 
 /// Spawned-task variant of [`extract_from_record`] that also writes each
@@ -2482,6 +2598,319 @@ mod tests {
             unfinished_input: None,
         });
         tokio::task::yield_now().await;
+    }
+
+    #[tokio::test]
+    async fn join_pending_logs_a_panicked_task_instead_of_propagating_it() {
+        let store: Arc<dyn LoopMemory> = Arc::new(InMemoryStore::new());
+        let observer = ExtractionObserver::new("/nonexistent/trajectory.jsonl", store);
+        *recover_guard(observer.pending.lock()) =
+            Some(tokio::spawn(async { panic!("extraction exploded") }));
+        tokio::task::yield_now().await;
+        observer.join_pending().await;
+        assert!(
+            recover_guard(observer.pending.lock()).is_none(),
+            "the join took the handle"
+        );
+    }
+
+    #[cfg(feature = "testing")]
+    mod run_end_join {
+        //! The join through a real `run()`: what the host sees when the
+        //! run returns.
+
+        use super::*;
+        use crate::config::SessionConfig;
+        use crate::engine::core::Loop;
+        use crate::engine::{BareLoop, RunConfig};
+        use crate::managers::LoopManagers;
+        use crate::testing::MockApiClient;
+        use crate::tool::ToolRegistry;
+
+        /// A store that takes its time over every write, so a run that does
+        /// not wait for extraction returns before the entry lands.
+        struct SlowStore {
+            inner: InMemoryStore,
+            writes: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl LoopMemory for SlowStore {
+            fn store(
+                &self,
+                entry: MemoryEntry,
+            ) -> Pin<Box<dyn Future<Output = Result<(), LoopError>> + Send + '_>> {
+                let inner = &self.inner;
+                let writes = &self.writes;
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    inner.store(entry).await
+                })
+            }
+
+            fn retrieve<'a>(
+                &'a self,
+                query: &'a str,
+                limit: usize,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<MemoryEntry>, LoopError>> + Send + 'a>>
+            {
+                self.inner.retrieve(query, limit)
+            }
+
+            fn consolidate(
+                &self,
+            ) -> Pin<
+                Box<
+                    dyn Future<Output = Result<crate::memory::ConsolidationStats, LoopError>>
+                        + Send
+                        + '_,
+                >,
+            > {
+                self.inner.consolidate()
+            }
+
+            fn len(&self) -> usize {
+                self.inner.len()
+            }
+        }
+
+        /// A ledger file that removes itself when the test holding it
+        /// ends, so a run of the suite leaves nothing behind.
+        struct Ledger(PathBuf);
+
+        impl Drop for Ledger {
+            fn drop(&mut self) {
+                std::fs::remove_file(&self.0).ok();
+            }
+        }
+
+        impl Ledger {
+            /// The path the observer reads.
+            fn path(&self) -> PathBuf {
+                self.0.clone()
+            }
+        }
+
+        /// A ledger holding one recovery record — an error then a retry that
+        /// works — which the heuristic pass mines into at least one memory.
+        fn recovery_ledger() -> Ledger {
+            let path = std::env::temp_dir().join(format!(
+                "loopctl-extractor-join-{}.jsonl",
+                uuid::Uuid::new_v4()
+            ));
+            let recovering = record(
+                TrajectoryOutcome::Success,
+                vec![
+                    turn(0, "run the build", vec![call("Bash", false)]),
+                    turn(1, "adjust and retry", vec![call("Bash", true)]),
+                    turn(2, "finish", vec![call("Edit", true)]),
+                ],
+            );
+            let json = serde_json::to_string(&recovering).expect("record serializes");
+            std::fs::write(&path, format!("{json}\n")).expect("the ledger writes");
+            Ledger(path)
+        }
+
+        /// A client that never answers, for the timeout pin.
+        struct StallingClient;
+
+        impl ApiClient for StallingClient {
+            fn model(&self) -> String {
+                "stalled".to_string()
+            }
+
+            fn stream_messages(
+                &self,
+                _request: &StreamRequest,
+            ) -> Pin<
+                Box<
+                    dyn futures::Stream<
+                            Item = Result<crate::stream::StreamEvent, crate::api::error::ApiError>,
+                        > + Send
+                        + 'static,
+                >,
+            > {
+                Box::pin(futures::stream::pending())
+            }
+
+            fn create_message(
+                &self,
+                _request: &StreamRequest,
+            ) -> Pin<
+                Box<
+                    dyn Future<
+                            Output = Result<
+                                crate::api::NonStreamingResponse,
+                                crate::api::error::ApiError,
+                            >,
+                        > + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        /// The extraction configuration that asks the pass to consult a
+        /// provider.
+        fn llm_config() -> ExtractionConfig {
+            let mut config = ExtractionConfig::default();
+            config.strategy = ExtractionStrategy::Llm;
+            config
+        }
+
+        /// A single-turn loop whose only observer is `observer`.
+        fn loop_over(observer: Arc<ExtractionObserver>) -> BareLoop<MockApiClient> {
+            let managers = LoopManagers::new().with_observer(observer);
+            let client = MockApiClient::new("m").with_text_response("done");
+            BareLoop::new_with_managers(
+                Arc::new(client),
+                ToolRegistry::new(),
+                SessionConfig::default(),
+                managers,
+            )
+        }
+
+        #[tokio::test]
+        async fn test_finalize_returns_after_extraction_completes() {
+            let store = Arc::new(SlowStore {
+                inner: InMemoryStore::new(),
+                writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            });
+            let ledger = recovery_ledger();
+            let observer = Arc::new(ExtractionObserver::new(
+                ledger.path(),
+                store.clone() as Arc<dyn LoopMemory>,
+            ));
+            let mut agent = loop_over(observer);
+            let started = std::time::Instant::now();
+            agent
+                .run("hello", &RunConfig::default())
+                .await
+                .expect("the run itself succeeds");
+            assert!(
+                started.elapsed() >= Duration::from_millis(250),
+                "the run waited for the pass"
+            );
+            assert!(
+                store.writes.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+                "the learned memory is in the store before run() returns"
+            );
+        }
+
+        #[tokio::test]
+        async fn test_extraction_timeout_never_blocks_finalize_longer_than_the_bound() {
+            let store: Arc<dyn LoopMemory> = Arc::new(InMemoryStore::new());
+            let ledger = recovery_ledger();
+            let observer = Arc::new(
+                ExtractionObserver::new(ledger.path(), store)
+                    .with_config(llm_config())
+                    .with_client(Arc::new(StallingClient))
+                    .with_extract_timeout(Duration::from_millis(50)),
+            );
+            let mut agent = loop_over(observer);
+            let started = std::time::Instant::now();
+            let run = tokio::time::timeout(
+                Duration::from_millis(1_050),
+                agent.run("hello", &RunConfig::default()),
+            )
+            .await
+            .expect("a stalled provider never holds the run past the bound");
+            run.expect("a timed-out pass leaves the run's result alone");
+            let waited = started.elapsed();
+            assert!(
+                waited >= Duration::from_millis(45) && waited < Duration::from_secs(1),
+                "the run waited out the bound and returned: {waited:?}"
+            );
+        }
+
+        /// A failing provider is the pass's problem, not the run's.
+        #[tokio::test]
+        async fn test_extraction_failure_is_logged_not_propagated() {
+            let store: Arc<dyn LoopMemory> = Arc::new(InMemoryStore::new());
+            let ledger = recovery_ledger();
+            let observer = Arc::new(
+                ExtractionObserver::new(ledger.path(), store)
+                    .with_config(llm_config())
+                    .with_client(Arc::new(MockApiClient::new("m").with_error("boom"))),
+            );
+            let mut agent = loop_over(observer);
+            let run = agent
+                .run("hello", &RunConfig::default())
+                .await
+                .expect("an extraction failure never fails the run");
+            assert_eq!(run.turn_count(), 1, "the run served its turn");
+        }
+
+        #[tokio::test]
+        async fn the_reset_refusal_exit_joins_the_extraction_pass_too() {
+            let store = Arc::new(SlowStore {
+                inner: InMemoryStore::new(),
+                writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            });
+            let ledger = recovery_ledger();
+            let observer = Arc::new(ExtractionObserver::new(
+                ledger.path(),
+                store.clone() as Arc<dyn LoopMemory>,
+            ));
+            // A poisoned breaker is the one way `reset_all` refuses.
+            let fallback = std::sync::Arc::new(
+                crate::fallback::FallbackManager::for_model("m").expect("a breaker builds"),
+            );
+            crate::fallback::poison_state_for_test(&fallback);
+            let fallback = std::sync::Arc::try_unwrap(fallback)
+                .unwrap_or_else(|_| panic!("the test held the only handle"));
+            let managers = LoopManagers::new()
+                .with_fallback(fallback)
+                .with_observer(observer);
+            let client = MockApiClient::new("m").with_text_response("done");
+            let mut agent = BareLoop::new_with_managers(
+                Arc::new(client),
+                ToolRegistry::new(),
+                SessionConfig::default(),
+                managers,
+            );
+            let started = std::time::Instant::now();
+            let refused = agent
+                .run("hello", &RunConfig::default().with_reset_managers(true))
+                .await
+                .expect_err("a poisoned breaker refuses the reset");
+            assert!(
+                matches!(refused, crate::error::LoopError::LockPoisoned { .. }),
+                "the refusal is the poisoned lock, got {refused:?}"
+            );
+            assert!(
+                started.elapsed() >= Duration::from_millis(250),
+                "the refused run still waited for the pass"
+            );
+            assert!(
+                store.writes.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+                "the pass landed before the refusal returned"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_detached_observer_does_not_delay_the_run() {
+            let store = Arc::new(SlowStore {
+                inner: InMemoryStore::new(),
+                writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            });
+            let ledger = recovery_ledger();
+            let observer = Arc::new(
+                ExtractionObserver::new(ledger.path(), store.clone() as Arc<dyn LoopMemory>)
+                    .with_extract_timeout(None),
+            );
+            let mut agent = loop_over(observer);
+            agent
+                .run("hello", &RunConfig::default())
+                .await
+                .expect("the run succeeds");
+            assert_eq!(
+                store.writes.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "the slow pass had not landed when run() returned"
+            );
+        }
     }
 
     #[test]

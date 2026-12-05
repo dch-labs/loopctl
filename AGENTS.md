@@ -264,9 +264,12 @@ so every member and every feature's optional dependencies are in the
 graph; `deny.toml` is the policy)
 runs beside `make ci`, not inside it.
 
-Deliberately **not** in `ci`: `make conformance` (provider contract over
-recorded cassettes), `make doc-census`, `make floors` (nightly, the
-`Dependency floors` workflow), and the live `e2e` gates.
+Deliberately **not** in `ci`: the `make conformance` and `make doc-census`
+*wrapper targets* — the single-threaded battery over recorded cassettes
+and the live census totals; both test suites (`provider_conformance`,
+`doctest_census`) run under `cargo test --all-features` — as well as
+`make floors` (nightly, the `Dependency floors` workflow) and the live
+`e2e` gates.
 
 Conventions: one canonical `#[cfg(test)] mod tests` per file — no
 provenance modules; mocks from the `testing` feature; no network or real

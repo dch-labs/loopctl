@@ -26,6 +26,11 @@
 //!   stopped matching real decoders fails here instead of passing in
 //!   silence.
 //!
+//! The scanner's own rules — what counts as production code and what is
+//! prose or test code — are pinned over synthetic trees, so the guard's
+//! failure on a stray `impl`, constructor, or decoder is a test rather than
+//! a check done once by hand.
+//!
 //! Run: `cargo test --all-features --test provider_wires`
 
 #![allow(
@@ -112,10 +117,13 @@ fn read(path: &Path) -> String {
     })
 }
 
-/// The repository-relative spelling of `path`, with forward slashes.
-fn relative(path: &Path) -> String {
-    path.strip_prefix(root())
-        .unwrap_or_else(|_| panic!("{} is not under the crate root", path.display()))
+/// The spelling of `path` relative to `root`, with forward slashes.
+///
+/// A path outside `root` is a scan pointed at the wrong tree, so it is
+/// refused by name rather than reported with a prefix left on.
+fn relative_to(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or_else(|_| panic!("{} is not under {}", path.display(), root.display()))
         .to_string_lossy()
         .replace('\\', "/")
 }
@@ -524,6 +532,16 @@ fn production_lines<'a>(
 /// Every production line under `dir` (or in the one file `dir` names) that
 /// contains `needle`, as `(path, line number, trimmed line)`.
 fn production_sites(dir: &Path, needle: &str) -> Vec<(String, usize, String)> {
+    production_sites_under(&root(), dir, needle)
+}
+
+/// [`production_sites`] over a tree of the caller's choosing, paths spelled
+/// relative to `root`.
+///
+/// The guards scan the crate; the pins scan a synthetic tree written for the
+/// occasion, so the rules that decide what counts are exercised on sources
+/// whose every line is known.
+fn production_sites_under(root: &Path, dir: &Path, needle: &str) -> Vec<(String, usize, String)> {
     let mut sources = Vec::new();
     if dir.is_dir() {
         rust_sources(dir, &mut sources);
@@ -533,7 +551,7 @@ fn production_sites(dir: &Path, needle: &str) -> Vec<(String, usize, String)> {
     let mut found = Vec::new();
     for path in sources {
         let text = read(&path);
-        let relative_path = relative(&path);
+        let relative_path = relative_to(root, &path);
         for (number, line) in production_lines(&relative_path, &text) {
             if line.contains(needle) {
                 found.push((relative_path.clone(), number, line.trim().to_string()));
@@ -567,9 +585,12 @@ fn test_only_the_four_wires_implement_api_client() {
     );
 }
 
-#[test]
-fn test_dialect_constructors_return_shared_builders() {
-    let text = read(&root().join("src/provider.rs"));
+/// Every `pub fn <name>_builder(` in `text` with the type its signature
+/// names after `->`, in order, as `(name, return type)`.
+///
+/// A signature may wrap, so the text is read on until the line that opens
+/// the body; the return type is what stands between `->` and that brace.
+fn builder_returns(text: &str) -> Vec<(String, String)> {
     let lines: Vec<&str> = text.lines().collect();
     let mut constructors = Vec::new();
     for (index, line) in lines.iter().enumerate() {
@@ -600,6 +621,12 @@ fn test_dialect_constructors_return_shared_builders() {
             .to_string();
         constructors.push((name.to_string(), returns));
     }
+    constructors
+}
+
+#[test]
+fn test_dialect_constructors_return_shared_builders() {
+    let constructors = builder_returns(&read(&root().join("src/provider.rs")));
     assert!(
         !constructors.is_empty(),
         "no `pub fn *_builder(` found in src/provider.rs — the scan lost the constructors"
@@ -719,4 +746,131 @@ fn test_stream_decoders_live_only_in_the_shared_wires() {
             "`{wire}` is a shared wire but carries none of the decoder idioms {DECODER_MARKERS:?} — the markers no longer match the wires they guard"
         );
     }
+}
+
+/// A synthetic tree for the scanner pins: the files, by path under `src/`,
+/// and their text.
+///
+/// Written under a fresh temporary directory that stands in for the crate
+/// root, so every line the scan sees is one the pin put there.
+fn synthetic_tree(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("a temporary tree writes");
+    for (path, text) in files {
+        let full = root.path().join(path);
+        fs::create_dir_all(full.parent().expect("a path has a parent"))
+            .expect("the synthetic directories create");
+        fs::write(&full, text).expect("a synthetic file writes");
+    }
+    root
+}
+
+#[test]
+fn test_the_scan_counts_a_stray_impl_and_no_prose_or_test_code() {
+    let root = synthetic_tree(&[
+        (
+            "src/provider/rogue.rs",
+            "pub struct Rogue;\nimpl ApiClient for Rogue {}\n",
+        ),
+        (
+            "src/provider/prose.rs",
+            "/// An `impl ApiClient for` mention in a doc comment is prose.\n",
+        ),
+        ("src/provider/tests.rs", "impl ApiClient for Double {}\n"),
+        (
+            "src/provider/doubled.rs",
+            "#[cfg(test)]\nmod tests {\n    impl ApiClient for Double {}\n}\n\npub fn shipped() {\n    impl ApiClient for After {}\n}\n",
+        ),
+        ("src/testing.rs", "impl ApiClient for Mock {}\n"),
+    ]);
+    let sites = production_sites_under(root.path(), &root.path().join("src"), "impl ApiClient for");
+    let found: Vec<(&str, usize)> = sites
+        .iter()
+        .map(|(path, number, _)| (path.as_str(), *number))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("src/provider/doubled.rs", 7),
+            ("src/provider/rogue.rs", 2),
+            ("src/testing.rs", 1),
+        ],
+        "the stray impl and the one after the test module count; the doc mention and the tests.rs double do not"
+    );
+    let allowed: BTreeSet<String> = ALLOWED_API_CLIENT_SITES
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        !files_of(&sites).is_subset(&allowed),
+        "a synthetic impl under src/provider/ is not among the allowed sites, so the guard fails on it"
+    );
+}
+
+#[test]
+fn test_the_scan_reads_each_constructor_s_return_type() {
+    let constructors = builder_returns(
+        "pub fn ollama_builder() -> OpenAiClientBuilder {\n    OpenAiClientBuilder::default()\n}\n\
+         pub fn zai_builder(\n    profile: Profile,\n) -> AnthropicClientBuilder {\n    AnthropicClientBuilder::default()\n}\n\
+         pub fn rogue_builder() -> RogueBuilder { RogueBuilder }\n\
+         pub fn listing() -> Vec<ModelInfo> { Vec::new() }\n\
+         // pub fn commented_builder() -> RogueBuilder {}\n\
+         /// pub fn documented_builder() -> RogueBuilder {}\n",
+    );
+    assert_eq!(
+        constructors,
+        vec![
+            (
+                "ollama_builder".to_string(),
+                "OpenAiClientBuilder".to_string()
+            ),
+            (
+                "zai_builder".to_string(),
+                "AnthropicClientBuilder".to_string()
+            ),
+            ("rogue_builder".to_string(), "RogueBuilder".to_string()),
+        ],
+        "wrapped or not, each constructor's return type is read; other functions and comments are not constructors"
+    );
+    let shared: Vec<bool> = constructors
+        .iter()
+        .map(|(_, returns)| SHARED_BUILDERS.contains(&returns.as_str()))
+        .collect();
+    assert_eq!(
+        shared,
+        vec![true, true, false],
+        "the two shared builders pass the guard and the private one fails it"
+    );
+}
+
+#[test]
+fn test_the_scan_finds_a_decoder_outside_the_shared_wires() {
+    let root = synthetic_tree(&[
+        (
+            "src/provider/rogue.rs",
+            "fn decode_frame(frame: &[u8]) -> Option<Frame> {\n    None\n}\n",
+        ),
+        (
+            "src/provider/prose.rs",
+            "/// `SseReader` is the shared reader, by name only.\n",
+        ),
+    ]);
+    let provider = root.path().join("src/provider");
+    let frames = production_sites_under(root.path(), &provider, "fn decode_frame(");
+    assert_eq!(
+        frames,
+        vec![(
+            "src/provider/rogue.rs".to_string(),
+            1,
+            "fn decode_frame(frame: &[u8]) -> Option<Frame> {".to_string()
+        )],
+        "the decoder idiom is found where it is defined, at its line"
+    );
+    assert!(
+        production_sites_under(root.path(), &provider, "SseReader").is_empty(),
+        "a doc-comment mention of the shared reader is prose"
+    );
+    assert!(
+        !ALLOWED_DECODER_SITES.contains(&frames[0].0.as_str()),
+        "the file carrying the decoder is not one of the shared wires, so the guard names it as a stray"
+    );
 }

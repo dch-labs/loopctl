@@ -127,6 +127,20 @@ use emission::{TurnEnd, TurnUsage};
 pub use model_switch::ModelSwitch;
 use tracing::Instrument as _;
 
+/// Re-arms cancellation when dropped.
+///
+/// `finalize` holds one across the observers' join: the token is one-shot,
+/// so a run that ends cancelled must reset it before the next run, and a
+/// host that drops the run future while the join still waits would
+/// otherwise leave every later run returning `Cancelled` at once.
+struct CancelRearm<'a>(&'a CancelSignal);
+
+impl Drop for CancelRearm<'_> {
+    fn drop(&mut self) {
+        self.0.reset();
+    }
+}
+
 /// The framework's default agent loop implementation.
 ///
 /// `BareLoop` ties together an [`ApiClient`], [`ToolRegistry`],
@@ -3553,8 +3567,10 @@ impl<C: ApiClient> crate::engine::core::Loop for BareLoop<C> {
                 u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
                 error,
             );
-            self.managers.observers().join_pending().await;
-            self.cancelled.reset();
+            {
+                let _rearm = CancelRearm(&self.cancelled);
+                self.managers.observers().join_pending().await;
+            }
             self.steering.close_run();
 
             Ok(run)

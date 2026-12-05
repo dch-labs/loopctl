@@ -516,7 +516,7 @@ impl ObserverHost {
             if let Err(payload) = catch_unwind(AssertUnwindSafe(|| f(obs))) {
                 tracing::error!(
                     observer = obs.name(),
-                    panic_message = %panic_payload_message(&payload),
+                    panic_message = %panic_payload_message(payload.as_ref()),
                     "observer panicked; continuing with remaining observers"
                 );
             }
@@ -568,11 +568,11 @@ impl ObserverHost {
 
         for obs in &self.observers {
             let obs: &dyn LoopObserver = obs.as_ref();
-            let join = AssertUnwindSafe(obs.join_pending());
+            let join = AssertUnwindSafe(async { obs.join_pending().await });
             if let Err(payload) = join.catch_unwind().await {
                 tracing::error!(
                     observer = obs.name(),
-                    panic_message = %panic_payload_message(&payload),
+                    panic_message = %panic_payload_message(payload.as_ref()),
                     "observer join_pending panicked; continuing with remaining observers"
                 );
             }
@@ -834,7 +834,9 @@ impl ObserverHost {
 ///
 /// A `&'static str` or `String` payload is quoted as-is; anything else is
 /// named, since the dispatch and join sites log it and carry on rather
-/// than propagate it.
+/// than propagate it. Callers pass `payload.as_ref()`: `&payload` on the
+/// boxed payload coerces by unsizing the `Box` itself, since it is
+/// `'static`, and the downcasts then see the box, not what it holds.
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     payload
         .downcast_ref::<&'static str>()
@@ -876,6 +878,22 @@ mod tests {
         fn reset(&self) {
             self.resets.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    /// The payload helper reads what the box holds — through `as_ref()`,
+    /// the shape the call sites use: a string is quoted, anything else
+    /// named. (`&payload` would hand the helper the box itself.)
+    #[test]
+    fn panic_payload_message_reads_the_contained_payload() {
+        let static_str: Box<dyn std::any::Any + Send> = Box::new("static boom");
+        assert_eq!(panic_payload_message(static_str.as_ref()), "static boom");
+        let owned: Box<dyn std::any::Any + Send> = Box::new(String::from("owned boom"));
+        assert_eq!(panic_payload_message(owned.as_ref()), "owned boom");
+        let number: Box<dyn std::any::Any + Send> = Box::new(7_u32);
+        assert_eq!(
+            panic_payload_message(number.as_ref()),
+            "non-string panic payload"
+        );
     }
 
     #[test]
@@ -1357,6 +1375,20 @@ mod tests {
             }
         }
 
+        /// An observer whose `join_pending` panics while building the
+        /// future, before anything is polled.
+        struct PanickingConstruction;
+
+        impl LoopObserver for PanickingConstruction {
+            fn name(&self) -> &'static str {
+                "panicking-construction"
+            }
+
+            fn join_pending(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                panic!("join construction exploded")
+            }
+        }
+
         /// An observer whose join panics the moment it is polled.
         struct PanickingJoin;
 
@@ -1402,6 +1434,25 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(1), host.join_pending())
                 .await
                 .expect("an observer with nothing pending joins at once");
+        }
+
+        /// A panic while the join future is being built is caught like one
+        /// at polling: the protected block calls the method itself.
+        #[tokio::test]
+        async fn host_join_pending_catches_a_panic_at_future_construction() {
+            let joined = Arc::new(Mutex::new(Vec::new()));
+            let mut host = ObserverHost::new();
+            host.register(Arc::new(PanickingConstruction));
+            host.register(Arc::new(JoinRecorder {
+                name: "after",
+                joined: Arc::clone(&joined),
+            }));
+            host.join_pending().await;
+            assert_eq!(
+                *joined.lock().expect("join lock"),
+                vec!["after".to_string()],
+                "the observer after the one whose join panicked at construction was still joined"
+            );
         }
 
         #[tokio::test]

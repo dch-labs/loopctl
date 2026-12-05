@@ -11489,6 +11489,64 @@ async fn test_second_run_after_cancel_is_not_dead() {
     }
 }
 
+/// A run abandoned while the observers' join still waits leaves the loop
+/// cancellable for its next run: the re-arm guard resets the one-shot
+/// token when `finalize` is dropped, not only once the join completes.
+#[tokio::test]
+async fn a_run_dropped_mid_join_does_not_leave_the_loop_dead() {
+    /// Slow on its first join only, so the second run's own join returns
+    /// at once and the pin reads as the drop it is about.
+    struct SlowFirstJoin(std::sync::atomic::AtomicUsize);
+
+    impl LoopObserver for SlowFirstJoin {
+        fn name(&self) -> &'static str {
+            "slow-first-join"
+        }
+
+        fn join_pending(
+            &self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            let first = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            Box::pin(async move {
+                if first {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                }
+            })
+        }
+    }
+
+    let client = MockClient::new("test-model");
+    client.add_text_response("second run should reach me");
+    let managers = LoopManagers::new().with_observer(Arc::new(SlowFirstJoin(
+        std::sync::atomic::AtomicUsize::new(0),
+    )));
+    let mut agent = BareLoop::new_with_managers(
+        Arc::new(client),
+        ToolRegistry::new(),
+        make_config(),
+        managers,
+    );
+
+    // A cancel before the run is honoured: the run ends cancelled at once,
+    // and finalize then waits on the slow join — where the host lets go.
+    agent.cancel();
+    let first = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        agent.run("first", &RunConfig::default()),
+    )
+    .await;
+    assert!(
+        first.is_err(),
+        "the run was abandoned while the join held finalize: {first:?}"
+    );
+
+    let second = agent.run("second", &RunConfig::default()).await;
+    assert!(
+        second.is_ok(),
+        "the next run is served because cancellation was re-armed on drop, got {second:?}"
+    );
+}
+
 #[tokio::test]
 async fn test_run_result_fields() {
     let client = MockClient::new("test-model");

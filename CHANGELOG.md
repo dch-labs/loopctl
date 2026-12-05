@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 - **`loopctl-client`'s `tls` feature uses rustls's `aws-lc-rs` crypto provider instead of `ring`** — rustls 0.23.48 deprecated the ring default provider for lacking post-quantum algorithms, so the client — and the TLS mock daemons its test suite runs against — now build their `CryptoProvider` from `aws-lc-rs`, rustls's default, which offers hybrid post-quantum key exchange. Nothing in the API or the verification contract changes: a certificate that does not verify still never degrades to an unverified connection, and the `client_tls` pins hold on the new provider. **Migration:** building with `tls` now needs a C compiler and `cmake` on the host — already required by the `providers` and `mcp` features, which pull the same provider through `reqwest`. An application that enables rustls's `ring` feature itself and builds its own configurations through the default `rustls::ClientConfig::builder()` path must now install a process default first (`rustls::crypto::ring::default_provider().install_default()`): with both provider features in the graph rustls refuses to pick one and panics at that call. The client itself names its provider explicitly and never reads the process default, so its own connections are unaffected either way.
 
+### Fixed
+
+- **`ExtractionObserver` completes before `run()` returns — learned memories no longer vanish at shutdown** — the extraction pass now finishes, or is cancelled at its bound (30 seconds by default; `with_extract_timeout` changes it, and `None` restores the old detached behaviour), before `run()` returns instead of running on a detached task that shutdown could drop. `run()` therefore returns later than before when a pass is slow; a failed or timed-out pass is logged, never propagated.
+
+
 ## [0.7.0] - 2026-11-28
 
 ### Added

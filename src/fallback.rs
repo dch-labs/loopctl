@@ -1897,23 +1897,31 @@ impl Default for FallbackManager {
     }
 }
 
+/// Poison a manager's state mutex by panicking while holding it, so the
+/// next [`FallbackManager::reset`] refuses.
+///
+/// Compiled only for the crate's own tests: a poisoned breaker is the one
+/// way [`LoopManagers::reset_all`](crate::managers::LoopManagers::reset_all)
+/// fails, which the engine's reset-refusal exit is pinned against. The
+/// manager must be behind an `Arc` so the panicking thread can own a
+/// handle.
+#[cfg(test)]
+pub(crate) fn poison_state_for_test(mgr: &std::sync::Arc<FallbackManager>) {
+    let m = std::sync::Arc::clone(mgr);
+    assert!(
+        std::thread::spawn(move || {
+            let _guard = m.state.lock().expect("lock before poison");
+            panic!("poison the breaker state");
+        })
+        .join()
+        .is_err(),
+        "the poisoning thread must panic"
+    );
+}
+
 #[cfg(test)]
 mod tests {
-    /// Poison the shared manager's state mutex by panicking while
-    /// holding it. The manager must be behind an `Arc` so the panicking
-    /// thread can own a handle.
-    fn poison(mgr: &std::sync::Arc<FallbackManager>) {
-        let m = std::sync::Arc::clone(mgr);
-        assert!(
-            std::thread::spawn(move || {
-                let _guard = m.state.lock().expect("lock before poison");
-                panic!("poison the breaker state");
-            })
-            .join()
-            .is_err(),
-            "the poisoning thread must panic"
-        );
-    }
+    use super::poison_state_for_test as poison;
 
     #[test]
     fn original_model_returns_poison_error_after_poison() {

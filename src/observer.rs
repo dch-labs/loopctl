@@ -47,6 +47,8 @@
 //! }
 //! ```
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 pub mod context;
@@ -455,6 +457,18 @@ pub trait LoopObserver: Send + Sync {
     /// [`on_run_start`](Self::on_run_start), to allow observers to clear
     /// per-session accumulators.
     fn reset(&self) {}
+
+    /// Wait for work [`on_run_end`](Self::on_run_end) left running, under
+    /// the implementor's own bound.
+    ///
+    /// Awaited once per run after every observer's `on_run_end` has fired
+    /// and before `run()` returns, so an observer that deferred its work —
+    /// an extraction pass, a flush — finishes or is abandoned on its
+    /// timeout instead of outliving the run. An observer with nothing
+    /// pending returns at once, which is the default.
+    fn join_pending(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
 }
 
 /// Holds registered observers and dispatches notifications to each.
@@ -500,14 +514,9 @@ impl ObserverHost {
         for obs in &self.observers {
             let obs: &dyn LoopObserver = obs.as_ref();
             if let Err(payload) = catch_unwind(AssertUnwindSafe(|| f(obs))) {
-                let msg = payload
-                    .downcast_ref::<&'static str>()
-                    .map(|s| (*s).to_string())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "non-string panic payload".to_string());
                 tracing::error!(
                     observer = obs.name(),
-                    panic_message = %msg,
+                    panic_message = %panic_payload_message(&payload),
                     "observer panicked; continuing with remaining observers"
                 );
             }
@@ -540,6 +549,34 @@ impl ObserverHost {
     /// allowing them to clear per-session accumulators.
     pub fn reset_all(&self) {
         self.dispatch(|obs| obs.reset());
+    }
+
+    /// Await every observer's [`LoopObserver::join_pending`], in
+    /// registration order.
+    ///
+    /// The one await in run teardown: `finalize` calls it after
+    /// `on_run_end` has fired for every observer, so deferred work
+    /// completes or times out before `run()` returns. An observer with
+    /// nothing pending returns at once, so the common loop pays nothing.
+    /// A join that panics gets the isolation every other notification
+    /// gets: it is logged under the observer's name and the remaining
+    /// observers are still joined — the one failure this await exists to
+    /// prevent is abandoning deferred work.
+    pub async fn join_pending(&self) {
+        use futures::FutureExt as _;
+        use std::panic::AssertUnwindSafe;
+
+        for obs in &self.observers {
+            let obs: &dyn LoopObserver = obs.as_ref();
+            let join = AssertUnwindSafe(obs.join_pending());
+            if let Err(payload) = join.catch_unwind().await {
+                tracing::error!(
+                    observer = obs.name(),
+                    panic_message = %panic_payload_message(&payload),
+                    "observer join_pending panicked; continuing with remaining observers"
+                );
+            }
+        }
     }
 
     /// Dispatch [`LoopObserver::on_run_start`] to all observers.
@@ -791,6 +828,19 @@ impl ObserverHost {
     pub fn on_convergence_detected(&self, ctx: &ConvergenceDetectedContext) {
         self.dispatch(|obs| obs.on_convergence_detected(ctx));
     }
+}
+
+/// The message of an observer's panic payload, for the log.
+///
+/// A `&'static str` or `String` payload is quoted as-is; anything else is
+/// named, since the dispatch and join sites log it and carry on rather
+/// than propagate it.
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&'static str>()
+        .map(|message| (*message).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string panic payload".to_string())
 }
 
 #[cfg(test)]
@@ -1279,5 +1329,96 @@ mod tests {
             turn: 0,
             delta: String::new(),
         });
+    }
+
+    /// The host's `join_pending`, in the module's dispatch-pin style: the
+    /// promises the extractor's real-run pins rely on but never isolate.
+    mod join_pending {
+        use super::*;
+        use std::sync::Mutex;
+
+        /// An observer whose join records its name and returns.
+        struct JoinRecorder {
+            name: &'static str,
+            joined: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl LoopObserver for JoinRecorder {
+            fn name(&self) -> &'static str {
+                self.name
+            }
+
+            fn join_pending(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                let joined = Arc::clone(&self.joined);
+                let name = self.name;
+                Box::pin(async move {
+                    joined.lock().expect("join lock").push(name.to_string());
+                })
+            }
+        }
+
+        /// An observer whose join panics the moment it is polled.
+        struct PanickingJoin;
+
+        impl LoopObserver for PanickingJoin {
+            fn name(&self) -> &'static str {
+                "panicking-join"
+            }
+
+            fn join_pending(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                Box::pin(async { panic!("join exploded") })
+            }
+        }
+
+        #[tokio::test]
+        async fn host_dispatches_join_pending_in_registration_order() {
+            let joined = Arc::new(Mutex::new(Vec::new()));
+            let mut host = ObserverHost::new();
+            host.register(Arc::new(JoinRecorder {
+                name: "first",
+                joined: Arc::clone(&joined),
+            }));
+            host.register(Arc::new(JoinRecorder {
+                name: "second",
+                joined: Arc::clone(&joined),
+            }));
+            host.join_pending().await;
+            assert_eq!(
+                *joined.lock().expect("join lock"),
+                vec!["first".to_string(), "second".to_string()],
+                "every observer is joined, in registration order"
+            );
+        }
+
+        #[tokio::test]
+        async fn host_dispatches_join_pending_with_no_observers() {
+            ObserverHost::new().join_pending().await;
+        }
+
+        #[tokio::test]
+        async fn host_join_pending_resolves_at_once_for_a_default_observer() {
+            let mut host = ObserverHost::new();
+            host.register(Arc::new(CountingObserver::new("default")));
+            tokio::time::timeout(std::time::Duration::from_secs(1), host.join_pending())
+                .await
+                .expect("an observer with nothing pending joins at once");
+        }
+
+        #[tokio::test]
+        async fn host_join_pending_isolates_a_panicking_observer_and_joins_the_rest() {
+            let joined = Arc::new(Mutex::new(Vec::new()));
+            let mut host = ObserverHost::new();
+            host.register(Arc::new(PanickingJoin));
+            host.register(Arc::new(JoinRecorder {
+                name: "after",
+                joined: Arc::clone(&joined),
+            }));
+            host.join_pending().await;
+            assert_eq!(
+                *joined.lock().expect("join lock"),
+                vec!["after".to_string()],
+                "the observer after the panicking one was still joined"
+            );
+        }
     }
 }

@@ -1,6 +1,22 @@
-.PHONY: check test clippy fmt docs ci lint examples e2e e2e-providers e2e-ollama conformance check-default check-no-default check-features package-check floors redaction-minimal search_tools-minimal digest-canonical derive-consumer darwin-clippy windows-check vector-check vector-e2e client-check doc-census
+.PHONY: check test clippy fmt docs ci lint examples e2e e2e-providers e2e-ollama conformance check-default check-no-default check-features package-check affected affected-plan golden derive-check providers floors redaction-minimal search_tools-minimal digest-canonical derive-consumer darwin-clippy windows-check vector-check vector-e2e client-check doc-census
 
 ci: fmt package-check check check-default check-no-default check-features clippy test docs examples redaction-minimal search_tools-minimal digest-canonical derive-consumer darwin-clippy windows-check vector-check client-check
+
+affected:
+	@bash scripts/affected.sh --base $${BASE:-origin/master}
+
+affected-plan:
+	@bash scripts/affected.sh --base $${BASE:-origin/master} --print
+
+golden:
+	cargo test --all-features --test golden_requests
+
+derive-check:
+	cargo clippy --all-targets -p loopctl-derive -- -D warnings
+	cargo test -p loopctl-derive
+
+providers:
+	cargo test --all-features --lib provider::
 
 check:
 	cargo check --all-features
@@ -11,9 +27,6 @@ check-default:
 check-no-default:
 	cargo clippy --all-targets --no-default-features -- -D warnings
 
-# Every provider feature compiles on its own, tests included: an all-features
-# build never shows a gate left on an item every provider needs, nor an item
-# whose gate a neighbour took.
 check-features:
 	cargo check --features openai --tests
 	cargo check --features anthropic --tests

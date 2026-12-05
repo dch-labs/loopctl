@@ -16966,7 +16966,7 @@ surface_tool!(
 /// ordinary tools plus one enormous schema, so a figure counting the
 /// whole registry and a figure counting the advertised subset sit far
 /// apart — the separation the premature-compaction pins need.
-#[cfg(feature = "streaming")]
+#[cfg(all(feature = "streaming", feature = "testing"))]
 fn fat_surface_registry() -> ToolRegistry {
     let registry = surface_registry();
     registry.register(SurfaceFatPatch);
@@ -17199,12 +17199,12 @@ async fn the_post_dispatch_estimate_counts_the_next_surface_not_the_registry() {
 /// two requests of one run — before the next usage report refreshes
 /// the anchor — which no prompt-matching selector produces with a
 /// constant run prompt.
-#[cfg(feature = "streaming")]
+#[cfg(all(feature = "streaming", feature = "testing"))]
 struct ScriptedSurfaceSelector {
     surfaces: Vec<Vec<String>>,
 }
 
-#[cfg(feature = "streaming")]
+#[cfg(all(feature = "streaming", feature = "testing"))]
 impl crate::tool::ToolSelector for ScriptedSurfaceSelector {
     fn select(
         &self,

@@ -26,17 +26,23 @@
 
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
 mod contracts {
+    #[cfg(feature = "openai")]
     use std::sync::Arc;
     use std::time::Duration;
+    #[cfg(feature = "openai")]
     use std::time::Instant;
 
+    #[cfg(feature = "openai")]
     use futures::StreamExt;
     use loopctl::api::error::ApiError;
     use loopctl::api::{ApiClient, StreamRequest};
+    #[cfg(feature = "openai")]
     use loopctl::cancel::CancelSignal;
+    #[cfg(feature = "openai")]
     use loopctl::stream::handler::{
         RateLimitConfig, StreamHandler, StreamHandlerError, StreamOutcome, StreamTimeoutConfig,
     };
+    #[cfg(feature = "openai")]
     use loopctl::structured::RequestOptions;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};

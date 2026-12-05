@@ -94,7 +94,6 @@ examples:
 	cargo build -p loopctl-sqlite --examples
 	cargo build -p loopctl-otel --examples
 	cargo build -p loopctl-langfuse --examples
-	cargo build -p loopctl-hnsw --examples
 
 define PROBE_TEXT
 fn main() {

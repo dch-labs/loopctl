@@ -32,7 +32,9 @@ mod conformance;
 
 use cassette::Scenario;
 use conformance::{CellStatus, ClientBundle, ProviderProfile, Violation};
+#[cfg(feature = "openai")]
 use futures::StreamExt;
+#[cfg(feature = "openai")]
 use loopctl::api::ApiClient;
 
 /// Corpus default for the local OpenAI-compatible dialect.

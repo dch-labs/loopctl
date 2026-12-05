@@ -1841,6 +1841,7 @@ pub fn self_hosted(base_url: &str, model: &str) -> Result<OpenAiClient, ApiError
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
     use super::*;
 
     #[cfg(feature = "testing")]

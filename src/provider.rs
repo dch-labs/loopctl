@@ -346,6 +346,37 @@ pub(super) fn refuse_images_outside_user(
     Ok(())
 }
 
+/// Refuse every image part on a wire that carries none yet.
+///
+/// Bedrock's Converse path has no translation for an image, and dropping one
+/// would leave a model that never sees what the host pinned — the fault the
+/// user-message fix removed elsewhere — so a request carrying one is refused
+/// before the wire with a configuration error naming the path.
+///
+/// # Errors
+///
+/// [`ApiError::config_validation`] naming the wire when any message carries
+/// an image part.
+#[cfg(feature = "bedrock")]
+pub(super) fn refuse_images(
+    messages: &[crate::message::Message],
+    wire: &str,
+) -> Result<(), ApiError> {
+    for message in messages {
+        if message
+            .parts
+            .iter()
+            .any(|part| matches!(part, crate::message::MessagePart::Image { .. }))
+        {
+            return Err(ApiError::config_validation(format!(
+                "the {wire} carries no image parts yet; one rides a {} message",
+                message.role
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Read the diagnostic body of an error response, capped at
 /// [`MAX_ERROR_BODY`] bytes, as the raw bytes received.
 ///

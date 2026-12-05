@@ -2276,6 +2276,16 @@ impl ApiClient for BedrockClient {
     ) -> Pin<Box<dyn futures::Stream<Item = Result<StreamEvent, ApiError>> + Send + 'static>> {
         let model = self.model();
         let path = self.effective_path(&model);
+        let refusal = super::refuse_images_outside_user(&request.messages, "bedrock")
+            .err()
+            .or_else(|| {
+                matches!(path, BedrockPath::Converse)
+                    .then(|| super::refuse_images(&request.messages, "bedrock Converse path"))
+                    .and_then(Result::err)
+            });
+        if let Some(error) = refusal {
+            return Box::pin(futures::stream::once(async move { Err(error) }));
+        }
         let body = match path {
             BedrockPath::Anthropic => anthropic_body(request, self.max_tokens),
             BedrockPath::Converse => converse_body(request, self.max_tokens),
@@ -2383,6 +2393,20 @@ impl ApiClient for BedrockClient {
     ) -> Pin<Box<dyn Future<Output = Result<NonStreamingResponse, ApiError>> + Send + '_>> {
         let model = self.model();
         let path = self.effective_path(&model);
+        // An image outside a user message is refused as on every wire; the
+        // Converse path, which has no image translation yet, refuses every
+        // image rather than dropping one — the Anthropic path carries user
+        // images through the shared Messages converter.
+        let refusal = super::refuse_images_outside_user(&request.messages, "bedrock")
+            .err()
+            .or_else(|| {
+                matches!(path, BedrockPath::Converse)
+                    .then(|| super::refuse_images(&request.messages, "bedrock Converse path"))
+                    .and_then(Result::err)
+            });
+        if let Some(error) = refusal {
+            return Box::pin(async move { Err(error) });
+        }
         let body = match path {
             BedrockPath::Anthropic => anthropic_body(request, self.max_tokens),
             BedrockPath::Converse => converse_body(request, self.max_tokens),
@@ -3101,6 +3125,132 @@ mod tests {
         assert_eq!(body["system"], "be terse");
         assert_eq!(body["anthropic_version"], "bedrock-2023-05-31");
         assert!(body["tools"].is_array());
+    }
+
+    /// A one-pixel PNG as base64, for the image pins.
+    const ONE_PIXEL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+    /// A request whose user message carries a text and the one-pixel PNG.
+    fn user_image_request() -> StreamRequest {
+        StreamRequest {
+            messages: vec![Message::new(
+                crate::message::Role::User,
+                vec![
+                    MessagePart::text("look"),
+                    MessagePart::Image {
+                        source: crate::message::ImageSource::new_base64("image/png", ONE_PIXEL_PNG),
+                    },
+                ],
+            )],
+            system: None,
+            tools: None,
+        }
+    }
+
+    /// A request whose assistant message carries the one-pixel PNG.
+    fn assistant_image_request() -> StreamRequest {
+        StreamRequest {
+            messages: vec![Message::new(
+                crate::message::Role::Assistant,
+                vec![MessagePart::Image {
+                    source: crate::message::ImageSource::new_base64("image/png", ONE_PIXEL_PNG),
+                }],
+            )],
+            system: None,
+            tools: None,
+        }
+    }
+
+    /// A Bedrock client over a path, pointed nowhere: a request that gets
+    /// past the refusals would fail to connect, which is not the error the
+    /// refusal pins match.
+    fn bedrock_client(path: BedrockPath) -> BedrockClient {
+        BedrockClient::builder()
+            .region("us-east-1")
+            .access_key_id("AKIA_TEST")
+            .secret_access_key("secret")
+            .model("m")
+            .path(path)
+            .build()
+            .expect("the bedrock client builds")
+    }
+
+    #[test]
+    fn anthropic_body_carries_user_images_as_blocks() {
+        let body = anthropic_body(&user_image_request(), BUDGET);
+        let blocks = body["messages"][0]["content"]
+            .as_array()
+            .expect("an array of blocks");
+        assert_eq!(blocks.len(), 2, "text and image, nothing dropped");
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["source"]["type"], "base64");
+        assert_eq!(blocks[1]["source"]["media_type"], "image/png");
+        assert_eq!(blocks[1]["source"]["data"], ONE_PIXEL_PNG);
+    }
+
+    #[test]
+    fn converse_body_still_carries_no_image_block() {
+        let body = converse_body(&user_image_request(), BUDGET);
+        assert!(
+            !body.to_string().contains("\"image\""),
+            "the Converse translation has no image shape yet: {body}"
+        );
+    }
+
+    /// An image outside a user message is refused on Bedrock's entry points
+    /// before the wire, as on every other wire, naming the bedrock wire.
+    #[tokio::test]
+    async fn an_image_outside_a_user_message_is_refused_before_the_wire() {
+        use futures::StreamExt as _;
+
+        let client = bedrock_client(BedrockPath::Anthropic);
+        let mut stream = client.stream_messages(&assistant_image_request());
+        let error = stream
+            .next()
+            .await
+            .expect("the refusal is the stream's first item")
+            .expect_err("the stream yields the refusal");
+        assert!(
+            matches!(&error, ApiError::Config(message) if message.contains("bedrock")),
+            "got {error:?}"
+        );
+        let error = client
+            .create_message(&assistant_image_request())
+            .await
+            .expect_err("the non-streaming path refuses it too");
+        assert!(
+            matches!(&error, ApiError::Config(message) if message.contains("bedrock")),
+            "got {error:?}"
+        );
+    }
+
+    /// The Converse path has no image translation, so a user image there is
+    /// refused by name rather than dropped; the Anthropic path lets the same
+    /// request through to the shared converter.
+    #[tokio::test]
+    async fn the_converse_path_refuses_every_image_by_name() {
+        use futures::StreamExt as _;
+
+        let client = bedrock_client(BedrockPath::Converse);
+        let mut stream = client.stream_messages(&user_image_request());
+        let error = stream
+            .next()
+            .await
+            .expect("the refusal is the stream's first item")
+            .expect_err("the stream yields the refusal");
+        assert!(
+            matches!(&error, ApiError::Config(message) if message.contains("bedrock Converse path")),
+            "got {error:?}"
+        );
+        let error = client
+            .create_message(&user_image_request())
+            .await
+            .expect_err("the non-streaming path refuses it too");
+        assert!(
+            matches!(&error, ApiError::Config(message) if message.contains("bedrock Converse path")),
+            "got {error:?}"
+        );
     }
 
     #[test]

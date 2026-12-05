@@ -1420,8 +1420,9 @@ fn assistant_image_request() -> StreamRequest {
     )])
 }
 
-/// Both entry points of one wire refuse an image in an assistant message
-/// with a configuration error naming the wire, before any request leaves.
+/// All four entry points of one wire refuse an image in an assistant
+/// message with a configuration error naming the wire, before any request
+/// leaves.
 ///
 /// The base URL points at a closed port on purpose: a wire that let the
 /// image through would answer with a transport error instead, which is not
@@ -1449,6 +1450,27 @@ async fn assert_assistant_image_is_refused<C: ApiClient>(
     assert!(
         matches!(&error, ApiError::Config(message) if message.contains(wire)),
         "{wire}: the non-streaming path names the wire too, got {error:?}"
+    );
+    // The options-bearing entry points guard separately on some wires, so
+    // each is driven on its own.
+    let mut stream =
+        client.stream_messages_with_options(&assistant_image_request(), RequestOptions::default());
+    let error = stream
+        .next()
+        .await
+        .expect("the refusal is the options stream's first item")
+        .expect_err("the options stream yields the refusal");
+    assert!(
+        matches!(&error, ApiError::Config(message) if message.contains(wire)),
+        "{wire}: stream_messages_with_options names the wire, got {error:?}"
+    );
+    let error = client
+        .create_message_with_options(&assistant_image_request(), RequestOptions::default())
+        .await
+        .expect_err("create_message_with_options refuses it too");
+    assert!(
+        matches!(&error, ApiError::Config(message) if message.contains(wire)),
+        "{wire}: create_message_with_options names the wire, got {error:?}"
     );
 }
 

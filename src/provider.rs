@@ -314,6 +314,69 @@ pub(super) async fn read_bounded_body(resp: reqwest::Response) -> Result<bytes::
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
 pub(super) const MAX_ERROR_BODY: usize = 8 * 1024;
 
+/// Refuse image parts outside user messages before a wire is touched.
+///
+/// Every wire carries an image in a user message and nowhere else, and the
+/// providers reject one anywhere else; a configuration error naming the wire
+/// is what a host can act on, raised before any bytes leave rather than as
+/// the provider's `400` after. The three image-carrying wires call this at
+/// their entry points, so no request shape change can slip one through.
+///
+/// # Errors
+///
+/// [`ApiError::config_validation`] naming the wire and the role when a
+/// message that is not a user message carries an image part.
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
+pub(super) fn refuse_images_outside_user(
+    messages: &[crate::message::Message],
+    wire: &str,
+) -> Result<(), ApiError> {
+    for message in messages {
+        let carries_image = message
+            .parts
+            .iter()
+            .any(|part| matches!(part, crate::message::MessagePart::Image { .. }));
+        if carries_image && !matches!(message.role, crate::message::Role::User) {
+            return Err(ApiError::config_validation(format!(
+                "the {wire} wire carries image parts in user messages only; one rides a {} message",
+                message.role
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse every image part on a wire that carries none yet.
+///
+/// Bedrock's Converse path has no translation for an image, and dropping one
+/// would leave a model that never sees what the host pinned — the fault the
+/// user-message fix removed elsewhere — so a request carrying one is refused
+/// before the wire with a configuration error naming the path.
+///
+/// # Errors
+///
+/// [`ApiError::config_validation`] naming the wire when any message carries
+/// an image part.
+#[cfg(feature = "bedrock")]
+pub(super) fn refuse_images(
+    messages: &[crate::message::Message],
+    wire: &str,
+) -> Result<(), ApiError> {
+    for message in messages {
+        if message
+            .parts
+            .iter()
+            .any(|part| matches!(part, crate::message::MessagePart::Image { .. }))
+        {
+            return Err(ApiError::config_validation(format!(
+                "the {wire} carries no image parts yet; one rides a {} message",
+                message.role
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Read the diagnostic body of an error response, capped at
 /// [`MAX_ERROR_BODY`] bytes, as the raw bytes received.
 ///

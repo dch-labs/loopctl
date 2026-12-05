@@ -606,6 +606,9 @@ impl ApiClient for GeminiClient {
         request: &crate::api::StreamRequest,
     ) -> Pin<Box<dyn Future<Output = Result<crate::api::NonStreamingResponse, ApiError>> + Send + '_>>
     {
+        if let Err(error) = super::refuse_images_outside_user(&request.messages, "gemini") {
+            return Box::pin(async move { Err(error) });
+        }
         let system = request.system.clone();
         let tools = request.tools.clone();
         let body = build_request_body(
@@ -659,6 +662,9 @@ impl ApiClient for GeminiClient {
             return Box::pin(futures::stream::once(async move {
                 Err(strict_unsupported_error("Gemini"))
             }));
+        }
+        if let Err(error) = super::refuse_images_outside_user(&request.messages, "gemini") {
+            return Box::pin(futures::stream::once(async move { Err(error) }));
         }
         let system = request.system.clone();
         let tools = request.tools.clone();
@@ -747,6 +753,9 @@ impl ApiClient for GeminiClient {
         }
         if options.response_format.as_ref().is_some_and(|rf| rf.strict) {
             return Box::pin(async move { Err(strict_unsupported_error("Gemini")) });
+        }
+        if let Err(error) = super::refuse_images_outside_user(&request.messages, "gemini") {
+            return Box::pin(async move { Err(error) });
         }
         let system = request.system.clone();
         let tools = request.tools.clone();
@@ -1201,8 +1210,8 @@ fn convert_message(m: &Message) -> Value {
 
 /// Convert a single [`MessagePart`] into a Gemini part JSON object.
 ///
-/// Returns `None` for image parts (not yet supported for Gemini). A
-/// `Thinking` part carrying a signature rides back in Gemini's own
+/// An image part rides as `inlineData`, the base64 bytes under their MIME
+/// type. A `Thinking` part carrying a signature rides back in Gemini's own
 /// thought shape — the text, `thought: true`, and the `thoughtSignature`
 /// verbatim — booked as `native`, because a signed summary is the
 /// continuity token a reasoning model needs returned on the next request.
@@ -1218,6 +1227,9 @@ fn convert_message(m: &Message) -> Value {
 fn convert_part(p: &MessagePart) -> Option<Value> {
     match p {
         MessagePart::Text { text } => Some(serde_json::json!({"text": text})),
+        MessagePart::Image { source } => Some(serde_json::json!({
+            "inlineData": {"mimeType": source.media_type, "data": source.data}
+        })),
         MessagePart::ToolCall {
             id,
             name,
@@ -1274,7 +1286,6 @@ fn convert_part(p: &MessagePart) -> Option<Value> {
             super::record_reasoning_skip();
             None
         }
-        MessagePart::Image { .. } => None,
     }
 }
 
@@ -2340,23 +2351,24 @@ mod tests {
     }
 
     #[test]
-    fn convert_message_skips_images() {
+    fn convert_message_carries_images_as_inline_data_in_part_order() {
         let m = Message::new(
             Role::User,
             vec![
                 MessagePart::text("look"),
                 MessagePart::Image {
-                    source: crate::message::ImageSource {
-                        encoding: "base64".into(),
-                        media_type: "image/png".into(),
-                        data: String::new(),
-                    },
+                    source: crate::message::ImageSource::new_base64("image/png", "iVBORw0KGgo="),
                 },
+                MessagePart::text("then this"),
             ],
         );
         let v = convert_message(&m);
         let parts = v["parts"].as_array().unwrap();
-        assert_eq!(parts.len(), 1); // only text, image filtered out
+        assert_eq!(parts.len(), 3, "text, image, text — nothing dropped");
+        assert_eq!(parts[0]["text"], "look");
+        assert_eq!(parts[1]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(parts[1]["inlineData"]["data"], "iVBORw0KGgo=");
+        assert_eq!(parts[2]["text"], "then this");
     }
 
     #[test]

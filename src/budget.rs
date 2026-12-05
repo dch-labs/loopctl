@@ -944,6 +944,34 @@ mod tests {
     }
 
     #[test]
+    fn a_compaction_pass_adds_no_tokens_but_its_time_counts_on_the_wall_clock() {
+        let gate = gate(BudgetLimits {
+            tokens: Some(1_000),
+            duration: Some(Duration::from_secs(100)),
+            ..BudgetLimits::new()
+        });
+        gate.observe_usage(400, 100);
+        let (warns, crossing) = gate.pre_request(Duration::from_secs(60));
+        assert!(
+            warns.is_empty() && crossing.is_none(),
+            "500 of 1,000 tokens and 60 of 100 seconds cross nothing"
+        );
+        // The pass: no usage report reaches the gate, and the next request
+        // reads the elapsed since the run began, the pass included.
+        let (warns, crossing) = gate.pre_request(Duration::from_secs(101));
+        assert_eq!(warns.len(), 1, "the pass's time crosses the soft line too");
+        assert_eq!(warns[0].dimension, BudgetDimension::WallClock);
+        let crossing = crossing.expect("the pass's time crosses the hard line");
+        assert_eq!(crossing.dimension, BudgetDimension::WallClock);
+        assert_eq!(crossing.spent, 101_000);
+        let (warns, _) = gate.pre_request(Duration::ZERO);
+        assert!(
+            warns.is_empty(),
+            "and the token line never moved: the pass reported no usage"
+        );
+    }
+
+    #[test]
     fn wall_clock_dimension_reads_the_elapsed_argument() {
         let gate = gate(BudgetLimits {
             duration: Some(Duration::from_secs(100)),

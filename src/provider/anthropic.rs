@@ -736,6 +736,9 @@ impl ApiClient for AnthropicClient {
                 Err(effort_tool_choice_conflict_error())
             }));
         }
+        if let Err(error) = super::refuse_images_outside_user(&request.messages, "anthropic") {
+            return Box::pin(futures::stream::once(async move { Err(error) }));
+        }
         let system = request.system.clone();
         let tools = request.tools.clone();
         let model = options
@@ -827,6 +830,9 @@ impl ApiClient for AnthropicClient {
         if options.response_format.is_some() && effort.and_then(anthropic_thinking_budget).is_some()
         {
             return Box::pin(async move { Err(effort_tool_choice_conflict_error()) });
+        }
+        if let Err(error) = super::refuse_images_outside_user(&request.messages, "anthropic") {
+            return Box::pin(async move { Err(error) });
         }
         let system = request.system.clone();
         let tools = request.tools.clone();
@@ -2374,8 +2380,9 @@ fn native_thinking_block(text: &str, signature: Option<&str>, redacted: Option<&
 ///   wire-illegal) — except that a signed or redacted part rides
 ///   back natively while the effective effort budgets a thinking
 ///   block, because Anthropic requires the original block ahead of
-///   tool use on continuation requests; image parts are skipped,
-///   as this wire carries no images in conversation history.
+///   tool use on continuation requests; an image part rides in a user
+///   message as a base64 `image` block, in part order beside the text —
+///   one anywhere else is refused before the body is built.
 pub(super) fn convert_message(
     m: &Message,
     replay_reasoning: bool,
@@ -2394,6 +2401,7 @@ pub(super) fn convert_message(
     let mut tool_calls: Vec<Value> = Vec::new();
     let mut tool_results: Vec<Value> = Vec::new();
     let mut thinking_blocks: Vec<Value> = Vec::new();
+    let mut has_image = false;
 
     for p in &m.parts {
         match p {
@@ -2450,41 +2458,66 @@ pub(super) fn convert_message(
                 super::record_reasoning_block("skipped");
                 super::record_reasoning_skip();
             }
-            MessagePart::Image { .. } => {}
+            MessagePart::Image { .. } => has_image = true,
         }
     }
 
     let has_tool_content = !(tool_calls.is_empty() && tool_results.is_empty());
+    let content_blocks: Vec<Value> = if has_image {
+        m.parts.iter().filter_map(content_block).collect()
+    } else {
+        text_parts
+            .iter()
+            .map(|t| serde_json::json!({ "type": "text", "text": t }))
+            .collect()
+    };
 
-    if !has_tool_content && text_parts.len() == 1 && !thinking_blocks.is_empty() {
+    if !has_tool_content && !has_image && text_parts.len() == 1 && !thinking_blocks.is_empty() {
         let text = text_parts.first().copied().unwrap_or_default();
         let mut blocks = thinking_blocks;
         blocks.push(serde_json::json!({ "type": "text", "text": text }));
         serde_json::json!({ "role": role, "content": blocks })
-    } else if !has_tool_content && text_parts.len() == 1 {
+    } else if !has_tool_content && !has_image && text_parts.len() == 1 {
         // Single text — Anthropic allows plain string content.
         let text = text_parts.first().copied().unwrap_or_default();
         serde_json::json!({ "role": role, "content": text })
     } else if !has_tool_content {
-        // Multiple text parts — array of text blocks.
+        // Multiple parts — array of text and image blocks.
         let mut blocks = thinking_blocks;
-        blocks.extend(
-            text_parts
-                .iter()
-                .map(|t| serde_json::json!({ "type": "text", "text": t })),
-        );
+        blocks.extend(content_blocks);
         serde_json::json!({ "role": role, "content": blocks })
     } else {
-        // Mixed content — combine text + tool blocks in a single array.
         let mut blocks = thinking_blocks;
-        if !text_parts.is_empty() {
+        blocks.extend(tool_results);
+        if has_image {
+            blocks.extend(content_blocks);
+        } else if !text_parts.is_empty() {
             let text = text_parts.join("");
             blocks.push(serde_json::json!({ "type": "text", "text": text }));
         }
         blocks.extend(tool_calls);
-        blocks.extend(tool_results);
 
         serde_json::json!({ "role": role, "content": blocks })
+    }
+}
+
+/// One text or image part as an Anthropic content block.
+///
+/// The image is a base64 `source` under its media type — the only form the
+/// Messages API reads from a request body — and text is the `text` block it
+/// always was; any other part is not content and answers `None`.
+fn content_block(p: &MessagePart) -> Option<Value> {
+    match p {
+        MessagePart::Text { text } => Some(serde_json::json!({ "type": "text", "text": text })),
+        MessagePart::Image { source } => Some(serde_json::json!({
+            "type": "image",
+            "source": {
+                "type": source.encoding,
+                "media_type": source.media_type,
+                "data": source.data,
+            },
+        })),
+        _ => None,
     }
 }
 
@@ -4327,6 +4360,52 @@ mod tests {
         assert_eq!(content[0]["id"], "call_1");
         assert_eq!(content[0]["name"], "echo");
         assert_eq!(content[0]["input"]["msg"], "hi");
+    }
+
+    #[test]
+    fn convert_message_puts_tool_results_ahead_of_text_and_images() {
+        let message = Message::new(
+            Role::User,
+            vec![
+                MessagePart::text("the chart"),
+                MessagePart::Image {
+                    source: crate::message::ImageSource::new_base64("image/png", "iVBORw0KGgo="),
+                },
+                MessagePart::tool_result(
+                    "call_1",
+                    "echo",
+                    ToolContent::from_string("18 degrees"),
+                    false,
+                ),
+            ],
+        );
+        let json = convert_message(&message, false, None);
+        let blocks = json["content"].as_array().expect("an array of blocks");
+        let types: Vec<&str> = blocks
+            .iter()
+            .map(|b| b["type"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            types,
+            vec!["tool_result", "text", "image"],
+            "a tool result leads, then text and image in part order"
+        );
+        assert_eq!(blocks[0]["tool_use_id"], "call_1");
+        assert_eq!(blocks[2]["source"]["media_type"], "image/png");
+    }
+
+    #[test]
+    fn convert_message_keeps_an_image_only_user_message() {
+        let message = Message::new(
+            Role::User,
+            vec![MessagePart::Image {
+                source: crate::message::ImageSource::new_base64("image/png", "iVBORw0KGgo="),
+            }],
+        );
+        let json = convert_message(&message, false, None);
+        let blocks = json["content"].as_array().expect("an array of blocks");
+        assert_eq!(blocks.len(), 1, "the image alone, nothing dropped");
+        assert_eq!(blocks[0]["type"], "image");
     }
 
     #[test]

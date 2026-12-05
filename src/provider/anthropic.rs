@@ -2488,6 +2488,7 @@ pub(super) fn convert_message(
         serde_json::json!({ "role": role, "content": blocks })
     } else {
         let mut blocks = thinking_blocks;
+        blocks.extend(tool_results);
         if has_image {
             blocks.extend(content_blocks);
         } else if !text_parts.is_empty() {
@@ -2495,7 +2496,6 @@ pub(super) fn convert_message(
             blocks.push(serde_json::json!({ "type": "text", "text": text }));
         }
         blocks.extend(tool_calls);
-        blocks.extend(tool_results);
 
         serde_json::json!({ "role": role, "content": blocks })
     }
@@ -4360,6 +4360,52 @@ mod tests {
         assert_eq!(content[0]["id"], "call_1");
         assert_eq!(content[0]["name"], "echo");
         assert_eq!(content[0]["input"]["msg"], "hi");
+    }
+
+    #[test]
+    fn convert_message_puts_tool_results_ahead_of_text_and_images() {
+        let message = Message::new(
+            Role::User,
+            vec![
+                MessagePart::text("the chart"),
+                MessagePart::Image {
+                    source: crate::message::ImageSource::new_base64("image/png", "iVBORw0KGgo="),
+                },
+                MessagePart::tool_result(
+                    "call_1",
+                    "echo",
+                    ToolContent::from_string("18 degrees"),
+                    false,
+                ),
+            ],
+        );
+        let json = convert_message(&message, false, None);
+        let blocks = json["content"].as_array().expect("an array of blocks");
+        let types: Vec<&str> = blocks
+            .iter()
+            .map(|b| b["type"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            types,
+            vec!["tool_result", "text", "image"],
+            "a tool result leads, then text and image in part order"
+        );
+        assert_eq!(blocks[0]["tool_use_id"], "call_1");
+        assert_eq!(blocks[2]["source"]["media_type"], "image/png");
+    }
+
+    #[test]
+    fn convert_message_keeps_an_image_only_user_message() {
+        let message = Message::new(
+            Role::User,
+            vec![MessagePart::Image {
+                source: crate::message::ImageSource::new_base64("image/png", "iVBORw0KGgo="),
+            }],
+        );
+        let json = convert_message(&message, false, None);
+        let blocks = json["content"].as_array().expect("an array of blocks");
+        assert_eq!(blocks.len(), 1, "the image alone, nothing dropped");
+        assert_eq!(blocks[0]["type"], "image");
     }
 
     #[test]

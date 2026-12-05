@@ -1135,6 +1135,9 @@ impl ApiClient for OpenAiClient {
         &self,
         request: &crate::api::StreamRequest,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamEvent, ApiError>> + Send + 'static>> {
+        if let Err(error) = super::refuse_images_outside_user(&request.messages, "openai") {
+            return Box::pin(futures::stream::once(async move { Err(error) }));
+        }
         let system = request.system.clone();
         let tools = request.tools.clone();
         let model = crate::error::recover_guard(self.model.lock()).clone();
@@ -1216,6 +1219,9 @@ impl ApiClient for OpenAiClient {
         request: &crate::api::StreamRequest,
     ) -> Pin<Box<dyn Future<Output = Result<crate::api::NonStreamingResponse, ApiError>> + Send + '_>>
     {
+        if let Err(error) = super::refuse_images_outside_user(&request.messages, "openai") {
+            return Box::pin(async move { Err(error) });
+        }
         let system = request.system.clone();
         let tools = request.tools.clone();
         let model = crate::error::recover_guard(self.model.lock()).clone();
@@ -1264,6 +1270,9 @@ impl ApiClient for OpenAiClient {
         request: &crate::api::StreamRequest,
         options: crate::structured::RequestOptions,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamEvent, ApiError>> + Send + 'static>> {
+        if let Err(error) = super::refuse_images_outside_user(&request.messages, "openai") {
+            return Box::pin(futures::stream::once(async move { Err(error) }));
+        }
         let system = request.system.clone();
         let tools = request.tools.clone();
         let model = options
@@ -1350,6 +1359,9 @@ impl ApiClient for OpenAiClient {
         options: crate::structured::RequestOptions,
     ) -> Pin<Box<dyn Future<Output = Result<crate::api::NonStreamingResponse, ApiError>> + Send + '_>>
     {
+        if let Err(error) = super::refuse_images_outside_user(&request.messages, "openai") {
+            return Box::pin(async move { Err(error) });
+        }
         let system = request.system.clone();
         let tools = request.tools.clone();
         let model = options
@@ -2154,8 +2166,10 @@ fn reasoning_effort_label(effort: crate::structured::ThinkingEffort) -> &'static
 /// message has no error field; the output text itself conveys failures
 /// (Anthropic's wire format is the one that carries an explicit flag).
 /// Thinking parts ride only when `replay_reasoning` is set, joined in
-/// part order into the assistant's `reasoning_content`; image parts are
-/// skipped, as this wire carries no images in conversation history.
+/// part order into the assistant's `reasoning_content`; an image part rides
+/// in a user message as an `image_url` data URL, in part order beside the
+/// text ([`user_content`]) — one anywhere else is refused before the body
+/// is built.
 fn convert_message(m: &Message, replay_reasoning: bool) -> Vec<Value> {
     let role = match m.role {
         Role::User => "user",
@@ -2166,6 +2180,7 @@ fn convert_message(m: &Message, replay_reasoning: bool) -> Vec<Value> {
     let mut tool_calls: Vec<Value> = Vec::new();
     let mut tool_results: Vec<Value> = Vec::new();
     let mut reasoning_parts: Vec<String> = Vec::new();
+    let mut has_image = false;
 
     for p in &m.parts {
         match p {
@@ -2199,7 +2214,7 @@ fn convert_message(m: &Message, replay_reasoning: bool) -> Vec<Value> {
                 super::record_reasoning_block("skipped");
                 super::record_reasoning_skip();
             }
-            MessagePart::Image { .. } => {}
+            MessagePart::Image { .. } => has_image = true,
         }
     }
 
@@ -2215,10 +2230,10 @@ fn convert_message(m: &Message, replay_reasoning: bool) -> Vec<Value> {
         }
         vec![message]
     } else if !tool_results.is_empty() {
-        if !text_parts.is_empty() {
+        if !text_parts.is_empty() || has_image {
             tool_results.push(serde_json::json!({
                 "role": "user",
-                "content": text_parts.join(""),
+                "content": user_content(m, &text_parts.join(""), has_image),
             }));
         }
         if let Some(reasoning) = reasoning.as_deref() {
@@ -2229,7 +2244,10 @@ fn convert_message(m: &Message, replay_reasoning: bool) -> Vec<Value> {
         }
         tool_results
     } else {
-        let mut message = serde_json::json!({ "role": role, "content": text_parts.join("") });
+        let mut message = serde_json::json!({
+            "role": role,
+            "content": user_content(m, &text_parts.join(""), has_image),
+        });
         if let (Some(reasoning), Some(obj)) = (reasoning.as_deref(), message.as_object_mut()) {
             obj.insert(
                 "reasoning_content".to_string(),
@@ -2238,6 +2256,32 @@ fn convert_message(m: &Message, replay_reasoning: bool) -> Vec<Value> {
         }
         vec![message]
     }
+}
+
+/// The `content` of a user message: the joined text, or — when an image
+/// rides along — the text and image parts in part order.
+///
+/// Chat Completions carries an image as an `image_url` whose URL is a data
+/// URL of the base64 bytes under their media type, so a message with one
+/// switches from the plain string to the parts array; every message
+/// without an image keeps the string it always serialized to.
+fn user_content(m: &Message, text: &str, has_image: bool) -> Value {
+    if !has_image {
+        return Value::String(text.to_string());
+    }
+    let parts: Vec<Value> = m
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            MessagePart::Text { text } => Some(serde_json::json!({ "type": "text", "text": text })),
+            MessagePart::Image { source } => Some(serde_json::json!({
+                "type": "image_url",
+                "image_url": { "url": format!("data:{};{},{}", source.media_type, source.encoding, source.data) },
+            })),
+            _ => None,
+        })
+        .collect();
+    Value::Array(parts)
 }
 
 /// Build an assistant message JSON object that includes `tool_calls`.

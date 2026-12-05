@@ -1377,3 +1377,165 @@ async fn gemini_constrained_wire_omits_tools() {
         "the gemini body carries no tools array at all under a format"
     );
 }
+
+/// The 1×1 transparent PNG every image scenario pins, as base64.
+///
+/// Small enough to read in a golden and unambiguous in its media type, so
+/// the three wires' image shapes are compared on identical bytes.
+const ONE_PIXEL_PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+/// A request whose user message carries a line of text, the one-pixel PNG,
+/// and a second line of text.
+///
+/// The image sits between two text parts on purpose: a golden over this
+/// request pins not only the image's wire shape but its place in part
+/// order beside the text, on every wire.
+fn image_request() -> StreamRequest {
+    StreamRequest::new(vec![loopctl::message::Message::new(
+        loopctl::message::Role::User,
+        vec![
+            loopctl::message::MessagePart::text("What is in this picture?"),
+            loopctl::message::MessagePart::Image {
+                source: loopctl::message::ImageSource::new_base64("image/png", ONE_PIXEL_PNG),
+            },
+            loopctl::message::MessagePart::text("Answer in one word."),
+        ],
+    )])
+}
+
+/// A request whose assistant message carries an image.
+///
+/// Providers reject one there, so every wire refuses it before the body is
+/// built rather than dropping it as they used to.
+fn assistant_image_request() -> StreamRequest {
+    StreamRequest::new(vec![loopctl::message::Message::new(
+        loopctl::message::Role::Assistant,
+        vec![
+            loopctl::message::MessagePart::text("Here is the chart I meant."),
+            loopctl::message::MessagePart::Image {
+                source: loopctl::message::ImageSource::new_base64("image/png", ONE_PIXEL_PNG),
+            },
+        ],
+    )])
+}
+
+/// Both entry points of one wire refuse an image in an assistant message
+/// with a configuration error naming the wire, before any request leaves.
+///
+/// The base URL points at a closed port on purpose: a wire that let the
+/// image through would answer with a transport error instead, which is not
+/// the configuration error this asserts, so a regressed refusal fails here
+/// rather than passing on a different error.
+async fn assert_assistant_image_is_refused<C: ApiClient>(
+    wire: &str,
+    build_client: impl FnOnce(&str) -> C,
+) {
+    let client = build_client("http://127.0.0.1:9");
+    let mut stream = client.stream_messages(&assistant_image_request());
+    let first = stream
+        .next()
+        .await
+        .expect("a refusal is the stream's first item");
+    let error = first.expect_err("the stream yields the refusal");
+    assert!(
+        matches!(&error, ApiError::Config(message) if message.contains(wire)),
+        "{wire}: an image in an assistant message is a configuration error naming the wire, got {error:?}"
+    );
+    let error = client
+        .create_message(&assistant_image_request())
+        .await
+        .expect_err("the non-streaming path refuses it too");
+    assert!(
+        matches!(&error, ApiError::Config(message) if message.contains(wire)),
+        "{wire}: the non-streaming path names the wire too, got {error:?}"
+    );
+}
+
+#[tokio::test]
+#[cfg(feature = "openai")]
+async fn test_openai_request_carries_image_url_data_urls() {
+    golden_wire_body_with_request(
+        "openai_wire_image",
+        |base| {
+            loopctl::provider::OpenAiClient::builder()
+                .with_api_key("golden-key")
+                .with_base_url(format!("{base}/v1"))
+                .with_model("golden-model")
+                .build()
+                .expect("the openai client builds")
+        },
+        image_request(),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[cfg(feature = "anthropic")]
+async fn test_anthropic_request_carries_image_blocks() {
+    golden_wire_body_with_request(
+        "anthropic_wire_image",
+        |base| {
+            loopctl::provider::AnthropicClient::builder()
+                .with_api_key("golden-key")
+                .with_base_url(base.to_string())
+                .with_model("golden-model")
+                .build()
+                .expect("the anthropic client builds")
+        },
+        image_request(),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[cfg(feature = "gemini")]
+async fn test_gemini_request_carries_inline_data_for_images() {
+    golden_wire_body_with_request(
+        "gemini_wire_image",
+        |base| {
+            loopctl::provider::GeminiClient::builder()
+                .with_api_key("golden-key")
+                .with_base_url(format!("{base}/v1beta"))
+                .with_model("golden-model")
+                .build()
+                .expect("the gemini client builds")
+        },
+        image_request(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_assistant_image_part_is_refused() {
+    #[cfg(feature = "openai")]
+    assert_assistant_image_is_refused("openai", |base| {
+        loopctl::provider::OpenAiClient::builder()
+            .with_api_key("refusal-key")
+            .with_base_url(format!("{base}/v1"))
+            .with_model("refusal-model")
+            .build()
+            .expect("the openai client builds")
+    })
+    .await;
+    #[cfg(feature = "anthropic")]
+    assert_assistant_image_is_refused("anthropic", |base| {
+        loopctl::provider::AnthropicClient::builder()
+            .with_api_key("refusal-key")
+            .with_base_url(base.to_string())
+            .with_model("refusal-model")
+            .build()
+            .expect("the anthropic client builds")
+    })
+    .await;
+    #[cfg(feature = "gemini")]
+    assert_assistant_image_is_refused("gemini", |base| {
+        loopctl::provider::GeminiClient::builder()
+            .with_api_key("refusal-key")
+            .with_base_url(format!("{base}/v1beta"))
+            .with_model("refusal-model")
+            .build()
+            .expect("the gemini client builds")
+    })
+    .await;
+}

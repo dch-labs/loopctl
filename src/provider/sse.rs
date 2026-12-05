@@ -76,6 +76,7 @@ pub(super) struct SseReader {
     /// lines stay in place until the next frame's first line arrives, and
     /// this flag is what tells that line to clear the accumulator first.
     /// Reading a frame does not clear the flag; only a non-blank line does.
+    #[cfg_attr(not(feature = "wire-tap"), allow(dead_code))]
     pub(super) frame_done: bool,
 
     /// Whether a line of the frame in progress was refused by the bound,
@@ -85,6 +86,7 @@ pub(super) struct SseReader {
     /// when a new frame's first line arrives, so what
     /// [`take_frame`](Self::take_frame) hands back is the prefix that fit,
     /// whole lines only — never a frame's head joined to a later line.
+    #[cfg_attr(not(feature = "wire-tap"), allow(dead_code))]
     pub(super) frame_truncated: bool,
 }
 

@@ -62,6 +62,7 @@ pub mod layer;
 pub mod mapping;
 pub mod metrics;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -71,6 +72,8 @@ use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
+#[cfg(feature = "grpc")]
+use tonic::metadata::{AsciiMetadataKey, MetadataMap, MetadataValue};
 use tracing_subscriber::Registry;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::filter::Targets;
@@ -184,6 +187,20 @@ pub struct OtelConfig {
     /// an empty one. It is the source for `SpanAttributes`-mode stamping
     /// as well as for [`export_metrics`].
     pub registry: Option<Arc<MetricsRegistry>>,
+
+    /// Headers sent on every export request, as `(name, value)` pairs.
+    ///
+    /// A collector behind authentication takes them — an `Authorization`
+    /// token, a tenant key — and the values are the host's to resolve and
+    /// never logged: the [`Debug`](std::fmt::Debug) listing prints the
+    /// names alone. Over HTTP they join the `SDK`'s own request headers on
+    /// the traces and the metrics request alike; over gRPC they ride as
+    /// metadata, where a name or a value outside tonic's syntax fails the
+    /// install rather than being sent wrong; both transports read names
+    /// without case, and a name given twice keeps its last value on either,
+    /// the way the `SDK`'s own header map folds duplicates. Empty by default,
+    /// which sends exactly what was sent before this field existed.
+    pub headers: Vec<(String, String)>,
 }
 
 impl Default for OtelConfig {
@@ -196,6 +213,7 @@ impl Default for OtelConfig {
             metrics: None,
             observer: None,
             registry: None,
+            headers: Vec::new(),
         }
     }
 }
@@ -215,6 +233,14 @@ impl std::fmt::Debug for OtelConfig {
             .field(
                 "registry",
                 &self.registry.as_ref().map(|_| "MetricsRegistry"),
+            )
+            .field(
+                "headers",
+                &self
+                    .headers
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
             )
             .finish()
     }
@@ -317,10 +343,12 @@ pub enum OtelInstallError {
 
     /// The `OTLP` exporter could not be constructed.
     ///
-    /// A malformed endpoint, or gRPC requested without the crate's
-    /// `grpc` feature — refused rather than quietly downgraded to HTTP,
-    /// because a fallback would send metrics somewhere the host never
-    /// configured. The payload carries the SDK's own reason.
+    /// A malformed endpoint; gRPC requested without the crate's `grpc`
+    /// feature — refused rather than quietly downgraded to HTTP, because a
+    /// fallback would send metrics somewhere the host never configured; or,
+    /// over gRPC, a configured header whose name or value tonic's metadata
+    /// cannot carry. The first two carry the SDK's own reason, the last
+    /// names the header.
     #[error("OTLP exporter construction failed: {0}")]
     Exporter(String),
 
@@ -601,17 +629,23 @@ fn build_providers(
 /// # Errors
 ///
 /// [`OtelInstallError::Exporter`] when the OTLP builder rejects the
-/// endpoint or the `grpc` feature is missing while requested.
+/// endpoint, a configured header is not valid gRPC metadata, or the
+/// `grpc` feature is missing while requested.
 fn build_span_exporter(
     config: &OtelConfig,
 ) -> Result<opentelemetry_otlp::SpanExporter, OtelInstallError> {
-    use opentelemetry_otlp::WithExportConfig as _;
+    use opentelemetry_otlp::{WithExportConfig as _, WithHttpConfig as _};
     #[cfg(feature = "grpc")]
     if config.use_grpc {
-        return opentelemetry_otlp::SpanExporter::builder()
+        use opentelemetry_otlp::WithTonicConfig as _;
+        let builder = opentelemetry_otlp::SpanExporter::builder()
             .with_tonic()
-            // gRPC carries its service path in the protocol: verbatim.
-            .with_endpoint(config.endpoint.clone())
+            .with_endpoint(config.endpoint.clone());
+        let builder = match exporter_metadata(config)? {
+            Some(metadata) => builder.with_metadata(metadata),
+            None => builder,
+        };
+        return builder
             .build()
             .map_err(|err| OtelInstallError::Exporter(err.to_string()));
     }
@@ -620,10 +654,15 @@ fn build_span_exporter(
             "gRPC transport requires the `grpc` feature".to_string(),
         ));
     }
-    opentelemetry_otlp::SpanExporter::builder()
+    let builder = opentelemetry_otlp::SpanExporter::builder()
         .with_http()
         .with_endpoint(traces_endpoint(&config.endpoint))
-        .with_timeout(Duration::from_secs(10))
+        .with_timeout(Duration::from_secs(10));
+    let builder = match exporter_headers(config) {
+        Some(headers) => builder.with_headers(headers),
+        None => builder,
+    };
+    builder
         .build()
         .map_err(|err| OtelInstallError::Exporter(err.to_string()))
 }
@@ -640,17 +679,24 @@ fn build_span_exporter(
 /// # Errors
 ///
 /// [`OtelInstallError::Exporter`] when the OTLP builder rejects the
-/// endpoint or the `grpc` feature is missing while requested.
+/// endpoint, a configured header is not valid gRPC metadata, or the
+/// `grpc` feature is missing while requested.
 fn build_metric_exporter(
     config: &OtelConfig,
 ) -> Result<opentelemetry_otlp::MetricExporter, OtelInstallError> {
-    use opentelemetry_otlp::WithExportConfig as _;
+    use opentelemetry_otlp::{WithExportConfig as _, WithHttpConfig as _};
     #[cfg(feature = "grpc")]
     if config.use_grpc {
-        return opentelemetry_otlp::MetricExporter::builder()
+        use opentelemetry_otlp::WithTonicConfig as _;
+        let builder = opentelemetry_otlp::MetricExporter::builder()
             .with_tonic()
             .with_endpoint(config.endpoint.clone())
-            .with_timeout(Duration::from_secs(10))
+            .with_timeout(Duration::from_secs(10));
+        let builder = match exporter_metadata(config)? {
+            Some(metadata) => builder.with_metadata(metadata),
+            None => builder,
+        };
+        return builder
             .build()
             .map_err(|err| OtelInstallError::Exporter(err.to_string()));
     }
@@ -659,12 +705,53 @@ fn build_metric_exporter(
             "gRPC transport requires the `grpc` feature".to_string(),
         ));
     }
-    opentelemetry_otlp::MetricExporter::builder()
+    let builder = opentelemetry_otlp::MetricExporter::builder()
         .with_http()
         .with_endpoint(metrics_endpoint(&config.endpoint))
-        .with_timeout(Duration::from_secs(10))
+        .with_timeout(Duration::from_secs(10));
+    let builder = match exporter_headers(config) {
+        Some(headers) => builder.with_headers(headers),
+        None => builder,
+    };
+    builder
         .build()
         .map_err(|err| OtelInstallError::Exporter(err.to_string()))
+}
+
+/// The configured headers as the `OTLP`/HTTP builders take them.
+///
+/// `None` for an empty list leaves the builder untouched, so the `SDK`'s
+/// own request headers stand exactly as they did before the field existed;
+/// a `Some` is merged into those defaults by the builder.
+fn exporter_headers(config: &OtelConfig) -> Option<HashMap<String, String>> {
+    (!config.headers.is_empty()).then(|| config.headers.iter().cloned().collect())
+}
+
+/// The configured headers as gRPC metadata — the tonic twin of
+/// [`exporter_headers`].
+///
+/// # Errors
+///
+/// [`OtelInstallError::Exporter`] for a name or a value outside tonic's
+/// metadata syntax, refused at install rather than sent wrong.
+#[cfg(feature = "grpc")]
+fn exporter_metadata(config: &OtelConfig) -> Result<Option<MetadataMap>, OtelInstallError> {
+    if config.headers.is_empty() {
+        return Ok(None);
+    }
+    let mut metadata = MetadataMap::new();
+    for (name, value) in &config.headers {
+        let key: AsciiMetadataKey = name.parse().map_err(|err| {
+            OtelInstallError::Exporter(format!("header {name:?} is not valid gRPC metadata: {err}"))
+        })?;
+        let value = MetadataValue::try_from(value.as_str()).map_err(|err| {
+            OtelInstallError::Exporter(format!(
+                "header {name:?} has a value gRPC cannot carry: {err}"
+            ))
+        })?;
+        metadata.insert(key, value);
+    }
+    Ok(Some(metadata))
 }
 
 /// The close-time stamp sources, when configured.
@@ -738,6 +825,181 @@ mod tests {
 
         let bare = stamper_for(&OtelConfig::default());
         assert!(bare.is_none(), "nothing to stamp, no stamper");
+    }
+
+    #[test]
+    fn headers_default_to_empty_and_never_print_their_values() {
+        assert!(
+            OtelConfig::default().headers.is_empty(),
+            "an existing program's requests stay exactly as they were"
+        );
+        let config = OtelConfig {
+            headers: vec![
+                (
+                    "authorization".to_string(),
+                    "Bearer collector-token".to_string(),
+                ),
+                ("x-tenant".to_string(), "acme".to_string()),
+            ],
+            ..OtelConfig::default()
+        };
+        let printed = format!("{config:?}");
+        assert!(
+            printed.contains("authorization") && printed.contains("x-tenant"),
+            "the names print: {printed}"
+        );
+        assert!(
+            !printed.contains("collector-token") && !printed.contains("acme"),
+            "the values never print: {printed}"
+        );
+        let headers = exporter_headers(&config).expect("a configured list reaches the builder");
+        assert_eq!(
+            headers.get("authorization").map(String::as_str),
+            Some("Bearer collector-token"),
+            "every pair travels, by name and value"
+        );
+        assert!(
+            exporter_headers(&OtelConfig::default()).is_none(),
+            "no headers, no builder call — the SDK's own headers stand"
+        );
+        let twice = OtelConfig {
+            headers: vec![
+                ("x-tenant".to_string(), "first".to_string()),
+                ("x-tenant".to_string(), "second".to_string()),
+            ],
+            ..OtelConfig::default()
+        };
+        let headers = exporter_headers(&twice).expect("a configured list reaches the builder");
+        assert_eq!(headers.len(), 1, "a name travels once: {headers:?}");
+        assert_eq!(
+            headers.get("x-tenant").map(String::as_str),
+            Some("second"),
+            "a name given twice keeps its last value, as the SDK's header map folds duplicates"
+        );
+    }
+
+    #[test]
+    fn both_http_exporters_build_with_headers_configured() {
+        let config = OtelConfig {
+            headers: vec![("authorization".to_string(), "Bearer t".to_string())],
+            metrics: Some(OtelMetricsMode::Pipeline),
+            ..OtelConfig::default()
+        };
+        assert!(
+            build_span_exporter(&config).is_ok(),
+            "the span exporter takes the configured headers and builds"
+        );
+        assert!(
+            build_metric_exporter(&config).is_ok(),
+            "so does the metric exporter"
+        );
+        assert!(
+            build_providers(&config).is_ok(),
+            "and the pair together, through the path install builds"
+        );
+    }
+
+    #[cfg(feature = "grpc")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_grpc_exporters_build_with_headers_configured() {
+        // The tonic exporter connects lazily through hyper's tokio executor, so
+        // building it needs a runtime the way a host's install has one.
+        let config = OtelConfig {
+            use_grpc: true,
+            endpoint: "http://127.0.0.1:4317".to_string(),
+            headers: vec![("authorization".to_string(), "Bearer t".to_string())],
+            ..OtelConfig::default()
+        };
+        assert!(
+            build_span_exporter(&config).is_ok(),
+            "the tonic span exporter takes the configured metadata and builds"
+        );
+        assert!(
+            build_metric_exporter(&config).is_ok(),
+            "so does the tonic metric exporter"
+        );
+    }
+
+    #[cfg(feature = "grpc")]
+    #[test]
+    fn grpc_metadata_carries_the_pairs_and_refuses_an_invalid_name() {
+        let config = OtelConfig {
+            headers: vec![("authorization".to_string(), "Bearer t".to_string())],
+            ..OtelConfig::default()
+        };
+        let metadata = exporter_metadata(&config)
+            .expect("a valid pair builds")
+            .expect("a non-empty list");
+        assert_eq!(
+            metadata
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer t"),
+            "the pair rides as metadata, by name and value"
+        );
+        assert!(
+            exporter_metadata(&OtelConfig::default())
+                .expect("an empty list is fine")
+                .is_none(),
+            "no headers, no metadata call — the builder's defaults stand"
+        );
+        let folded = OtelConfig {
+            headers: vec![("Authorization".to_string(), "Bearer t".to_string())],
+            ..OtelConfig::default()
+        };
+        let metadata = exporter_metadata(&folded)
+            .expect("a name is read without case, as HTTP reads it")
+            .expect("a non-empty list");
+        assert_eq!(
+            metadata
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer t"),
+            "an uppercase name folds, the way the HTTP transport reads it"
+        );
+        let invalid = OtelConfig {
+            headers: vec![("x tenant".to_string(), "acme".to_string())],
+            ..OtelConfig::default()
+        };
+        let refused = exporter_metadata(&invalid)
+            .expect_err("a space is outside the metadata key syntax")
+            .to_string();
+        assert!(
+            refused.contains("x tenant"),
+            "the refusal names the pair: {refused}"
+        );
+        let control = OtelConfig {
+            headers: vec![("x-tenant".to_string(), "acme\nsecret".to_string())],
+            ..OtelConfig::default()
+        };
+        let refused = exporter_metadata(&control)
+            .expect_err("a control character is outside the metadata value syntax")
+            .to_string();
+        assert!(
+            refused.contains("x-tenant") && refused.contains("cannot carry"),
+            "the refusal names the header and the cause: {refused}"
+        );
+        assert!(
+            !refused.contains("secret"),
+            "the refusal never echoes the value: {refused}"
+        );
+        let twice = OtelConfig {
+            headers: vec![
+                ("x-tenant".to_string(), "first".to_string()),
+                ("x-tenant".to_string(), "second".to_string()),
+            ],
+            ..OtelConfig::default()
+        };
+        let metadata = exporter_metadata(&twice)
+            .expect("valid pairs build")
+            .expect("a non-empty list");
+        assert_eq!(
+            metadata
+                .get("x-tenant")
+                .and_then(|value| value.to_str().ok()),
+            Some("second"),
+            "a name given twice keeps its last value, as the HTTP map does"
+        );
     }
 
     #[test]

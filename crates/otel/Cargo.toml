@@ -15,6 +15,7 @@ loopctl = { path = "../..", version = "=0.7.0", default-features = false, featur
 opentelemetry = "0.33.1"
 opentelemetry_sdk = { version = "0.33.1", features = ["rt-tokio", "metrics"] }
 opentelemetry-otlp = { version = "0.33.1", features = ["trace", "metrics", "http-proto"] }
+tonic = { version = "0.14.9", default-features = false, optional = true }
 tracing-opentelemetry = "0.34"
 tracing = "0.1.43"
 tracing-subscriber = { version = "0.3.22", default-features = false, features = ["registry", "std"] }
@@ -29,7 +30,7 @@ tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
 
 [features]
 default = []
-grpc = ["opentelemetry-otlp/grpc-tonic"]
+grpc = ["opentelemetry-otlp/grpc-tonic", "dep:tonic"]
 
 [lints]
 workspace = true

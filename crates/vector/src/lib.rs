@@ -446,4 +446,18 @@ mod tests {
             "removing a foreign id decrements once; a repeated remove of the absent id is a no-op"
         );
     }
+
+    #[test]
+    fn the_docs_rs_build_enables_every_backend() {
+        let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+            .expect("the crate manifest reads");
+        let docs_rs = manifest
+            .split("[package.metadata.docs.rs]")
+            .nth(1)
+            .expect("the manifest configures docs.rs, which otherwise builds the empty default");
+        assert!(
+            docs_rs.contains("all-features = true"),
+            "docs.rs must build the feature-gated backend modules: {docs_rs}"
+        );
+    }
 }

@@ -33,6 +33,7 @@
 //! ## API Layer
 //!
 //! - **[`api`]** — LLM API client trait ([`ApiClient`](api::ApiClient)) and error types.
+//! - **[`transport`]** — The HTTP seam a provider client sends through ([`HttpTransport`](transport::HttpTransport)) and the data it exchanges: [`TransportRequest`](transport::TransportRequest) and [`TransportResponse`](transport::TransportResponse).
 //!
 //! ## Runtime & Capabilities
 //!
@@ -193,3 +194,4 @@ pub mod structured;
 pub mod testing;
 pub mod tool;
 pub mod tracing_spans;
+pub mod transport;

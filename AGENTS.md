@@ -285,9 +285,9 @@ that file is the list.
 Keep a Changelog; an `[Unreleased]` section always exists at the top.
 Every public-API PR updates it; breaks carry a migration note. **An
 entry states changes between versions and nothing else**: what was
-added/changed/fixed/removed, migrations, API names, wire shapes, pinning
-test names — never task ids, roadmap tags, review-round provenance, or
-process narrative. Enforced by the source-hygiene ratchet
+added/changed/fixed/removed, security advisories, migrations, API names, wire
+shapes, pinning test names — never task ids, roadmap tags, review-round
+provenance, or process narrative. Enforced by the source-hygiene ratchet
 (`tests/source_hygiene.rs`), which fails the build on planning metadata
 inside `CHANGELOG.md`. Development history belongs to the commit log.
 

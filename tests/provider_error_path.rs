@@ -577,10 +577,12 @@ mod contracts {
             use tokio::io::AsyncWriteExt;
             let (mut sock, _) = listener.accept().await.unwrap();
             read_request(&mut sock).await;
-            let rejected = concat!(
-                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 20\r\n",
-                "retry-after: 0\r\nConnection: close\r\n\r\n",
-                "{\"error\":\"slow down\"}"
+            let body = r#"{"error":"slow down"}"#;
+            let rejected = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\n\
+                 retry-after: 0\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
             );
             sock.write_all(rejected.as_bytes()).await.unwrap();
             sock.flush().await.unwrap();

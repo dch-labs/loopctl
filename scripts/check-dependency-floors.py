@@ -8,6 +8,8 @@ against a fresh lockfile with ``cargo check --workspace --all-features``. A
 floor that no longer compiles fails here, nightly, instead of downstream for
 a user whose resolve landed on it. Raising a floor is a manifest change with
 a changelog entry; this script only proves what the manifest already claims.
+Dependencies under a per-target table — ``[target.'cfg(unix)'.dependencies]``
+or a triple — are read and rewritten like any other direct dependency.
 
 Usage::
 
@@ -39,6 +41,7 @@ PACKAGE_FILES = ("build.rs", "rust-toolchain", "rust-toolchain.toml")
 IGNORED = shutil.ignore_patterns("target")
 TARGET_DIR = ROOT / "target" / "floors"
 SECTION_HEADER = re.compile(r"^\s*\[([^\]]+)\]\s*$")
+TARGET_HEADER = re.compile(r"^target\.(.+)\.(dependencies|dev-dependencies|build-dependencies)$")
 BARE_REQUIREMENT = re.compile(r'^(\s*)([A-Za-z0-9_-]+)\s*=\s*"([^"]+)"(.*)$', re.DOTALL)
 TABLE_OPENING = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*=\s*\{")
 INLINE_VERSION = re.compile(r'(\bversion\s*=\s*)"([^"]+)"')
@@ -85,17 +88,45 @@ def floor_of(requirement: str) -> str:
     return f"={major}.{minor}.{patch}" + (f"-{pre}" if pre else "")
 
 
+def canonical_table(header: str) -> str:
+    """Key a manifest table header the way ``direct_requirements`` reports it.
+
+    A per-target header keeps its target with the quoting a manifest writes
+    it with removed, so ``[target.'cfg(unix)'.dependencies]`` and the parsed
+    ``target`` → ``cfg(unix)`` → ``dependencies`` path meet on one key.
+    """
+    match = TARGET_HEADER.match(header)
+    if match is None:
+        return header
+    target = match.group(1).strip()
+    if len(target) >= 2 and target[0] == target[-1] and target[0] in "'\"":
+        target = target[1:-1]
+    return f"target.{target}.{match.group(2)}"
+
+
 def direct_requirements(manifest: Path, label: str) -> dict[tuple[str, str], str]:
-    """Map every registry-resolved direct dependency to its requirement."""
+    """Map every registry-resolved direct dependency to its requirement.
+
+    Keys are ``(canonical_table, name)``; a per-target dependency is keyed by
+    its canonical header, ``target.cfg(unix).dependencies``, so ``rewrite``
+    can find it from the manifest line alone.
+    """
     parsed = tomllib.loads(manifest.read_text())
-    for unsupported in ("patch", "target"):
-        if parsed.get(unsupported):
-            raise FloorError(f"{label}: a [{unsupported}] section is not supported")
+    if parsed.get("patch"):
+        raise FloorError(f"{label}: a [patch] section is not supported")
     if parsed.get("workspace", {}).get("dependencies"):
         raise FloorError(f"{label}: [workspace.dependencies] is not supported")
+    tables = {table: parsed.get(table, {}) for table in DEPENDENCY_TABLES}
+    for target, sections in parsed.get("target", {}).items():
+        for table, specs in sections.items():
+            if table not in DEPENDENCY_TABLES:
+                raise FloorError(
+                    f"{label}: [target.{target}.{table}] is not a dependency table"
+                )
+            tables[f"target.{target}.{table}"] = specs
     requirements: dict[tuple[str, str], str] = {}
-    for table in DEPENDENCY_TABLES:
-        for name, spec in parsed.get(table, {}).items():
+    for table, specs in tables.items():
+        for name, spec in specs.items():
             if isinstance(spec, dict):
                 if "path" not in spec and "version" in spec:
                     requirements[(table, name)] = str(spec["version"])
@@ -107,16 +138,17 @@ def direct_requirements(manifest: Path, label: str) -> dict[tuple[str, str], str
 def rewrite(manifest: Path, requirements: dict[tuple[str, str], str], label: str) -> list[str]:
     """Rewrite the manifest in place; return one report line per dependency."""
     report: list[str] = []
+    tables = {table for table, _ in requirements}
     section: str | None = None
     current: str | None = None
     output: list[str] = []
     for line in manifest.read_text().splitlines(keepends=True):
         header = SECTION_HEADER.match(line)
         if header:
-            section, current = header.group(1).strip(), None
+            section, current = canonical_table(header.group(1).strip()), None
             output.append(line)
             continue
-        if section not in DEPENDENCY_TABLES:
+        if section not in tables:
             output.append(line)
             continue
         bare = BARE_REQUIREMENT.match(line)

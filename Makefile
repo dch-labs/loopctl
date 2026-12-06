@@ -208,7 +208,7 @@ derive-consumer:
 vector-check:
 	cargo fmt --all --check --manifest-path crates/vector/Cargo.toml
 	cargo clippy --manifest-path crates/vector/Cargo.toml --all-targets -- -D warnings
-	cargo clippy --manifest-path crates/vector/Cargo.toml --no-default-features --all-targets -- -D warnings
+	cargo clippy --manifest-path crates/vector/Cargo.toml --no-default-features --features testing --all-targets -- -D warnings
 	cargo clippy --manifest-path crates/vector/Cargo.toml --no-default-features --features qdrant --all-targets -- -D warnings
 	cargo clippy --manifest-path crates/vector/Cargo.toml --no-default-features --features pgvector --all-targets -- -D warnings
 	cargo clippy --manifest-path crates/vector/Cargo.toml --all-targets --all-features -- -D warnings

@@ -12,12 +12,12 @@ PRs. -->
 ## Changelog
 
 <!-- Every reader-visible change, one line each, in the Keep a Changelog
-vocabulary: Added / Changed / Fixed / Removed — what differs for a reader
-of the version, not how it was built. "None" for tooling and tests. The
-lines land in CHANGELOG.md `[Unreleased]`, assembled by hand — no script
+vocabulary: Added / Changed / Fixed / Removed / Security — what differs for a
+reader of the version, not how it was built. "None" for tooling and tests.
+The lines land in CHANGELOG.md `[Unreleased]`, assembled by hand — no script
 writes the file. -->
 
-- <Added|Changed|Fixed|Removed> — <what differs for a reader of the version>
+- <Added|Changed|Fixed|Removed|Security> — <what differs for a reader of the version>
 
 ## Migration
 

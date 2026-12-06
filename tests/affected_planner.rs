@@ -300,8 +300,8 @@ fn the_pull_request_template_carries_the_changelog_and_migration_sections() {
         .count();
     assert_eq!(sections, 2, "both headings stand on their own line");
     assert!(
-        template.contains("Added|Changed|Fixed|Removed"),
-        "the changelog line names the Keep a Changelog vocabulary"
+        template.contains("Added|Changed|Fixed|Removed|Security"),
+        "the changelog line names every Keep a Changelog category the changelog uses"
     );
     assert!(
         exists("scripts/affected.sh") && exists("scripts/check-dependency-floors.py"),

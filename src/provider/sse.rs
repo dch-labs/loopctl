@@ -7,12 +7,10 @@
 //! (`next_data` / `next_event`) lives in each provider file as an
 //! `impl super::sse::SseReader` block.
 
-use std::pin::Pin;
-
-use futures::stream::{Stream, StreamExt};
-use reqwest::Response;
+use futures::StreamExt;
 
 use crate::api::error::ApiError;
+use crate::transport::{BodyStream, TransportResponse};
 
 /// Upper bound on the internal line buffer (`1 MiB`).
 ///
@@ -28,10 +26,10 @@ const SSE_MAX_BUFFER: usize = 1024 * 1024;
 /// corrupts multi-byte sequences split across chunks). Splits on `\n` in
 /// the byte buffer, then decodes only complete lines.
 pub(super) struct SseReader {
-    /// Underlying HTTP byte stream yielding raw `Bytes`.
+    /// The response body as the transport yields it: raw chunks.
     ///
     /// Pinned because it is polled as an async stream.
-    pub(super) bytes: Pin<Box<dyn Stream<Item = Result<bytes::Bytes, ApiError>> + Send>>,
+    pub(super) bytes: BodyStream,
 
     /// Byte accumulator for data that has not yet formed a complete line.
     ///
@@ -91,18 +89,16 @@ pub(super) struct SseReader {
 }
 
 impl SseReader {
-    /// Wrap a streaming HTTP response into an SSE reader.
+    /// Wrap a transport response's body into an SSE reader.
     ///
-    /// The byte stream yields raw `Bytes`; decoding happens per-line in
+    /// The body stream yields raw bytes; decoding happens per-line in
     /// [`take_line`](Self::take_line), after splitting on `\n`, so
     /// multi-byte UTF-8 sequences split across chunks are reassembled
-    /// correctly.
-    pub(super) fn from_response(resp: Response) -> Self {
-        let bytes = resp
-            .bytes_stream()
-            .map(|res| res.map_err(|e| ApiError::http(e.to_string())));
+    /// correctly. The status and headers are the caller's to read first —
+    /// the forensics capture happens before the body is handed over here.
+    pub(super) fn new(response: TransportResponse) -> Self {
         Self {
-            bytes: Box::pin(bytes),
+            bytes: response.body,
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
@@ -235,7 +231,7 @@ mod tests {
     async fn buffer_overflow_errors_instead_of_growing_unbounded() {
         let big = vec![b'a'; super::SSE_MAX_BUFFER + 1];
         let mut reader = SseReader {
-            bytes: Box::pin(futures::stream::iter(vec![Ok(bytes::Bytes::from(big))])),
+            bytes: Box::pin(futures::stream::iter(vec![Ok(big)])),
             buf: Vec::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
@@ -266,6 +262,31 @@ mod tests {
         };
         let line = reader.take_line().unwrap().unwrap();
         assert_eq!(line, "data: hello");
+    }
+
+    #[tokio::test]
+    async fn test_sse_reader_reassembles_utf8_split_across_chunks() {
+        let emoji = "😀".as_bytes();
+        let mut split: Vec<u8> = b"data: ".to_vec();
+        split.extend_from_slice(&emoji[..2]);
+        let mut rest: Vec<u8> = emoji[2..].to_vec();
+        rest.push(b'\n');
+        let mut reader = SseReader::new(TransportResponse::from_bytes(200, Vec::new(), Vec::new()));
+        reader.bytes = Box::pin(futures::stream::iter(vec![Ok(split), Ok(rest)]));
+
+        assert_eq!(reader.next_chunk().await.unwrap(), Some(()));
+        assert!(
+            reader.buf.windows(2).any(|pair| pair == &emoji[..2]),
+            "the first half is buffered, not decoded"
+        );
+        assert!(reader.take_line().unwrap().is_none(), "no line yet");
+        assert_eq!(reader.next_chunk().await.unwrap(), Some(()));
+        assert_eq!(reader.take_line().unwrap().unwrap(), "data: 😀");
+        assert_eq!(
+            reader.next_chunk().await.unwrap(),
+            None,
+            "the body is drained"
+        );
     }
 
     /// The wire tap's frame is the frame's raw lines and nothing else: a

@@ -33,7 +33,7 @@
 //! ## API Layer
 //!
 //! - **[`api`]** — LLM API client trait ([`ApiClient`](api::ApiClient)) and error types.
-//! - **[`transport`]** — The HTTP seam a provider client sends through ([`HttpTransport`](transport::HttpTransport)) and the data it exchanges: [`TransportRequest`](transport::TransportRequest) and [`TransportResponse`](transport::TransportResponse).
+//! - **[`transport`]** — The HTTP seam every provider client sends through ([`HttpTransport`](transport::HttpTransport), carried by `reqwest` or by a host's own transport) and the data it exchanges: [`TransportRequest`](transport::TransportRequest) and [`TransportResponse`](transport::TransportResponse).
 //!
 //! ## Runtime & Capabilities
 //!

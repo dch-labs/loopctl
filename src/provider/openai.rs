@@ -24,6 +24,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::stream::Stream;
@@ -40,6 +41,7 @@ use crate::stream::{
 use crate::structured::ToolConstraint;
 use crate::structured::tighten_json_schema;
 use crate::tool::ToolSchema;
+use crate::transport::{Header, HttpTransport, TransportRequest, TransportResponse};
 
 /// Default OpenAI chat-completions endpoint used when a builder sets none.
 ///
@@ -159,11 +161,14 @@ enum ProbeCache {
 /// Works with any OpenAI-compatible endpoint. Use a custom `base_url`
 /// to target `DeepSeek`, `Grok`, Ollama, `vLLM`, or other compatible APIs.
 pub struct OpenAiClient {
-    /// The underlying HTTP client (connection-pooled `reqwest::Client`).
+    /// The transport every request is sent through.
     ///
-    /// Created once at build time with the configured timeouts; reused
-    /// across all requests for connection pooling.
-    http: reqwest::Client,
+    /// The reqwest carrier over the configured client unless a host
+    /// installed its own with
+    /// [`with_transport`](OpenAiClientBuilder::with_transport); created once
+    /// at build time and shared by every request, so the connection pool
+    /// underneath is reused.
+    transport: Arc<dyn HttpTransport>,
 
     /// The host's wire tap, installed with
     /// [`with_wire_tap`](OpenAiClientBuilder::with_wire_tap) under the
@@ -499,6 +504,7 @@ impl OpenAiClient {
     /// installed tap sees every request the client makes; with none
     /// installed the slot is empty and each exchange reports nothing. The
     /// `wire-tap` feature off compiles the slot to the empty shape.
+    #[cfg_attr(not(feature = "wire-tap"), allow(clippy::unused_self))]
     fn wire_slot(&self) -> super::wire::WireSlot {
         #[cfg(feature = "wire-tap")]
         return super::wire::WireSlot::new(self.wire_tap.clone());
@@ -521,23 +527,15 @@ impl OpenAiClient {
     /// Returns [`ApiError`] if the request fails or the server
     /// responds with a non-success status code.
     async fn post_completions(
-        http: &reqwest::Client,
+        transport: &dyn HttpTransport,
         url: &str,
         api_key: &str,
         body: &Value,
         rate_limit: Option<&super::RateLimitSlot>,
         wire: &super::wire::WireSlot,
-    ) -> Result<(reqwest::Response, super::wire::WireTapExchange), ApiError> {
+    ) -> Result<(TransportResponse, super::wire::WireTapExchange), ApiError> {
         let bearer = bearer_header(api_key)?;
-        super::post_json_checked(
-            http,
-            url,
-            &[(reqwest::header::AUTHORIZATION, bearer)],
-            body,
-            rate_limit,
-            wire,
-        )
-        .await
+        super::post_json_checked(transport, url, vec![bearer], body, rate_limit, wire).await
     }
 
     /// The server root the metadata probes address.
@@ -607,23 +605,10 @@ impl OpenAiClient {
     /// is what any single request must fit.
     async fn probe_llama_cpp_props(&self, root: &str) -> Option<u64> {
         let url = format!("{root}/props");
-        let bearer = bearer_header(&self.api_key).ok()?;
-        let mut exchange = self.wire_slot().begin(
-            "GET",
-            &url,
-            [(reqwest::header::AUTHORIZATION.as_str(), &bearer)],
-            &[],
-        );
-        let response = self
-            .probe_request(
-                || {
-                    self.http
-                        .get(&url)
-                        .header(reqwest::header::AUTHORIZATION, bearer)
-                },
-                &mut exchange,
-            )
-            .await?;
+        let mut request = TransportRequest::get(&url, vec![bearer_header(&self.api_key).ok()?]);
+        request.deadline = Some(PROBE_TIMEOUT);
+        let mut exchange = self.wire_slot().begin(&request);
+        let response = self.probe_request(request, &mut exchange).await?;
         let value = self.probe_document(response, &mut exchange).await?;
         let n_ctx = value
             .get("default_generation_settings")
@@ -647,31 +632,13 @@ impl OpenAiClient {
     async fn probe_ollama_show(&self, root: &str) -> Option<u64> {
         let url = format!("{root}/api/show");
         let model = self.model();
-        let bearer = bearer_header(&self.api_key).ok()?;
         let payload = serde_json::json!({ "model": model });
-        let wire = self.wire_slot();
-        let body_bytes = if wire.is_live() {
-            serde_json::to_vec(&payload).ok()?
-        } else {
-            Vec::new()
-        };
-        let mut exchange = wire.begin(
-            "POST",
-            &url,
-            [(reqwest::header::AUTHORIZATION.as_str(), &bearer)],
-            &body_bytes,
-        );
-        let response = self
-            .probe_request(
-                || {
-                    self.http
-                        .post(&url)
-                        .header(reqwest::header::AUTHORIZATION, bearer)
-                        .json(&payload)
-                },
-                &mut exchange,
-            )
-            .await?;
+        let mut request =
+            TransportRequest::post_json(&url, vec![bearer_header(&self.api_key).ok()?], &payload)
+                .ok()?;
+        request.deadline = Some(PROBE_TIMEOUT);
+        let mut exchange = self.wire_slot().begin(&request);
+        let response = self.probe_request(request, &mut exchange).await?;
         let value = self.probe_document(response, &mut exchange).await?;
         let info = value.get("model_info")?.as_object()?;
         info.iter()
@@ -694,18 +661,18 @@ impl OpenAiClient {
     /// reported before the exchange ends; a failure ends it here.
     async fn probe_request(
         &self,
-        build: impl FnOnce() -> reqwest::RequestBuilder,
+        request: TransportRequest,
         exchange: &mut super::wire::WireTapExchange,
-    ) -> Option<reqwest::Response> {
-        match build().timeout(PROBE_TIMEOUT).send().await {
-            Ok(response) if response.status().is_success() => {
-                exchange.on_response(response.status().as_u16(), response.headers());
+    ) -> Option<TransportResponse> {
+        match self.transport.send(request).await {
+            Ok(response) if response.is_success() => {
+                exchange.on_response(response.status, &response.headers);
                 Some(response)
             }
             Ok(response) => {
-                let status = response.status().as_u16();
+                let status = response.status;
                 Self::emit_probe_failure("http", status);
-                exchange.on_response(status, response.headers());
+                exchange.on_response(status, &response.headers);
                 drop(
                     exchange
                         .report_error(ApiError::http(format!("probe refused with HTTP {status}"))),
@@ -713,14 +680,15 @@ impl OpenAiClient {
                 None
             }
             Err(error) => {
-                let kind = if error.is_timeout() {
+                let kind = if super::transport::is_timeout(&error) {
                     "timeout"
                 } else {
                     "http"
                 };
                 Self::emit_probe_failure(kind, 0);
                 drop(exchange.report_error(ApiError::http(format!(
-                    "probe transport failure ({kind}): {error}"
+                    "probe transport failure ({kind}): {}",
+                    super::transport::failure_text(&error)
                 ))));
                 None
             }
@@ -740,7 +708,7 @@ impl OpenAiClient {
     /// parsed, failed when it did not.
     async fn probe_document(
         &self,
-        response: reqwest::Response,
+        response: TransportResponse,
         exchange: &mut super::wire::WireTapExchange,
     ) -> Option<Value> {
         let Ok(bytes) = super::read_bounded_body(response).await else {
@@ -803,13 +771,13 @@ impl OpenAiClient {
     /// deadline, or the classified variant for a non-success status.
     async fn fetch_model_listing(
         &self,
-    ) -> Result<(reqwest::Response, super::wire::WireTapExchange), ApiError> {
+    ) -> Result<(TransportResponse, super::wire::WireTapExchange), ApiError> {
         let bearer = bearer_header(&self.api_key)?;
         let url = format!("{}/models", self.base_url.trim_end_matches('/'));
         super::get_checked(
-            &self.http,
+            self.transport.as_ref(),
             &url,
-            &[(reqwest::header::AUTHORIZATION, bearer)],
+            vec![bearer],
             Some(&self.rate_limit),
             &self.wire_slot(),
         )
@@ -836,13 +804,13 @@ impl OpenAiClient {
     /// classified variant for a non-success status.
     async fn fetch_ollama_tags(
         &self,
-    ) -> Result<(reqwest::Response, super::wire::WireTapExchange), ApiError> {
+    ) -> Result<(TransportResponse, super::wire::WireTapExchange), ApiError> {
         let bearer = bearer_header(&self.api_key)?;
         let url = format!("{}/api/tags", self.probe_root());
         super::get_checked(
-            &self.http,
+            self.transport.as_ref(),
             &url,
-            &[(reqwest::header::AUTHORIZATION, bearer)],
+            vec![bearer],
             Some(&self.rate_limit),
             &self.wire_slot(),
         )
@@ -867,7 +835,7 @@ impl OpenAiClient {
     /// `parse` reports when the document is not the expected catalog.
     async fn read_listing_json<T>(
         &self,
-        response: reqwest::Response,
+        response: TransportResponse,
         mut exchange: super::wire::WireTapExchange,
         parse: fn(&Value) -> Result<T, ApiError>,
     ) -> Result<T, ApiError> {
@@ -1005,11 +973,11 @@ fn is_version_segment(segment: &str) -> bool {
 /// Returns [`ApiError::auth_invalid_key`] when the key cannot form a
 /// header value (non-ASCII or control characters) — the same loud
 /// failure the completions path has always raised.
-fn bearer_header(api_key: &str) -> Result<reqwest::header::HeaderValue, ApiError> {
-    let mut bearer = reqwest::header::HeaderValue::from_str(&format!("Bearer {api_key}"))
+fn bearer_header(api_key: &str) -> Result<Header, ApiError> {
+    let bearer = format!("Bearer {api_key}");
+    reqwest::header::HeaderValue::from_str(&bearer)
         .map_err(|e| ApiError::auth_invalid_key(format!("invalid bearer token: {e}")))?;
-    bearer.set_sensitive(true);
-    Ok(bearer)
+    Ok(Header::sensitive("authorization", bearer))
 }
 
 impl ApiClient for OpenAiClient {
@@ -1100,7 +1068,7 @@ impl ApiClient for OpenAiClient {
                 }
                 Err(err) => return Err(err),
             };
-            let meta = crate::provider::forensics::capture_provider_meta(response.headers());
+            let meta = crate::provider::forensics::capture_provider_meta(&response.headers);
             exchange.end_ok();
             let mut report = crate::api::probe::PingReport::new(started.elapsed());
             if let Some(rate_limit) = meta.rate_limit {
@@ -1156,13 +1124,13 @@ impl ApiClient for OpenAiClient {
         );
         let url = self.completions_url();
         let api_key = self.api_key.clone();
-        let http = self.http.clone();
+        let transport = Arc::clone(&self.transport);
         let rate_limit = self.rate_limit.clone();
         let wire = self.wire_slot();
 
         Box::pin(async_stream::try_stream! {
             let (resp, mut exchange) = Self::post_completions(
-                &http,
+                transport.as_ref(),
                 &url,
                 &api_key,
                 &body.to_json(true),
@@ -1170,8 +1138,8 @@ impl ApiClient for OpenAiClient {
                 &wire,
             )
             .await?;
-            let meta = crate::provider::forensics::capture_provider_meta(resp.headers());
-            let mut sse = SseReader::from_response(resp);
+            let meta = crate::provider::forensics::capture_provider_meta(&resp.headers);
+            let mut sse = SseReader::new(resp);
             let mut emitter = StreamEmitter::default();
 
             while let Some(data) = sse
@@ -1241,7 +1209,7 @@ impl ApiClient for OpenAiClient {
 
         Box::pin(async move {
             let (resp, mut exchange) = Self::post_completions(
-                &self.http,
+                self.transport.as_ref(),
                 &url,
                 &self.api_key,
                 &body.to_json(false),
@@ -1249,7 +1217,7 @@ impl ApiClient for OpenAiClient {
                 &self.wire_slot(),
             )
             .await?;
-            let meta = crate::provider::forensics::capture_provider_meta(resp.headers());
+            let meta = crate::provider::forensics::capture_provider_meta(&resp.headers);
             let resp = match super::read_bounded_body(resp).await {
                 Ok(resp) => resp,
                 Err(error) => return Err(exchange.fail(error.with_provider_meta(meta.clone()))),
@@ -1295,13 +1263,13 @@ impl ApiClient for OpenAiClient {
         );
         let url = self.completions_url();
         let api_key = self.api_key.clone();
-        let http = self.http.clone();
+        let transport = Arc::clone(&self.transport);
         let rate_limit = self.rate_limit.clone();
         let wire = self.wire_slot();
 
         Box::pin(async_stream::try_stream! {
             let (resp, mut exchange) = Self::post_completions(
-                &http,
+                transport.as_ref(),
                 &url,
                 &api_key,
                 &body.to_json(true),
@@ -1309,8 +1277,8 @@ impl ApiClient for OpenAiClient {
                 &wire,
             )
             .await?;
-            let meta = crate::provider::forensics::capture_provider_meta(resp.headers());
-            let mut sse = SseReader::from_response(resp);
+            let meta = crate::provider::forensics::capture_provider_meta(&resp.headers);
+            let mut sse = SseReader::new(resp);
             let mut emitter = StreamEmitter::default();
 
             while let Some(data) = sse
@@ -1385,7 +1353,7 @@ impl ApiClient for OpenAiClient {
 
         Box::pin(async move {
             let (resp, mut exchange) = Self::post_completions(
-                &self.http,
+                self.transport.as_ref(),
                 &url,
                 &self.api_key,
                 &body.to_json(false),
@@ -1393,7 +1361,7 @@ impl ApiClient for OpenAiClient {
                 &self.wire_slot(),
             )
             .await?;
-            let meta = crate::provider::forensics::capture_provider_meta(resp.headers());
+            let meta = crate::provider::forensics::capture_provider_meta(&resp.headers);
             let resp = match super::read_bounded_body(resp).await {
                 Ok(resp) => resp,
                 Err(error) => return Err(exchange.fail(error.with_provider_meta(meta.clone()))),
@@ -1704,14 +1672,76 @@ impl OpenAiClientBuilder {
         self
     }
 
+    /// Send every request through a transport of the host's choosing.
+    ///
+    /// The client builds the same request it always built — method, URL,
+    /// headers with the credential marked sensitive, the serialized body
+    /// — and hands it to `transport` instead of the reqwest carrier; a
+    /// cassette replayer, a recording proxy, or a test double stands in
+    /// for the network without a byte of the client changing. A builder
+    /// that also named a client with
+    /// [`with_http_client`](Self::with_http_client) sends through the
+    /// transport; the pool and timeout knobs are ignored either way.
+    /// # Example
+    ///
+    /// A double answering the model listing from memory, so the client
+    /// never opens a connection:
+    ///
+    /// ```
+    /// # async fn example() -> Result<(), loopctl::api::error::ApiError> {
+    /// use loopctl::api::ApiClient;
+    /// use loopctl::api::error::ApiError;
+    /// use loopctl::provider::OpenAiClient;
+    /// use loopctl::transport::{
+    ///     BoxSendFuture, HttpTransport, TransportRequest, TransportResponse,
+    /// };
+    /// use std::sync::Arc;
+    ///
+    /// #[derive(Debug)]
+    /// struct ListingDouble;
+    ///
+    /// impl HttpTransport for ListingDouble {
+    ///     fn send(
+    ///         &self,
+    ///         _request: TransportRequest,
+    ///     ) -> BoxSendFuture<Result<TransportResponse, ApiError>> {
+    ///         let body = br#"{"data":[{"id":"gpt-test"}]}"#.to_vec();
+    ///         Box::pin(async move {
+    ///             Ok(TransportResponse::from_bytes(200, Vec::new(), body))
+    ///         })
+    ///     }
+    ///
+    ///     fn name(&self) -> &'static str {
+    ///         "listing-double"
+    ///     }
+    /// }
+    ///
+    /// let client = OpenAiClient::builder()
+    ///     .with_api_key("sk-test")
+    ///     .with_transport(Arc::new(ListingDouble))
+    ///     .build()?;
+    /// let models = client.list_models().await?;
+    /// assert_eq!(models[0].id, "gpt-test");
+    /// # Ok::<(), ApiError>(())
+    /// # }
+    /// # fn main() {
+    /// #     tokio::runtime::Runtime::new().unwrap().block_on(example()).unwrap();
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
+        self.http = self.http.with_transport(transport);
+        self
+    }
+
     /// Install a tap on every exchange this client makes: each request's
     /// head and body bytes as sent, the response's head, every streamed
     /// frame as it arrived, and one summary at the end, with credential
     /// headers and key-like query values redacted by name.
     ///
-    /// A client built without a tap sends and reads exactly as before. A
-    /// live tap serializes the request body in the client rather than in
-    /// the transport, so the bytes the tap reports are the bytes that leave.
+    /// A client built without a tap sends and reads exactly as before. The
+    /// request body is serialized in the client, so the bytes the tap
+    /// reports are the bytes that leave.
     #[must_use]
     #[cfg(feature = "wire-tap")]
     pub fn with_wire_tap(mut self, tap: std::sync::Arc<dyn super::wire::WireTap>) -> Self {
@@ -1833,10 +1863,10 @@ impl OpenAiClientBuilder {
         if let Some(error) = self.seed.missing_model_error {
             return Err(error);
         }
-        let http = self.http.build()?;
+        let transport = self.http.build_transport()?;
 
         Ok(OpenAiClient {
-            http,
+            transport,
             api_key,
             base_url: self.base_url,
             model: std::sync::Mutex::new(self.model),
@@ -3431,12 +3461,15 @@ mod tests {
     fn bearer_headers_are_marked_sensitive() {
         let header = bearer_header("sk-test").expect("a well-formed key builds a header");
         assert!(
-            header.is_sensitive(),
+            header.sensitive,
             "the bearer header carries the sensitivity marker so redaction layers skip the credential"
         );
         assert_eq!(
-            header.to_str().expect("the header renders"),
-            "Bearer sk-test",
+            header.name, "authorization",
+            "it rides under the credential's name"
+        );
+        assert_eq!(
+            header.value, "Bearer sk-test",
             "the header value is unchanged — only its sensitivity classification moves"
         );
         assert!(
@@ -5547,8 +5580,7 @@ mod tests {
     #[tokio::test]
     async fn sse_reader_next_data_extracts_payload() {
         let data = "data: {\"id\":\"c1\",\"model\":\"gpt-4o\",\"choices\":[]}\n\n";
-        let stream =
-            futures::stream::iter(vec![Ok::<bytes::Bytes, ApiError>(data.to_string().into())]);
+        let stream = futures::stream::iter(vec![Ok::<Vec<u8>, ApiError>(data.to_string().into())]);
         let mut reader = SseReader {
             bytes: Box::pin(stream),
             buf: Vec::new(),
@@ -5564,9 +5596,8 @@ mod tests {
 
     #[tokio::test]
     async fn sse_reader_next_data_done_returns_none() {
-        let stream = futures::stream::iter(vec![Ok::<bytes::Bytes, ApiError>(
-            "data: [DONE]\n\n".into(),
-        )]);
+        let stream =
+            futures::stream::iter(vec![Ok::<Vec<u8>, ApiError>("data: [DONE]\n\n".into())]);
         let mut reader = SseReader {
             bytes: Box::pin(stream),
             buf: Vec::new(),
@@ -5582,7 +5613,7 @@ mod tests {
     #[tokio::test]
     async fn sse_reader_buffer_overflow_returns_error() {
         let huge = "x".repeat(2 * 1024 * 1024);
-        let stream = futures::stream::iter(vec![Ok::<bytes::Bytes, ApiError>(huge.into())]);
+        let stream = futures::stream::iter(vec![Ok::<Vec<u8>, ApiError>(huge.into())]);
         let mut reader = super::SseReader {
             bytes: Box::pin(stream),
             buf: Vec::new(),
@@ -6824,7 +6855,7 @@ mod tests {
     async fn sse_data_line_without_space_is_parsed() {
         let data = "data:{\"ok\":true}\n\n";
         let mut reader = SseReader {
-            bytes: Box::pin(futures::stream::iter(vec![Ok::<bytes::Bytes, ApiError>(
+            bytes: Box::pin(futures::stream::iter(vec![Ok::<Vec<u8>, ApiError>(
                 data.to_string().into(),
             )])),
             buf: Vec::new(),
@@ -6869,7 +6900,7 @@ mod tests {
     async fn compact_done_marker_terminates_the_stream() {
         let data = "data:[DONE]\n\n";
         let mut reader = SseReader {
-            bytes: Box::pin(futures::stream::iter(vec![Ok::<bytes::Bytes, ApiError>(
+            bytes: Box::pin(futures::stream::iter(vec![Ok::<Vec<u8>, ApiError>(
                 data.to_string().into(),
             )])),
             buf: Vec::new(),
@@ -6892,7 +6923,7 @@ mod tests {
     async fn bare_data_line_yields_empty_payload_then_next_chunk_parses() {
         let data = "data:\n\ndata:{\"ok\":1}\n\n";
         let mut reader = SseReader {
-            bytes: Box::pin(futures::stream::iter(vec![Ok::<bytes::Bytes, ApiError>(
+            bytes: Box::pin(futures::stream::iter(vec![Ok::<Vec<u8>, ApiError>(
                 data.to_string().into(),
             )])),
             buf: Vec::new(),

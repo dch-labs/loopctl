@@ -12,7 +12,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hmac::{Hmac, Mac};
@@ -22,6 +22,7 @@ use crate::api::error::ApiError;
 use crate::api::{ApiClient, NonStreamingResponse, StreamRequest};
 use crate::stream::StreamStopReason as Stop;
 use crate::stream::{StreamEvent, StreamStopReason};
+use crate::transport::{Header, HttpTransport, Method, TransportRequest, TransportResponse};
 
 /// The `SigV4` signing hash — HMAC over SHA-256.
 ///
@@ -143,10 +144,15 @@ pub struct BedrockClient {
     /// the path regardless of model.
     path: Option<BedrockPath>,
 
-    /// The shared HTTP client.
+    /// The transport every request is sent through.
     ///
-    /// Reused across requests for connection pooling.
-    http: reqwest::Client,
+    /// The reqwest carrier over the configured client unless a host
+    /// installed its own with
+    /// [`with_transport`](BedrockClientBuilder::with_transport); created
+    /// once at build time and shared by every request, so the connection
+    /// pool underneath is reused. Every signed request — the two invoke
+    /// paths and the model listing — goes through it.
+    transport: Arc<dyn HttpTransport>,
 
     /// The host's wire tap, installed with
     /// [`with_wire_tap`](BedrockClientBuilder::with_wire_tap) under the
@@ -362,14 +368,79 @@ impl BedrockClientBuilder {
         self
     }
 
+    /// Send every request through a transport of the host's choosing.
+    ///
+    /// The client builds the same request it always built — method, URL,
+    /// headers with the credential marked sensitive, the serialized body
+    /// — and hands it to `transport` instead of the reqwest carrier; a
+    /// cassette replayer, a recording proxy, or a test double stands in
+    /// for the network without a byte of the client changing. A builder
+    /// that also named a client with
+    /// [`with_http_client`](Self::with_http_client) sends through the
+    /// transport; the pool and timeout knobs are ignored either way.
+    /// # Example
+    ///
+    /// A double answering the model listing from memory, so the client
+    /// never opens a connection:
+    ///
+    /// ```
+    /// # async fn example() -> Result<(), loopctl::api::error::ApiError> {
+    /// use loopctl::api::ApiClient;
+    /// use loopctl::api::error::ApiError;
+    /// use loopctl::provider::BedrockClient;
+    /// use loopctl::transport::{
+    ///     BoxSendFuture, HttpTransport, TransportRequest, TransportResponse,
+    /// };
+    /// use std::sync::Arc;
+    ///
+    /// #[derive(Debug)]
+    /// struct ListingDouble;
+    ///
+    /// impl HttpTransport for ListingDouble {
+    ///     fn send(
+    ///         &self,
+    ///         _request: TransportRequest,
+    ///     ) -> BoxSendFuture<Result<TransportResponse, ApiError>> {
+    ///         let body = br#"{"modelSummaries":[{"modelId":"anthropic.claude-test"}]}"#.to_vec();
+    ///         Box::pin(async move {
+    ///             Ok(TransportResponse::from_bytes(200, Vec::new(), body))
+    ///         })
+    ///     }
+    ///
+    ///     fn name(&self) -> &'static str {
+    ///         "listing-double"
+    ///     }
+    /// }
+    ///
+    /// let client = BedrockClient::builder()
+    ///     .region("us-east-1")
+    ///     .access_key_id("AKIA-test")
+    ///     .secret_access_key("test-secret")
+    ///     .model("anthropic.claude-test")
+    ///     .with_transport(Arc::new(ListingDouble))
+    ///     .build()?;
+    /// let models = client.list_models().await?;
+    /// assert_eq!(models[0].id, "anthropic.claude-test");
+    /// # Ok::<(), ApiError>(())
+    /// # }
+    /// # fn main() {
+    /// #     tokio::runtime::Runtime::new().unwrap().block_on(example()).unwrap();
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
+        self.http = self.http.with_transport(transport);
+        self
+    }
+
     /// Install a tap on every exchange this client makes: each request's
     /// head and body bytes as sent, the response's head, every stream
     /// frame as it arrived, and one summary at the end, with credential
     /// headers and key-like query values redacted by name.
     ///
-    /// A client built without a tap sends and reads exactly as before. A
-    /// live tap reads the signed request back once it is built, so the
-    /// head the tap reports is the head that leaves, signature and all.
+    /// A client built without a tap sends and reads exactly as before. The
+    /// request the tap reports is the signed request itself, so the head
+    /// it reports is the head that leaves, signature and all.
     #[must_use]
     #[cfg(feature = "wire-tap")]
     pub fn with_wire_tap(mut self, tap: std::sync::Arc<dyn super::wire::WireTap>) -> Self {
@@ -439,9 +510,9 @@ impl BedrockClientBuilder {
             }
             Some(max) => max,
         };
-        let http = self
+        let transport = self
             .http
-            .build()
+            .build_transport()
             .map_err(|e| ApiError::config(format!("bedrock: HTTP client: {e}")))?;
         Ok(BedrockClient {
             region,
@@ -453,7 +524,7 @@ impl BedrockClientBuilder {
             max_tokens,
             model: Mutex::new(model),
             path: self.path,
-            http,
+            transport,
             rate_limit: crate::provider::RateLimitSlot::default(),
             #[cfg(feature = "wire-tap")]
             wire_tap: self.wire_tap,
@@ -681,63 +752,84 @@ fn sign_canonical_request(
     }
 }
 
-/// Apply `SigV4` authentication headers to a POST request builder.
+/// The `SigV4` header set for a POST of `body` bytes.
 ///
-/// The single signing point for both invoke paths: derives the
-/// canonical URI from the URL's `amazonaws.com` path suffix, signs the
-/// exact body bytes, and attaches `Authorization`, `X-Amz-Date`,
-/// `Content-Type`, `X-Amz-Content-Sha256`, and — when credentials
-/// carry one — `X-Amz-Security-Token`. The caller supplies the body
-/// separately so the same signed builder serves both the buffered and
-/// streaming requests. The `Authorization` and session-token header
-/// values are marked sensitive so they never appear in debug output.
+/// The single signing point for both invoke paths: derives the canonical
+/// URI from the URL's `amazonaws.com` path suffix, signs the exact body
+/// bytes, and returns `Authorization`, `X-Amz-Date`, `Content-Type`,
+/// `X-Amz-Content-Sha256`, and — when credentials carry one —
+/// `X-Amz-Security-Token`, in that order. The `Authorization` and
+/// session-token values are marked sensitive so they never appear in debug
+/// output. Every value is checked against the header grammar here, before
+/// any wire is touched, whatever transport carries the request.
 ///
 /// # Errors
 ///
 /// Returns [`ApiError`] when a credential or the signature contains
 /// characters HTTP header values reject — control or non-ASCII bytes,
 /// which real AWS credentials never contain.
-fn apply_sigv4(
-    mut request: reqwest::RequestBuilder,
+fn signed_headers(
     url: &str,
     region: &str,
-    access_key_id: &str,
-    secret_access_key: &str,
-    session_token: Option<&str>,
+    credentials: &Credentials,
     body: &[u8],
-) -> Result<reqwest::RequestBuilder, ApiError> {
+) -> Result<Vec<Header>, ApiError> {
     let uri = url
         .split_once("amazonaws.com")
         .map_or("/".to_string(), |(_, rest)| rest.to_string());
     let host = format!("bedrock-runtime.{region}.amazonaws.com");
     let creds = sigv4_sign(
-        access_key_id,
-        secret_access_key,
-        session_token,
+        &credentials.access_key_id,
+        &credentials.secret_access_key,
+        credentials.session_token.as_deref(),
         region,
         &host,
         &uri,
         body,
         std::time::SystemTime::now(),
     );
-    let mut authorization = reqwest::header::HeaderValue::from_str(&creds.authorization)
+    reqwest::header::HeaderValue::from_str(&creds.authorization)
         .map_err(|e| ApiError::config(format!("bedrock: authorization header: {e}")))?;
-    authorization.set_sensitive(true);
-    request = request
-        .header("Authorization", authorization)
-        .header("X-Amz-Date", creds.amz_date)
-        .header("Content-Type", "application/json")
-        .header(
-            "X-Amz-Content-Sha256",
+    let mut headers = vec![
+        Header::sensitive("authorization", creds.authorization),
+        Header::new("x-amz-date", creds.amz_date),
+        Header::new("content-type", "application/json"),
+        Header::new(
+            "x-amz-content-sha256",
             hex::encode(sha2::Sha256::digest(body)),
-        );
-    if let Some(token) = session_token {
-        let mut value = reqwest::header::HeaderValue::from_str(token)
+        ),
+    ];
+    if let Some(token) = credentials.session_token.as_deref() {
+        reqwest::header::HeaderValue::from_str(token)
             .map_err(|e| ApiError::config(format!("bedrock: session token header: {e}")))?;
-        value.set_sensitive(true);
-        request = request.header("X-Amz-Security-Token", value);
+        headers.push(Header::sensitive("x-amz-security-token", token));
     }
-    Ok(request)
+    Ok(headers)
+}
+
+/// The signed POST of `body` to `url`, as the transport carries it.
+///
+/// The request both invoke paths hand the transport: the method, the
+/// URL, the signed header set, and the exact body bytes the signature was
+/// computed over — so what leaves is what was signed, whichever carrier
+/// sends it.
+///
+/// # Errors
+///
+/// Returns whatever [`signed_headers`] returns.
+fn signed_post_request(
+    url: &str,
+    region: &str,
+    credentials: &Credentials,
+    body: &[u8],
+) -> Result<TransportRequest, ApiError> {
+    Ok(TransportRequest {
+        method: Method::Post,
+        url: url.to_string(),
+        headers: signed_headers(url, region, credentials, body)?,
+        body: body.to_vec(),
+        deadline: None,
+    })
 }
 
 /// Format a `SystemTime` as an AMZ date (`YYYYMMDD'T'HHMMSS'Z'`).
@@ -1947,7 +2039,7 @@ impl BedrockClient {
     /// non-success status.
     async fn fetch_foundation_models(
         &self,
-    ) -> Result<(reqwest::Response, super::wire::WireTapExchange), ApiError> {
+    ) -> Result<(TransportResponse, super::wire::WireTapExchange), ApiError> {
         use sha2::Digest as _;
 
         let creds = crate::error::recover_guard(self.credentials.read()).clone();
@@ -1963,35 +2055,26 @@ impl BedrockClient {
         );
         let payload_hash = hex::encode(sha2::Sha256::digest(b""));
 
-        let mut authorization = reqwest::header::HeaderValue::from_str(&signed.authorization)
+        reqwest::header::HeaderValue::from_str(&signed.authorization)
             .map_err(|e| ApiError::config(format!("bedrock: authorization header: {e}")))?;
-        authorization.set_sensitive(true);
+        reqwest::header::HeaderValue::from_str(&signed.amz_date)
+            .map_err(|e| ApiError::config(format!("bedrock: amz date header: {e}")))?;
+        reqwest::header::HeaderValue::from_str(&payload_hash)
+            .map_err(|e| ApiError::config(format!("bedrock: payload hash header: {e}")))?;
         let mut headers = vec![
-            (reqwest::header::AUTHORIZATION, authorization),
-            (
-                reqwest::header::HeaderName::from_static("x-amz-date"),
-                reqwest::header::HeaderValue::from_str(&signed.amz_date)
-                    .map_err(|e| ApiError::config(format!("bedrock: amz date header: {e}")))?,
-            ),
-            (
-                reqwest::header::HeaderName::from_static("x-amz-content-sha256"),
-                reqwest::header::HeaderValue::from_str(&payload_hash)
-                    .map_err(|e| ApiError::config(format!("bedrock: payload hash header: {e}")))?,
-            ),
+            Header::sensitive("authorization", signed.authorization),
+            Header::new("x-amz-date", signed.amz_date),
+            Header::new("x-amz-content-sha256", payload_hash),
         ];
         if let Some(token) = creds.session_token.as_deref() {
-            let mut value = reqwest::header::HeaderValue::from_str(token)
+            reqwest::header::HeaderValue::from_str(token)
                 .map_err(|e| ApiError::config(format!("bedrock: session token header: {e}")))?;
-            value.set_sensitive(true);
-            headers.push((
-                reqwest::header::HeaderName::from_static("x-amz-security-token"),
-                value,
-            ));
+            headers.push(Header::sensitive("x-amz-security-token", token));
         }
         super::get_checked(
-            &self.http,
+            self.transport.as_ref(),
             &foundation_models_url(&self.region),
-            &headers,
+            headers,
             Some(&self.rate_limit),
             &self.wire_slot(),
         )
@@ -2142,6 +2225,7 @@ impl BedrockClient {
     /// installed tap sees every request the client makes; with none
     /// installed the slot is empty and each exchange reports nothing. The
     /// `wire-tap` feature off compiles the slot to the empty shape.
+    #[cfg_attr(not(feature = "wire-tap"), allow(clippy::unused_self))]
     fn wire_slot(&self) -> super::wire::WireSlot {
         #[cfg(feature = "wire-tap")]
         return super::wire::WireSlot::new(self.wire_tap.clone());
@@ -2149,51 +2233,31 @@ impl BedrockClient {
         super::wire::WireSlot::default()
     }
 
-    /// Sign and POST a request body, returning the raw response beside the
-    /// wire exchange a tap reports under the `wire-tap` feature.
+    /// Sign a POST body and send it through the transport, returning the
+    /// response beside the wire exchange a tap reports under the
+    /// `wire-tap` feature.
+    ///
+    /// The request handed to the transport is the signed request itself —
+    /// the header set and the exact body bytes the signature was computed
+    /// over — so the exchange a tap reports is the exchange that leaves.
     ///
     /// # Errors
     ///
-    /// Returns [`ApiError`] on transport failure.
+    /// Returns [`ApiError`] when a credential cannot form a header value,
+    /// and the carrier's own failure when the transport could not reach
+    /// the wire.
     async fn signed_post(
         &self,
         url: &str,
         body: &[u8],
-    ) -> Result<(reqwest::Response, super::wire::WireTapExchange), ApiError> {
-        let credentials = self.credentials();
-        let request = apply_sigv4(
-            self.http.post(url),
-            url,
-            &self.region,
-            &credentials.access_key_id,
-            &credentials.secret_access_key,
-            credentials.session_token.as_deref(),
-            body,
-        )?;
-        let wire = self.wire_slot();
-        let mut exchange = super::wire::WireTapExchange::detached();
-        let sent = if wire.is_live() {
-            let request = request
-                .body(body.to_vec())
-                .build()
-                .map_err(|error| ApiError::api(format!("bedrock: request build: {error}")))?;
-            exchange = wire.begin(
-                "POST",
-                url,
-                request
-                    .headers()
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value)),
-                body,
-            );
-            self.http.execute(request).await
-        } else {
-            request.body(body.to_vec()).send().await
-        };
-        let response = sent.map_err(|error| {
-            exchange.report_error(ApiError::api(format!("bedrock: request failed: {error}")));
-            super::forensics::log_transport_failure(&error.to_string());
-            ApiError::api(format!("bedrock: request failed: {error}"))
+    ) -> Result<(TransportResponse, super::wire::WireTapExchange), ApiError> {
+        let request = signed_post_request(url, &self.region, &self.credentials(), body)?;
+        let mut exchange = self.wire_slot().begin(&request);
+        let response = self.transport.send(request).await.map_err(|error| {
+            exchange.report_error(ApiError::api(format!(
+                "bedrock: request failed: {}",
+                super::transport::failure_text(&error)
+            )))
         })?;
         Ok((response, exchange))
     }
@@ -2253,7 +2317,7 @@ impl ApiClient for BedrockClient {
         Box::pin(async move {
             let started = std::time::Instant::now();
             let (response, exchange) = self.fetch_foundation_models().await?;
-            let meta = crate::provider::forensics::capture_provider_meta(response.headers());
+            let meta = crate::provider::forensics::capture_provider_meta(&response.headers);
             exchange.end_ok();
             let mut report = crate::api::probe::PingReport::new(started.elapsed());
             if let Some(rate_limit) = meta.rate_limit {
@@ -2291,7 +2355,7 @@ impl ApiClient for BedrockClient {
             BedrockPath::Converse => converse_body(request, self.max_tokens),
         };
         let url = stream_url(&self.region, &model, path);
-        let client = self.http.clone();
+        let transport = Arc::clone(&self.transport);
         let region = self.region.clone();
         let credentials = self.credentials();
         let rate_limit = self.rate_limit.clone();
@@ -2300,47 +2364,24 @@ impl ApiClient for BedrockClient {
         Box::pin(async_stream::try_stream! {
             let bytes = serde_json::to_vec(&body)
                 .map_err(|e| ApiError::api(format!("bedrock: serialize: {e}")))?;
-            let req = apply_sigv4(
-                client.post(&url),
-                &url,
-                &region,
-                &credentials.access_key_id,
-                &credentials.secret_access_key,
-                credentials.session_token.as_deref(),
-                &bytes,
-            )?;
-            let mut exchange = super::wire::WireTapExchange::detached();
-            let sent = if tap.is_live() {
-                let request = req
-                    .body(bytes.clone())
-                    .build()
-                    .map_err(|e| ApiError::api(format!("bedrock: request build: {e}")))?;
-                exchange = tap.begin(
-                    "POST",
-                    &url,
-                    request.headers().iter().map(|(name, value)| (name.as_str(), value)),
-                    &bytes,
-                );
-                client.execute(request).await
-            } else {
-                req.body(bytes).send().await
-            };
-            let response = sent.map_err(|error| {
+            let request = signed_post_request(&url, &region, &credentials, &bytes)?;
+            let mut exchange = tap.begin(&request);
+            let response = transport.send(request).await.map_err(|error| {
                 exchange.report_error(ApiError::api(format!(
-                    "bedrock: request failed: {error}"
-                )));
-                super::forensics::log_transport_failure(&error.to_string());
-                ApiError::api(format!("bedrock: request failed: {error}"))
+                    "bedrock: request failed: {}",
+                    super::transport::failure_text(&error)
+                )))
             })?;
             use futures::StreamExt as _;
-            let status = response.status();
-            let meta = super::forensics::capture_provider_meta(response.headers());
-            rate_limit.record(response.headers());
-            exchange.on_response(status.as_u16(), response.headers());
-            let mut byte_stream = if status.is_success() {
-                response.bytes_stream()
+            let status = response.status;
+            let success = response.is_success();
+            let meta = super::forensics::capture_provider_meta(&response.headers);
+            rate_limit.record(&response.headers);
+            exchange.on_response(status, &response.headers);
+            let mut byte_stream = if success {
+                response.body
             } else {
-                super::forensics::log_wire_failure(status.as_u16(), &meta);
+                super::forensics::log_wire_failure(status, &meta);
                 let body = super::read_error_body(response).await;
                 exchange.on_chunk("", &body);
                 let text = String::from_utf8_lossy(&body);
@@ -2356,12 +2397,15 @@ impl ApiClient for BedrockClient {
                 let bytes = match chunk {
                     Ok(bytes) => bytes,
                     Err(error) => Err(state.report_wire_error(
-                        ApiError::api(format!("bedrock: stream read: {error}"))
+                        ApiError::api(format!(
+                            "bedrock: stream read: {}",
+                            super::transport::failure_text(&error)
+                        ))
                             .with_provider_meta(meta.clone()),
                     ))?,
                 };
                 let events = state
-                    .process_bytes(bytes.as_ref())
+                    .process_bytes(&bytes)
                     .map_err(|error| state.report_wire_error(error))?;
                 if events
                     .iter()
@@ -2416,12 +2460,12 @@ impl ApiClient for BedrockClient {
             let bytes = serde_json::to_vec(&body)
                 .map_err(|e| ApiError::api(format!("bedrock: serialize: {e}")))?;
             let (response, mut exchange) = self.signed_post(&url, &bytes).await?;
-            let status = response.status();
-            let meta = super::forensics::capture_provider_meta(response.headers());
-            self.rate_limit.record(response.headers());
-            exchange.on_response(status.as_u16(), response.headers());
-            if !status.is_success() {
-                super::forensics::log_wire_failure(status.as_u16(), &meta);
+            let status = response.status;
+            let meta = super::forensics::capture_provider_meta(&response.headers);
+            self.rate_limit.record(&response.headers);
+            exchange.on_response(status, &response.headers);
+            if !response.is_success() {
+                super::forensics::log_wire_failure(status, &meta);
                 // The shared bounded read, so a diagnostic body reaches the
                 // tap and the error text as every other wire's does.
                 let body = super::read_error_body(response).await;
@@ -2432,35 +2476,25 @@ impl ApiClient for BedrockClient {
                         .with_provider_meta(meta),
                 ));
             }
-            // Non-streaming invoke: the response body is the model's JSON
-            // directly (no event framing).
-            let json: serde_json::Value = if self.wire_slot().is_live() {
-                let body = match response.bytes().await {
-                    Ok(body) => body,
-                    Err(error) => {
-                        return Err(exchange.fail(
-                            ApiError::api(format!("bedrock: response parse: {error}"))
-                                .with_provider_meta(meta),
-                        ));
-                    }
-                };
-                exchange.on_chunk("", &body);
-                let json = serde_json::from_slice(&body).map_err(|e| {
-                    exchange.report_error(
-                        ApiError::api(format!("bedrock: response parse: {e}"))
+            let body = match super::read_bounded_body(response).await {
+                Ok(body) => body,
+                Err(error) => {
+                    return Err(exchange.fail(
+                        ApiError::api(format!("bedrock: response parse: {error}"))
                             .with_provider_meta(meta),
-                    )
-                })?;
-                let converted = bedrock_non_streaming_response(&json, &model)
-                    .map_err(|error| exchange.report_error(error))?;
-                exchange.end_ok();
-                return Ok(converted);
-            } else {
-                response.json().await.map_err(|e| {
-                    ApiError::api(format!("bedrock: response parse: {e}")).with_provider_meta(meta)
-                })?
+                    ));
+                }
             };
-            bedrock_non_streaming_response(&json, &model)
+            exchange.on_chunk("", &body);
+            let json = serde_json::from_slice::<serde_json::Value>(&body).map_err(|e| {
+                exchange.report_error(
+                    ApiError::api(format!("bedrock: response parse: {e}")).with_provider_meta(meta),
+                )
+            })?;
+            let converted = bedrock_non_streaming_response(&json, &model)
+                .map_err(|error| exchange.report_error(error))?;
+            exchange.end_ok();
+            Ok(converted)
         })
     }
 }
@@ -2480,7 +2514,6 @@ fn bedrock_non_streaming_response(
     json: &serde_json::Value,
     model: &str,
 ) -> Result<NonStreamingResponse, ApiError> {
-    // Anthropic-native invoke response
     if let Some(content) = json.get("content").and_then(serde_json::Value::as_array) {
         let mut parts = Vec::new();
         for block in content {
@@ -2550,7 +2583,6 @@ fn bedrock_non_streaming_response(
             stop_reason: anthropic_stop_to_engine(stop),
         });
     }
-    // Converse response
     if let Some(output) = json
         .pointer("/output/message/content")
         .and_then(serde_json::Value::as_array)
@@ -2664,12 +2696,14 @@ mod tests {
         let slot = super::super::wire::WireSlot::new(Some(
             std::sync::Arc::clone(tap) as std::sync::Arc<dyn super::super::wire::WireTap>
         ));
-        let exchange = slot.begin(
-            "POST",
-            "https://bedrock-runtime.us-east-1.amazonaws.com/model/wire/stream",
-            [],
-            br#"{"messages":[]}"#,
-        );
+        let request = TransportRequest {
+            method: Method::Post,
+            url: "https://bedrock-runtime.us-east-1.amazonaws.com/model/wire/stream".to_string(),
+            headers: Vec::new(),
+            body: br#"{"messages":[]}"#.to_vec(),
+            deadline: None,
+        };
+        let exchange = slot.begin(&request);
         BedrockStreamState::new(BedrockPath::Converse).with_wire_exchange(exchange)
     }
 
@@ -4611,19 +4645,19 @@ mod tests {
 
     #[test]
     fn signed_request_debug_never_shows_credential_values() {
-        let builder = apply_sigv4(
-            reqwest::Client::new()
-                .post("https://bedrock-runtime.us-east-1.amazonaws.com/model/m/invoke"),
+        let credentials = Credentials {
+            access_key_id: "AKID".to_string(),
+            secret_access_key: "SECRET-MATERIAL".to_string(),
+            session_token: Some("SESSION-SECRET-MATERIAL".to_string()),
+        };
+        let request = signed_post_request(
             "https://bedrock-runtime.us-east-1.amazonaws.com/model/m/invoke",
             "us-east-1",
-            "AKID",
-            "SECRET-MATERIAL",
-            Some("SESSION-SECRET-MATERIAL"),
+            &credentials,
             b"{}",
         )
         .unwrap();
-        let request = builder.build().unwrap();
-        let debug = format!("{request:?}");
+        let debug = format!("{:?}", request.headers);
         for secret in ["SECRET-MATERIAL", "SESSION-SECRET-MATERIAL"] {
             assert!(
                 !debug.contains(secret),
@@ -4635,14 +4669,14 @@ mod tests {
 
     #[test]
     fn credential_header_error_message_carries_no_value() {
-        let err = apply_sigv4(
-            reqwest::Client::new()
-                .post("https://bedrock-runtime.us-east-1.amazonaws.com/model/m/invoke"),
+        let err = signed_headers(
             "https://bedrock-runtime.us-east-1.amazonaws.com/model/m/invoke",
             "us-east-1",
-            "AKID",
-            "SECRET-MATERIAL",
-            Some("TOKEN-SECRET-MATERIAL\ninvalid"),
+            &Credentials {
+                access_key_id: "AKID".to_string(),
+                secret_access_key: "SECRET-MATERIAL".to_string(),
+                session_token: Some("TOKEN-SECRET-MATERIAL\ninvalid".to_string()),
+            },
             b"{}",
         )
         .unwrap_err();
@@ -4658,49 +4692,69 @@ mod tests {
 
     #[test]
     fn signed_request_marks_credential_headers_sensitive() {
-        let builder = apply_sigv4(
-            reqwest::Client::new()
-                .post("https://bedrock-runtime.us-east-1.amazonaws.com/model/m/invoke"),
+        let request = signed_post_request(
             "https://bedrock-runtime.us-east-1.amazonaws.com/model/m/invoke",
             "us-east-1",
-            "AKID",
-            "secret",
-            Some("session-token"),
+            &Credentials {
+                access_key_id: "AKID".to_string(),
+                secret_access_key: "secret".to_string(),
+                session_token: Some("session-token".to_string()),
+            },
             b"{}",
         )
         .unwrap();
-        let request = builder.build().unwrap();
-        let headers = request.headers();
-        assert!(
-            headers
-                .get(reqwest::header::AUTHORIZATION)
-                .is_some_and(reqwest::header::HeaderValue::is_sensitive),
+        assert_eq!(request.method, Method::Post, "a signed request is a POST");
+        assert_eq!(request.body, b"{}", "the exact body bytes ride, as signed");
+        let marked = |name: &str| {
+            request
+                .headers
+                .iter()
+                .find(|header| header.name == name)
+                .map(|header| header.sensitive)
+        };
+        assert_eq!(
+            marked("authorization"),
+            Some(true),
             "Authorization must never surface in debug output"
         );
-        assert!(
-            headers
-                .get("x-amz-security-token")
-                .is_some_and(reqwest::header::HeaderValue::is_sensitive),
+        assert_eq!(
+            marked("x-amz-security-token"),
+            Some(true),
             "the session token must never surface in debug output"
         );
-        assert!(
-            !headers
-                .get("x-amz-date")
-                .is_some_and(reqwest::header::HeaderValue::is_sensitive),
+        assert_eq!(
+            marked("x-amz-date"),
+            Some(false),
             "the timestamp is not a secret"
+        );
+        let names: Vec<&str> = request
+            .headers
+            .iter()
+            .map(|header| header.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "authorization",
+                "x-amz-date",
+                "content-type",
+                "x-amz-content-sha256",
+                "x-amz-security-token"
+            ],
+            "the signed header set keeps its order"
         );
     }
 
     #[test]
     fn signed_request_rejects_control_characters_in_credentials() {
-        let err = apply_sigv4(
-            reqwest::Client::new()
-                .post("https://bedrock-runtime.us-east-1.amazonaws.com/model/m/invoke"),
+        let err = signed_headers(
             "https://bedrock-runtime.us-east-1.amazonaws.com/model/m/invoke",
             "us-east-1",
-            "AKID",
-            "secret",
-            Some("bad\ntoken"),
+            &Credentials {
+                access_key_id: "AKID".to_string(),
+                secret_access_key: "secret".to_string(),
+                session_token: Some("bad\ntoken".to_string()),
+            },
             b"{}",
         )
         .unwrap_err();

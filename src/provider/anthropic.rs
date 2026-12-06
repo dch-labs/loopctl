@@ -21,6 +21,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use futures::stream::Stream;
 use serde_json::Value;
@@ -36,6 +37,7 @@ use crate::stream::{
 use crate::structured::ToolConstraint;
 use crate::structured::tighten_json_schema;
 use crate::tool::ToolSchema;
+use crate::transport::{Header, HttpTransport, TransportRequest, TransportResponse};
 
 /// Default Messages API endpoint used when a builder sets none.
 ///
@@ -130,11 +132,14 @@ const CAPABILITY_PROBE_REPROBE_AFTER: u8 = 32;
 /// Also works with Anthropic-compatible endpoints such as `Z.ai`
 /// — use a custom `base_url` via [`AnthropicClientBuilder::with_base_url`].
 pub struct AnthropicClient {
-    /// The underlying HTTP client (connection-pooled `reqwest::Client`).
+    /// The transport every request is sent through.
     ///
-    /// Created once at build time with the configured timeouts; reused
-    /// across all requests for connection pooling.
-    http: reqwest::Client,
+    /// The reqwest carrier over the configured client unless a host
+    /// installed its own with
+    /// [`with_transport`](AnthropicClientBuilder::with_transport); created once
+    /// at build time and shared by every request, so the connection pool
+    /// underneath is reused.
+    transport: Arc<dyn HttpTransport>,
 
     /// The host's wire tap, installed with
     /// [`with_wire_tap`](AnthropicClientBuilder::with_wire_tap) under the `wire-tap`
@@ -311,6 +316,7 @@ impl AnthropicClient {
     /// installed tap sees every request the client makes; with none
     /// installed the slot is empty and each exchange reports nothing. The
     /// `wire-tap` feature off compiles the slot to the empty shape.
+    #[cfg_attr(not(feature = "wire-tap"), allow(clippy::unused_self))]
     fn wire_slot(&self) -> super::wire::WireSlot {
         #[cfg(feature = "wire-tap")]
         return super::wire::WireSlot::new(self.wire_tap.clone());
@@ -339,34 +345,15 @@ impl AnthropicClient {
     /// Returns [`ApiError::http`] if the HTTP request fails, or the
     /// classified variant for a non-success status code.
     async fn post_messages(
-        http: &reqwest::Client,
+        transport: &dyn HttpTransport,
         url: &str,
         api_key: &str,
         body: &Value,
         rate_limit: Option<&super::RateLimitSlot>,
         wire: &super::wire::WireSlot,
-    ) -> Result<(reqwest::Response, super::wire::WireTapExchange), ApiError> {
-        let mut key_header = reqwest::header::HeaderValue::from_str(api_key)
-            .map_err(|e| ApiError::auth_invalid_key(format!("invalid api key header: {e}")))?;
-        key_header.set_sensitive(true);
-        super::post_json_checked(
-            http,
-            url,
-            &[
-                (
-                    reqwest::header::HeaderName::from_static("x-api-key"),
-                    key_header,
-                ),
-                (
-                    reqwest::header::HeaderName::from_static("anthropic-version"),
-                    reqwest::header::HeaderValue::from_static(ANTHROPIC_VERSION),
-                ),
-            ],
-            body,
-            rate_limit,
-            wire,
-        )
-        .await
+    ) -> Result<(TransportResponse, super::wire::WireTapExchange), ApiError> {
+        let headers = Self::credential_headers_for(api_key)?;
+        super::post_json_checked(transport, url, headers, body, rate_limit, wire).await
     }
 
     /// Build the full URL for the Anthropic Messages API endpoint.
@@ -389,21 +376,27 @@ impl AnthropicClient {
     ///
     /// Returns [`ApiError::auth_invalid_key`] when the key cannot form
     /// a header value.
-    fn credential_headers(
-        &self,
-    ) -> Result<Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>, ApiError> {
-        let mut key_header = reqwest::header::HeaderValue::from_str(&self.api_key)
+    fn credential_headers(&self) -> Result<Vec<Header>, ApiError> {
+        Self::credential_headers_for(&self.api_key)
+    }
+
+    /// The credential pair for one Anthropic key.
+    ///
+    /// `x-api-key`, marked sensitive exactly as the completions path has
+    /// always marked it, and the `anthropic-version` the endpoint requires;
+    /// a key that cannot form a header value is refused before any wire
+    /// is touched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::auth_invalid_key`] when the key cannot form a
+    /// header value.
+    fn credential_headers_for(api_key: &str) -> Result<Vec<Header>, ApiError> {
+        reqwest::header::HeaderValue::from_str(api_key)
             .map_err(|e| ApiError::auth_invalid_key(format!("invalid api key header: {e}")))?;
-        key_header.set_sensitive(true);
         Ok(vec![
-            (
-                reqwest::header::HeaderName::from_static("x-api-key"),
-                key_header,
-            ),
-            (
-                reqwest::header::HeaderName::from_static("anthropic-version"),
-                reqwest::header::HeaderValue::from_static(ANTHROPIC_VERSION),
-            ),
+            Header::sensitive("x-api-key", api_key),
+            Header::new("anthropic-version", ANTHROPIC_VERSION),
         ])
     }
 
@@ -422,13 +415,13 @@ impl AnthropicClient {
     /// deadline, or the classified variant for a non-success status.
     async fn fetch_model_listing(
         &self,
-    ) -> Result<(reqwest::Response, super::wire::WireTapExchange), ApiError> {
+    ) -> Result<(TransportResponse, super::wire::WireTapExchange), ApiError> {
         let headers = self.credential_headers()?;
         let url = format!("{}/v1/models", self.base_url);
         super::get_checked(
-            &self.http,
+            self.transport.as_ref(),
             &url,
-            &headers,
+            headers,
             Some(&self.rate_limit),
             &self.wire_slot(),
         )
@@ -508,7 +501,7 @@ impl AnthropicClient {
     /// the shared capability cache.
     fn thinking_probe(&self, model: &str) -> ThinkingProbe {
         ThinkingProbe {
-            http: self.http.clone(),
+            transport: Arc::clone(&self.transport),
             api_key: self.api_key.clone(),
             url: format!("{}/v1/models/{model}", self.base_url),
             cache: std::sync::Arc::clone(&self.thinking_capabilities),
@@ -685,7 +678,7 @@ impl ApiClient for AnthropicClient {
         Box::pin(async move {
             let started = std::time::Instant::now();
             let (response, exchange) = self.fetch_model_listing().await?;
-            let meta = crate::provider::forensics::capture_provider_meta(response.headers());
+            let meta = crate::provider::forensics::capture_provider_meta(&response.headers);
             exchange.end_ok();
             let mut report = crate::api::probe::PingReport::new(started.elapsed());
             if let Some(rate_limit) = meta.rate_limit {
@@ -760,7 +753,7 @@ impl ApiClient for AnthropicClient {
         );
         let url = self.messages_url();
         let api_key = self.api_key.clone();
-        let http = self.http.clone();
+        let transport = Arc::clone(&self.transport);
         let rate_limit = self.rate_limit.clone();
         let probe = effort.is_some().then(|| self.thinking_probe(&model));
         let tap = self.wire_slot();
@@ -772,9 +765,10 @@ impl ApiClient for AnthropicClient {
                 apply_model_thinking(&mut body, wire, probe.configured_max_tokens);
             }
             let (resp, mut exchange) =
-                Self::post_messages(&http, &url, &api_key, &body, Some(&rate_limit), &tap).await?;
-            let meta = crate::provider::forensics::capture_provider_meta(resp.headers());
-            let mut sse = SseReader::from_response(resp);
+                Self::post_messages(transport.as_ref(), &url, &api_key, &body, Some(&rate_limit), &tap)
+                    .await?;
+            let meta = crate::provider::forensics::capture_provider_meta(&resp.headers);
+            let mut sse = SseReader::new(resp);
             let mut emitter = StreamEmitter::default();
 
             while let Some((event_type, data)) = sse
@@ -802,10 +796,6 @@ impl ApiClient for AnthropicClient {
             let finish = emitter
                 .finish()
                 .map_err(|error| exchange.report_error(error.with_provider_meta(meta.clone())))?;
-            // The body is read to its end and decoded, so the exchange is
-            // complete before its terminal events leave: a consumer that
-            // stops at the MessageStop still sees it completed, never
-            // cancelled.
             exchange.end_ok();
             for ev in finish {
                 yield ev;
@@ -862,7 +852,7 @@ impl ApiClient for AnthropicClient {
                 apply_model_thinking(&mut body, wire, probe.configured_max_tokens);
             }
             let (resp, mut exchange) = Self::post_messages(
-                &self.http,
+                self.transport.as_ref(),
                 &url,
                 &self.api_key,
                 &body,
@@ -870,7 +860,7 @@ impl ApiClient for AnthropicClient {
                 &self.wire_slot(),
             )
             .await?;
-            let meta = crate::provider::forensics::capture_provider_meta(resp.headers());
+            let meta = crate::provider::forensics::capture_provider_meta(&resp.headers);
             let resp = match super::read_bounded_body(resp).await {
                 Ok(resp) => resp,
                 Err(error) => return Err(exchange.fail(error.with_provider_meta(meta.clone()))),
@@ -1169,14 +1159,76 @@ impl AnthropicClientBuilder {
         self
     }
 
+    /// Send every request through a transport of the host's choosing.
+    ///
+    /// The client builds the same request it always built — method, URL,
+    /// headers with the credential marked sensitive, the serialized body
+    /// — and hands it to `transport` instead of the reqwest carrier; a
+    /// cassette replayer, a recording proxy, or a test double stands in
+    /// for the network without a byte of the client changing. A builder
+    /// that also named a client with
+    /// [`with_http_client`](Self::with_http_client) sends through the
+    /// transport; the pool and timeout knobs are ignored either way.
+    /// # Example
+    ///
+    /// A double answering the model listing from memory, so the client
+    /// never opens a connection:
+    ///
+    /// ```
+    /// # async fn example() -> Result<(), loopctl::api::error::ApiError> {
+    /// use loopctl::api::ApiClient;
+    /// use loopctl::api::error::ApiError;
+    /// use loopctl::provider::AnthropicClient;
+    /// use loopctl::transport::{
+    ///     BoxSendFuture, HttpTransport, TransportRequest, TransportResponse,
+    /// };
+    /// use std::sync::Arc;
+    ///
+    /// #[derive(Debug)]
+    /// struct ListingDouble;
+    ///
+    /// impl HttpTransport for ListingDouble {
+    ///     fn send(
+    ///         &self,
+    ///         _request: TransportRequest,
+    ///     ) -> BoxSendFuture<Result<TransportResponse, ApiError>> {
+    ///         let body = br#"{"data":[{"id":"claude-test"}]}"#.to_vec();
+    ///         Box::pin(async move {
+    ///             Ok(TransportResponse::from_bytes(200, Vec::new(), body))
+    ///         })
+    ///     }
+    ///
+    ///     fn name(&self) -> &'static str {
+    ///         "listing-double"
+    ///     }
+    /// }
+    ///
+    /// let client = AnthropicClient::builder()
+    ///     .with_api_key("sk-ant-test")
+    ///     .with_transport(Arc::new(ListingDouble))
+    ///     .build()?;
+    /// let models = client.list_models().await?;
+    /// assert_eq!(models[0].id, "claude-test");
+    /// # Ok::<(), ApiError>(())
+    /// # }
+    /// # fn main() {
+    /// #     tokio::runtime::Runtime::new().unwrap().block_on(example()).unwrap();
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
+        self.http = self.http.with_transport(transport);
+        self
+    }
+
     /// Install a tap on every exchange this client makes: each request's
     /// head and body bytes as sent, the response's head, every streamed
     /// frame as it arrived, and one summary at the end, with credential
     /// headers and key-like query values redacted by name.
     ///
-    /// A client built without a tap sends and reads exactly as before. A
-    /// live tap serializes the request body in the client rather than in
-    /// the transport, so the bytes the tap reports are the bytes that leave.
+    /// A client built without a tap sends and reads exactly as before. The
+    /// request body is serialized in the client, so the bytes the tap
+    /// reports are the bytes that leave.
     #[must_use]
     #[cfg(feature = "wire-tap")]
     pub fn with_wire_tap(mut self, tap: std::sync::Arc<dyn super::wire::WireTap>) -> Self {
@@ -1242,7 +1294,7 @@ impl AnthropicClientBuilder {
             Some(name) => ApiError::auth_invalid_key(format!("{name} not set")),
             None => ApiError::auth_invalid_key("API key not provided"),
         })?;
-        let http = self.http.build()?;
+        let transport = self.http.build_transport()?;
         if self.max_tokens == 0 {
             return Err(ApiError::config(
                 "max_tokens must be at least 1 — the Messages API rejects 0",
@@ -1250,7 +1302,7 @@ impl AnthropicClientBuilder {
         }
 
         Ok(AnthropicClient {
-            http,
+            transport,
             api_key,
             base_url: self.base_url,
             model: std::sync::Mutex::new(self.model),
@@ -1851,14 +1903,14 @@ fn apply_model_thinking(body: &mut Value, wire: ThinkingWire, configured_max_tok
 /// thinking effort, so an effort-less client pays neither the probe nor the
 /// clones.
 struct ThinkingProbe {
-    /// The client's pooled HTTP handle, shared with completion requests.
+    /// The client's transport, shared with completion requests.
     ///
-    /// Cloned, not rebuilt: a `reqwest::Client` clone shares the connection
-    /// pool, so a probe costs a request on a connection the client already
-    /// holds rather than a fresh TLS handshake ahead of the turn it serves.
-    /// Only the request's own timeout differs —
+    /// Cloned, not rebuilt: the handle shares the client's connection pool,
+    /// so a probe costs a request on a connection the client already holds
+    /// rather than a fresh TLS handshake ahead of the turn it serves. Only
+    /// the request's own deadline differs —
     /// [`CAPABILITIES_PROBE_TIMEOUT`], never the conversational read timeout.
-    http: reqwest::Client,
+    transport: Arc<dyn HttpTransport>,
 
     /// The credential sent as `x-api-key`, exactly as on a Messages request.
     ///
@@ -2006,44 +2058,26 @@ impl ThinkingProbe {
     ///
     /// [`MAX_RESPONSE_BODY`]: super::MAX_RESPONSE_BODY
     async fn fetch(&self) -> ProbeOutcome {
-        let Ok(key) = reqwest::header::HeaderValue::from_str(&self.api_key) else {
+        let Ok(headers) = AnthropicClient::credential_headers_for(&self.api_key) else {
             return ProbeOutcome::Inconclusive;
         };
-        let version = reqwest::header::HeaderValue::from_static(ANTHROPIC_VERSION);
-        let mut exchange = self.wire.begin(
-            "GET",
-            &self.url,
-            [("x-api-key", &key), ("anthropic-version", &version)],
-            &[],
-        );
-        let response = match self
-            .http
-            .get(&self.url)
-            .header("x-api-key", key)
-            .header(
-                reqwest::header::HeaderName::from_static("anthropic-version"),
-                version,
-            )
-            .timeout(CAPABILITIES_PROBE_TIMEOUT)
-            .send()
-            .await
-        {
+        let mut request = TransportRequest::get(&self.url, headers);
+        request.deadline = Some(CAPABILITIES_PROBE_TIMEOUT);
+        let mut exchange = self.wire.begin(&request);
+        let response = match self.transport.send(request).await {
             Ok(response) => response,
             Err(error) => {
-                drop(exchange.report_error(ApiError::http(error.to_string())));
+                drop(exchange.report_error(error));
                 return ProbeOutcome::Inconclusive;
             }
         };
-        let status = response.status();
-        exchange.on_response(status.as_u16(), response.headers());
-        if matches!(
-            status,
-            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
-        ) {
+        let status = response.status;
+        exchange.on_response(status, &response.headers);
+        if matches!(status, 404 | 405) {
             exchange.end_ok();
             return ProbeOutcome::Answered(CachedDisclosure::Undisclosed);
         }
-        if !status.is_success() {
+        if !response.is_success() {
             let diagnostic = if self.wire.is_live() {
                 let body = super::read_error_body(response).await;
                 exchange.on_chunk("", &body);
@@ -5214,8 +5248,7 @@ mod tests {
     #[tokio::test]
     async fn sse_reader_next_event_extracts_payload() {
         let chunk = "event: content_block_delta\ndata: {\"type\":\"text_delta\"}\n\n";
-        let stream =
-            futures::stream::iter(vec![Ok::<bytes::Bytes, ApiError>(chunk.to_string().into())]);
+        let stream = futures::stream::iter(vec![Ok::<Vec<u8>, ApiError>(chunk.to_string().into())]);
         let mut reader = SseReader {
             bytes: Box::pin(stream),
             buf: Vec::new(),
@@ -5235,8 +5268,7 @@ mod tests {
     #[tokio::test]
     async fn sse_reader_next_event_concatenates_multiline_data() {
         let chunk = "event: content_block_delta\ndata: {\"type\":\"text_delta\",\ndata: \"text\":\"hello\"}\n\n";
-        let stream =
-            futures::stream::iter(vec![Ok::<bytes::Bytes, ApiError>(chunk.to_string().into())]);
+        let stream = futures::stream::iter(vec![Ok::<Vec<u8>, ApiError>(chunk.to_string().into())]);
         let mut reader = SseReader {
             bytes: Box::pin(stream),
             buf: Vec::new(),
@@ -5264,8 +5296,7 @@ mod tests {
         // Malformed JSON data should be logged and returned as None for the
         // data payload, but the event_type is still captured (H4).
         let chunk = "event: ping\ndata: not valid json\n\n";
-        let stream =
-            futures::stream::iter(vec![Ok::<bytes::Bytes, ApiError>(chunk.to_string().into())]);
+        let stream = futures::stream::iter(vec![Ok::<Vec<u8>, ApiError>(chunk.to_string().into())]);
         let mut reader = SseReader {
             bytes: Box::pin(stream),
             buf: Vec::new(),
@@ -5285,7 +5316,7 @@ mod tests {
     #[tokio::test]
     async fn sse_reader_buffer_overflow_returns_error() {
         let huge = "x".repeat(2 * 1024 * 1024);
-        let stream = futures::stream::iter(vec![Ok::<bytes::Bytes, ApiError>(huge.into())]);
+        let stream = futures::stream::iter(vec![Ok::<Vec<u8>, ApiError>(huge.into())]);
         let mut reader = super::SseReader {
             bytes: Box::pin(stream),
             buf: Vec::new(),
@@ -6634,7 +6665,7 @@ mod tests {
     async fn sse_data_line_without_space_is_parsed() {
         let data = "event: message_start\ndata:{\"message\":{\"id\":\"m1\"}}\n\n";
         let mut reader = SseReader {
-            bytes: Box::pin(futures::stream::iter(vec![Ok::<bytes::Bytes, ApiError>(
+            bytes: Box::pin(futures::stream::iter(vec![Ok::<Vec<u8>, ApiError>(
                 data.to_string().into(),
             )])),
             buf: Vec::new(),
@@ -7778,7 +7809,7 @@ mod tests {
     async fn sse_multi_line_data_joins_spaced_and_compact_forms() {
         let data = "event: message_start\ndata: {\"a\":\ndata:1}\n\n";
         let mut reader = SseReader {
-            bytes: Box::pin(futures::stream::iter(vec![Ok::<bytes::Bytes, ApiError>(
+            bytes: Box::pin(futures::stream::iter(vec![Ok::<Vec<u8>, ApiError>(
                 data.to_string().into(),
             )])),
             buf: Vec::new(),
@@ -8006,7 +8037,7 @@ mod tests {
     async fn sse_event_line_without_space_dispatches_the_event() {
         let data = "event:message_start\ndata: {\"message\":{\"id\":\"m1\"}}\n\n";
         let mut reader = SseReader {
-            bytes: Box::pin(futures::stream::iter(vec![Ok::<bytes::Bytes, ApiError>(
+            bytes: Box::pin(futures::stream::iter(vec![Ok::<Vec<u8>, ApiError>(
                 data.to_string().into(),
             )])),
             buf: Vec::new(),

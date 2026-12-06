@@ -1,0 +1,524 @@
+//! The transport seam's reqwest carrier.
+//!
+//! [`ReqwestTransport`](crate::provider::transport::ReqwestTransport) wraps a `reqwest::Client` in the crate's
+//! [`HttpTransport`] trait, so a provider client sends through the seam
+//! exactly as it did before the seam existed: the client's own pool,
+//! timeouts, and TLS settings stay authoritative, each request's headers
+//! ride as the client built them — a credential keeps its sensitive mark,
+//! which keeps it out of debug output and out of HTTP/2's header
+//! compression table — and a request that names a deadline gets it as
+//! the request's total timeout. Every failure to reach the wire is
+//! the carrier's own to report: the `network` failure telemetry is logged
+//! here, once per failure, whichever client sent through it. The module
+//! needs only the `providers` feature — a host can hold the carrier
+//! before any client is compiled.
+//!
+//! `split_response` is the other half: a `reqwest::Response` becomes a
+//! [`TransportResponse`] — the status, string-typed headers, and a body
+//! stream of raw chunks — without buffering the body.
+
+use futures::StreamExt;
+
+use crate::api::error::ApiError;
+use crate::transport::{
+    BoxSendFuture, Header, HttpTransport, Method, TransportRequest, TransportResponse,
+};
+
+/// An [`HttpTransport`] carried by a `reqwest::Client`.
+///
+/// The client is held as the host built it: its connection pool, connect
+/// and read timeouts, and TLS configuration govern every request sent
+/// through the carrier, and nothing here reconfigures it. A builder's
+/// `with_http_client` is the host-facing spelling of wrapping a client in
+/// this type; `with_transport` installs any carrier the same way.
+#[derive(Debug, Clone)]
+pub struct ReqwestTransport {
+    /// The pooled client every request is sent through.
+    client: reqwest::Client,
+}
+
+impl ReqwestTransport {
+    /// Wraps a pre-built `reqwest::Client` as the seam's carrier.
+    ///
+    /// The client's configuration is what every request then uses, so a
+    /// host that already holds one shares its pool with every provider
+    /// built from it; configure timeouts and TLS on that client, not
+    /// here. The carrier clones cheaply, since the client itself is a
+    /// shared handle.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use loopctl::provider::transport::ReqwestTransport;
+    /// use loopctl::transport::HttpTransport;
+    ///
+    /// let transport = ReqwestTransport::new(reqwest::Client::new());
+    /// assert_eq!(transport.name(), "reqwest");
+    /// ```
+    #[must_use]
+    pub fn new(client: reqwest::Client) -> Self {
+        Self { client }
+    }
+}
+
+impl HttpTransport for ReqwestTransport {
+    fn send(
+        &self,
+        request: TransportRequest,
+    ) -> BoxSendFuture<Result<TransportResponse, ApiError>> {
+        let builder = request_builder(&self.client, &request);
+        Box::pin(async move {
+            let response = builder.body(request.body).send().await.map_err(|error| {
+                let failure = transport_failure(&error);
+                log_transport_failure(&failure.to_string());
+                failure
+            })?;
+            Ok(split_response(response))
+        })
+    }
+
+    fn name(&self) -> &'static str {
+        "reqwest"
+    }
+}
+
+/// The `reqwest` builder for one seam request, everything but the body.
+///
+/// The method and URL address the request, every header is applied in
+/// send order through [`apply_header`], and a request that names a
+/// deadline ([`deadline`](TransportRequest::deadline)) gets it as
+/// its total timeout, on top of the client's own settings; a request that
+/// names none leaves the client's configuration alone. The
+/// body is left to the caller, since it moves into the request last.
+fn request_builder(
+    client: &reqwest::Client,
+    request: &TransportRequest,
+) -> reqwest::RequestBuilder {
+    let builder = match request.method {
+        Method::Get => client.get(&request.url),
+        Method::Post => client.post(&request.url),
+    };
+    let builder = request.headers.iter().fold(builder, apply_header);
+    match request.deadline {
+        Some(deadline) => builder.timeout(deadline),
+        None => builder,
+    }
+}
+
+/// One seam header as `reqwest` applies it, its sensitive mark kept.
+///
+/// A value marked sensitive is marked the same way on the wire value, so
+/// it is never indexed into HTTP/2's header-compression table and never
+/// printed by a debug formatter that honours the mark. A value the wire
+/// cannot carry — a control character, a non-ASCII byte in a credential —
+/// is handed to the builder as written, so the send fails with `reqwest`'s
+/// own diagnosis instead of a silent substitution; the message names no
+/// value.
+fn apply_header(builder: reqwest::RequestBuilder, header: &Header) -> reqwest::RequestBuilder {
+    if header.sensitive
+        && let Ok(mut value) = reqwest::header::HeaderValue::from_str(&header.value)
+    {
+        value.set_sensitive(true);
+        return builder.header(header.name.as_str(), value);
+    }
+    builder.header(header.name.as_str(), header.value.as_str())
+}
+
+/// How a transport failure that was the request's deadline names itself.
+///
+/// The one transport failure a caller may need to tell from the rest — the
+/// context probe labels its failures `timeout` or `http` — rides in the
+/// message, since [`ApiError::http`] carries nothing else; the prefix is
+/// this crate's own, so it does not depend on how the carrier words a
+/// timeout.
+pub(super) const TIMED_OUT_PREFIX: &str = "request timed out";
+
+/// Whether a transport failure is the request's own deadline elapsing.
+#[cfg_attr(not(feature = "openai"), allow(dead_code))]
+pub(super) fn is_timeout(error: &ApiError) -> bool {
+    matches!(error, ApiError::Http(message, _) if message.starts_with(TIMED_OUT_PREFIX))
+}
+
+/// The carrier's failure as the plain text the wire produced.
+///
+/// The error enum's `Display` prefixes every variant (`HTTP error: …`),
+/// and the messages a client builds around a transport failure — a
+/// probe's kind label, a bounded read's "could not be read" — want the
+/// carrier's own words alone, exactly as they read before the seam. Any
+/// other error a custom transport returns keeps its full `Display`.
+#[cfg_attr(
+    any(not(feature = "openai"), not(feature = "bedrock")),
+    allow(dead_code)
+)]
+pub(super) fn failure_text(error: &ApiError) -> String {
+    match error {
+        ApiError::Http(message, _) => message.clone(),
+        _ => error.to_string(),
+    }
+}
+
+/// One forensic line and one `class=network` counter event per failure
+/// to reach the wire (no response, so no id).
+///
+/// The `network` class of the failure taxonomy, and the carrier's to
+/// report: there is no status line and no header to carry, only the
+/// transport's own message. `DEBUG` — a connect failure is usually
+/// transient and the retry narrates it at the caller's level.
+fn log_transport_failure(error: &str) {
+    tracing::debug!(
+        target: "loopctl::metrics",
+        metric = "loopctl.provider.wire_failures",
+        class = "network",
+        "one provider transport failure"
+    );
+    tracing::debug!(
+        target: "loopctl::provider::forensics",
+        class = "network",
+        error,
+        "provider transport failure"
+    );
+}
+
+/// A send failure as the caller receives it: the carrier's own text, with
+/// the crate's timeout prefix in front when the request's deadline is what
+/// elapsed.
+fn transport_failure(error: &reqwest::Error) -> ApiError {
+    if error.is_timeout() {
+        ApiError::http(format!("{TIMED_OUT_PREFIX}: {error}"))
+    } else {
+        ApiError::http(error.to_string())
+    }
+}
+
+/// Splits a `reqwest::Response` into the seam's response.
+///
+/// The status and the headers are read once, here, before the body is
+/// handed over as a stream of raw chunks — nothing is buffered. The seam
+/// carries headers as strings, so a header whose value is not valid
+/// UTF-8 (never a contract header) is left out; a sensitive mark on a
+/// received value travels with it. A chunk that fails to read surfaces as
+/// the transport-level [`ApiError::http`] its item carries.
+fn split_response(response: reqwest::Response) -> TransportResponse {
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| seam_header(name.as_str(), value))
+        .collect();
+    let body = response.bytes_stream().map(|chunk| {
+        chunk
+            .map(|bytes| bytes.to_vec())
+            .map_err(|error| ApiError::http(error.to_string()))
+    });
+    TransportResponse {
+        status,
+        headers,
+        body: Box::pin(body),
+    }
+}
+
+/// One received header as the seam holds it, or `None` for a value that
+/// is not a string.
+///
+/// The name is lower-cased as HTTP spells it on the wire and as every
+/// lookup expects it; a value `reqwest` will not render as `str` is not a
+/// value the seam can carry, so it is skipped rather than garbled.
+fn seam_header(name: &str, value: &reqwest::header::HeaderValue) -> Option<Header> {
+    let text = value.to_str().ok()?;
+    Some(Header {
+        name: name.to_ascii_lowercase(),
+        value: text.to_string(),
+        sensitive: value.is_sensitive(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    /// One request as the carrier builds it, short of sending it.
+    fn built(
+        client: &reqwest::Client,
+        method: Method,
+        headers: Vec<Header>,
+        deadline: Option<Duration>,
+    ) -> Result<reqwest::Request, reqwest::Error> {
+        let request = TransportRequest {
+            method,
+            url: "https://example.test/v1/messages".to_string(),
+            headers,
+            body: b"{}".to_vec(),
+            deadline,
+        };
+        request_builder(client, &request).body(request.body).build()
+    }
+
+    #[test]
+    fn a_sensitive_header_keeps_its_mark_and_a_plain_one_stays_plain() {
+        let client = reqwest::Client::new();
+        let request = built(
+            &client,
+            Method::Post,
+            vec![
+                Header::sensitive("Authorization", "Bearer sk-live-1"),
+                Header::new("X-Test", "v"),
+            ],
+            None,
+        )
+        .expect("a well-formed request builds");
+
+        assert_eq!(request.method(), reqwest::Method::POST);
+        assert_eq!(request.url().as_str(), "https://example.test/v1/messages");
+        let headers = request.headers();
+        let authorization = headers.get("authorization").expect("the credential rides");
+        assert!(
+            authorization.is_sensitive(),
+            "the mark reaches the wire value"
+        );
+        assert_eq!(
+            authorization.to_str().expect("visible ASCII"),
+            "Bearer sk-live-1"
+        );
+        let plain = headers.get("x-test").expect("the plain header rides");
+        assert!(!plain.is_sensitive(), "a plain header is not marked");
+        assert_eq!(plain, "v");
+    }
+
+    #[test]
+    fn a_get_is_addressed_as_a_get() {
+        let client = reqwest::Client::new();
+        let request = built(&client, Method::Get, Vec::new(), None).expect("a GET builds");
+        assert_eq!(request.method(), reqwest::Method::GET);
+        assert!(
+            request.timeout().is_none(),
+            "no deadline named, none applied"
+        );
+    }
+
+    #[test]
+    fn a_named_deadline_is_the_request_timeout_and_none_leaves_the_client_alone() {
+        let client = reqwest::Client::new();
+        let bounded = built(
+            &client,
+            Method::Post,
+            Vec::new(),
+            Some(Duration::from_secs(5)),
+        )
+        .expect("a bounded request builds");
+        assert_eq!(request_timeout(&bounded), Some(Duration::from_secs(5)));
+        let unbounded =
+            built(&client, Method::Post, Vec::new(), None).expect("an unbounded request builds");
+        assert_eq!(request_timeout(&unbounded), None);
+    }
+
+    /// The request's own timeout, as `reqwest` recorded it.
+    fn request_timeout(request: &reqwest::Request) -> Option<Duration> {
+        request.timeout().copied()
+    }
+
+    #[test]
+    fn a_value_the_wire_cannot_carry_fails_the_build_without_naming_it() {
+        let client = reqwest::Client::new();
+        let error = built(
+            &client,
+            Method::Post,
+            vec![Header::new("X-Test", "secret\r\ninjected")],
+            None,
+        )
+        .expect_err("a control character in a value cannot build");
+        assert!(
+            !error.to_string().contains("secret"),
+            "the diagnosis names the fault, never the value: {error}"
+        );
+        let sensitive = built(
+            &client,
+            Method::Post,
+            vec![Header::sensitive("Authorization", "sk\r\n")],
+            None,
+        )
+        .expect_err("a control character in a credential cannot build");
+        assert!(
+            !sensitive.to_string().contains("sk"),
+            "a credential is never echoed: {sensitive}"
+        );
+    }
+
+    /// Answers one request with a raw status line, the given header lines,
+    /// and the body written in the given slices, then closes.
+    async fn serve_once(
+        status: &'static str,
+        header_lines: Vec<Vec<u8>>,
+        body: Vec<Vec<u8>>,
+    ) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            drop(sock.read(&mut buf).await);
+            let mut head = format!("HTTP/1.1 {status}\r\nConnection: close\r\n").into_bytes();
+            for line in &header_lines {
+                head.extend_from_slice(line);
+                head.extend_from_slice(b"\r\n");
+            }
+            head.extend_from_slice(b"\r\n");
+            sock.write_all(&head).await.unwrap();
+            for piece in body {
+                sock.write_all(&piece).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+            drop(sock.shutdown().await);
+        });
+        format!("http://{addr}")
+    }
+
+    async fn send_to(url: &str, headers: Vec<Header>) -> Result<TransportResponse, ApiError> {
+        ReqwestTransport::new(reqwest::Client::new())
+            .send(TransportRequest {
+                method: Method::Post,
+                url: url.to_string(),
+                headers,
+                body: b"{}".to_vec(),
+                deadline: None,
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_response_splits_into_status_lowercase_headers_and_a_chunk_stream() {
+        let url = serve_once(
+            "200 OK",
+            vec![
+                b"Content-Type: application/json".to_vec(),
+                b"X-Request-Id: req_7".to_vec(),
+            ],
+            vec![b"{\"ok\":".to_vec(), b"true}".to_vec()],
+        )
+        .await;
+        let response = send_to(&url, Vec::new()).await.expect("the server answers");
+
+        assert_eq!(response.status, 200);
+        assert!(response.is_success());
+        assert_eq!(response.header("content-type"), Some("application/json"));
+        assert_eq!(response.header("X-REQUEST-ID"), Some("req_7"));
+        let names: Vec<&str> = response
+            .headers
+            .iter()
+            .map(|header| header.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["connection", "content-type", "x-request-id"],
+            "the server's order is kept and every name is lower-cased"
+        );
+        let chunks: Vec<Vec<u8>> = response
+            .body
+            .map(|chunk| chunk.expect("the chunk reads"))
+            .collect()
+            .await;
+        assert_eq!(chunks.concat(), b"{\"ok\":true}");
+    }
+
+    #[tokio::test]
+    async fn a_header_that_is_not_a_string_is_left_out() {
+        let url = serve_once(
+            "200 OK",
+            vec![b"X-Binary: \xff\xfe".to_vec(), b"X-Text: yes".to_vec()],
+            vec![b"{}".to_vec()],
+        )
+        .await;
+        let response = send_to(&url, Vec::new()).await.expect("the server answers");
+        assert_eq!(
+            response.header("x-binary"),
+            None,
+            "a value that is not UTF-8 cannot ride as a string"
+        );
+        assert_eq!(
+            response.header("x-text"),
+            Some("yes"),
+            "its neighbours still do"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_error_status_is_a_successful_send_the_caller_classifies() {
+        let url = serve_once(
+            "429 Too Many Requests",
+            vec![b"Retry-After: 7".to_vec()],
+            vec![b"slow down".to_vec()],
+        )
+        .await;
+        let response = send_to(&url, Vec::new())
+            .await
+            .expect("an answered request never fails at the seam");
+        assert_eq!(response.status, 429);
+        assert!(!response.is_success());
+        assert_eq!(response.header("retry-after"), Some("7"));
+        let body: Vec<u8> = response.body.map(|chunk| chunk.unwrap()).concat().await;
+        assert_eq!(body, b"slow down");
+    }
+
+    #[tokio::test]
+    async fn a_transport_failure_is_an_http_error_with_no_status() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let error = send_to(&format!("http://{addr}"), Vec::new())
+            .await
+            .err()
+            .expect("nothing listens there");
+        assert!(matches!(error, ApiError::Http(..)), "{error}");
+        assert_eq!(error.http_status(), None, "no answer means no status");
+        assert!(
+            !is_timeout(&error),
+            "a refused connection is not the deadline: {error}"
+        );
+        assert_eq!(
+            error.code(),
+            crate::api::error::ErrorCode::HttpConnectionError
+        );
+    }
+
+    #[test]
+    fn failure_text_is_the_carriers_own_words_without_the_enum_prefix() {
+        assert_eq!(failure_text(&ApiError::http("boom")), "boom");
+        let other = ApiError::api("a double's own failure");
+        assert_eq!(
+            failure_text(&other),
+            other.to_string(),
+            "a non-wire error keeps its Display"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_named_deadline_ends_a_server_that_never_answers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let error = ReqwestTransport::new(reqwest::Client::new())
+            .send(TransportRequest {
+                method: Method::Get,
+                url: format!("http://{addr}"),
+                headers: Vec::new(),
+                body: Vec::new(),
+                deadline: Some(Duration::from_millis(100)),
+            })
+            .await
+            .err()
+            .expect("the deadline fires");
+        hold.abort();
+        assert!(matches!(error, ApiError::Http(..)), "{error}");
+        assert!(is_timeout(&error), "the deadline names itself: {error}");
+        assert!(
+            error.to_string().contains("timed out"),
+            "reqwest names the timeout: {error}"
+        );
+    }
+}

@@ -48,10 +48,12 @@
 //! # }
 //! ```
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::api::error::ApiError;
 use crate::memory::vector::Embedding;
+use crate::transport::{Header, HttpTransport, TransportResponse};
 
 /// The default OpenAI embedding model.
 ///
@@ -234,9 +236,12 @@ struct OpenAiEmbedUsage {
 /// Returns [`ApiError::api`] when the body exceeds the budget, and
 /// [`ApiError::http`] when the stream itself fails mid-read.
 async fn read_body_bounded(
-    response: reqwest::Response,
+    response: TransportResponse,
     budget: usize,
 ) -> Result<Vec<u8>, ApiError> {
+    use futures::StreamExt as _;
+
+    let mut response = response;
     let declared_budget = u64::try_from(budget).unwrap_or(u64::MAX);
     if let Some(declared) = response.content_length()
         && declared > declared_budget
@@ -246,13 +251,9 @@ async fn read_body_bounded(
              bounded-body budget"
         )));
     }
-    let mut response = response;
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| ApiError::http(error.to_string()))?
-    {
+    while let Some(chunk) = response.body.next().await {
+        let chunk = chunk?;
         if body.len().saturating_add(chunk.len()) > budget {
             return Err(ApiError::api(format!(
                 "embedding response exceeded the {budget}-byte bounded-body budget \
@@ -517,12 +518,13 @@ struct OllamaEmbedResponse {
 #[cfg(feature = "ollama")]
 #[derive(Clone)]
 pub struct OllamaEmbedder {
-    /// The connection-pooled HTTP client, built once with the configured
-    /// timeouts.
+    /// The transport every request is sent through.
     ///
-    /// Reused across batches so a multi-batch call keeps its connections
-    /// warm.
-    http: reqwest::Client,
+    /// The reqwest carrier over the configured client unless a host
+    /// installed its own with the builder's `with_transport`; created once
+    /// at build time and shared across batches, so a multi-batch call
+    /// keeps its connections warm.
+    transport: Arc<dyn HttpTransport>,
 
     /// The host's wire tap, installed with
     /// [`with_wire_tap`](OllamaEmbedderBuilder::with_wire_tap) under the `wire-tap` feature;
@@ -577,6 +579,7 @@ impl OllamaEmbedder {
     /// installed tap sees every request the embedder makes; with none
     /// installed the slot is empty and each exchange reports nothing. The
     /// `wire-tap` feature off compiles the slot to the empty shape.
+    #[cfg_attr(not(feature = "wire-tap"), allow(clippy::unused_self))]
     fn wire_slot(&self) -> super::wire::WireSlot {
         #[cfg(feature = "wire-tap")]
         return super::wire::WireSlot::new(self.wire_tap.clone());
@@ -712,9 +715,9 @@ impl OllamaEmbedder {
             input: batch,
         };
         let (response, mut exchange) = super::post_json_checked(
-            &self.http,
+            self.transport.as_ref(),
             &self.endpoint(),
-            &[],
+            Vec::new(),
             &serde_json::to_value(body)?,
             None,
             &self.wire_slot(),
@@ -880,14 +883,71 @@ impl OllamaEmbedderBuilder {
         self
     }
 
+    /// Send every request through a transport of the host's choosing.
+    ///
+    /// The embedder builds the same request it always built and hands it
+    /// to `transport` instead of the reqwest carrier; the pool and timeout
+    /// knobs are ignored, exactly as for an injected client.
+    ///
+    /// # Example
+    ///
+    /// A double answering the embedding route from memory, so the embedder
+    /// never opens a connection:
+    ///
+    /// ```
+    /// # async fn example() -> Result<(), loopctl::api::error::ApiError> {
+    /// use loopctl::api::error::ApiError;
+    /// use loopctl::provider::OllamaEmbedder;
+    /// use loopctl::transport::{
+    ///     BoxSendFuture, HttpTransport, TransportRequest, TransportResponse,
+    /// };
+    /// use std::sync::Arc;
+    ///
+    /// #[derive(Debug)]
+    /// struct EmbeddingDouble;
+    ///
+    /// impl HttpTransport for EmbeddingDouble {
+    ///     fn send(
+    ///         &self,
+    ///         _request: TransportRequest,
+    ///     ) -> BoxSendFuture<Result<TransportResponse, ApiError>> {
+    ///         let body = br#"{"embeddings":[[0.1,0.2,0.3]]}"#.to_vec();
+    ///         Box::pin(async move {
+    ///             Ok(TransportResponse::from_bytes(200, Vec::new(), body))
+    ///         })
+    ///     }
+    ///
+    ///     fn name(&self) -> &'static str {
+    ///         "embedding-double"
+    ///     }
+    /// }
+    ///
+    /// let embedder = OllamaEmbedder::builder()
+    ///     .with_dim(3)
+    ///     .with_transport(Arc::new(EmbeddingDouble))
+    ///     .build()?;
+    /// let vectors = embedder.embed_texts(&["hello"]).await?;
+    /// assert_eq!(vectors[0].dim(), 3);
+    /// # Ok(())
+    /// # }
+    /// # fn main() {
+    /// #     tokio::runtime::Runtime::new().unwrap().block_on(example()).unwrap();
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
+        self.http = self.http.with_transport(transport);
+        self
+    }
+
     /// Install a tap on every exchange this embedder makes: each request's
     /// head and body bytes as sent, the response's head, the whole response
     /// body, and one summary at the end, with credential headers redacted
     /// by name.
     ///
-    /// A live tap serializes the request body in the embedder rather than
-    /// in the transport, so the bytes the tap reports are the bytes that
-    /// leave; without one the embedder sends and reads exactly as before.
+    /// The request body is serialized in the embedder, so the bytes the
+    /// tap reports are the bytes that leave; without one the embedder
+    /// sends and reads exactly as before.
     #[must_use]
     #[cfg(feature = "wire-tap")]
     pub fn with_wire_tap(mut self, tap: std::sync::Arc<dyn super::wire::WireTap>) -> Self {
@@ -933,7 +993,7 @@ impl OllamaEmbedderBuilder {
             ))
         })?;
         Ok(OllamaEmbedder {
-            http: self.http.build()?,
+            transport: self.http.build_transport()?,
             base_url,
             model,
             dim,
@@ -1053,11 +1113,11 @@ struct OpenAiEmbedResponse {
 ///
 /// Returns [`ApiError::auth_invalid_key`] when the key cannot form a
 /// header value (non-ASCII or control characters).
-fn bearer_header(api_key: &str) -> Result<reqwest::header::HeaderValue, ApiError> {
-    let mut bearer = reqwest::header::HeaderValue::from_str(&format!("Bearer {api_key}"))
+fn bearer_header(api_key: &str) -> Result<Header, ApiError> {
+    let bearer = format!("Bearer {api_key}");
+    reqwest::header::HeaderValue::from_str(&bearer)
         .map_err(|error| ApiError::auth_invalid_key(format!("invalid bearer token: {error}")))?;
-    bearer.set_sensitive(true);
-    Ok(bearer)
+    Ok(Header::sensitive("authorization", bearer))
 }
 
 /// Remote embeddings through OpenAI's `/v1/embeddings` endpoint.
@@ -1087,12 +1147,13 @@ fn bearer_header(api_key: &str) -> Result<reqwest::header::HeaderValue, ApiError
 /// ```
 #[derive(Clone)]
 pub struct OpenAiEmbedder {
-    /// The connection-pooled HTTP client, built once with the configured
-    /// timeouts.
+    /// The transport every request is sent through.
     ///
-    /// Reused across batches so a multi-batch call keeps its connections
-    /// warm.
-    http: reqwest::Client,
+    /// The reqwest carrier over the configured client unless a host
+    /// installed its own with the builder's `with_transport`; created once
+    /// at build time and shared across batches, so a multi-batch call
+    /// keeps its connections warm.
+    transport: Arc<dyn HttpTransport>,
 
     /// The host's wire tap, installed with
     /// [`with_wire_tap`](OpenAiEmbedderBuilder::with_wire_tap) under the `wire-tap` feature;
@@ -1159,6 +1220,7 @@ impl OpenAiEmbedder {
     /// installed tap sees every request the embedder makes; with none
     /// installed the slot is empty and each exchange reports nothing. The
     /// `wire-tap` feature off compiles the slot to the empty shape.
+    #[cfg_attr(not(feature = "wire-tap"), allow(clippy::unused_self))]
     fn wire_slot(&self) -> super::wire::WireSlot {
         #[cfg(feature = "wire-tap")]
         return super::wire::WireSlot::new(self.wire_tap.clone());
@@ -1331,12 +1393,11 @@ impl OpenAiEmbedder {
             input: batch,
             dimensions: self.dimensions,
         };
-        let authorization = bearer_header(&self.api_key)?;
-        let headers = [(reqwest::header::AUTHORIZATION, authorization)];
+        let headers = vec![bearer_header(&self.api_key)?];
         let (response, mut exchange) = super::post_json_checked(
-            &self.http,
+            self.transport.as_ref(),
             &self.endpoint(),
-            &headers,
+            headers,
             &serde_json::to_value(body)?,
             None,
             &self.wire_slot(),
@@ -1534,14 +1595,74 @@ impl OpenAiEmbedderBuilder {
         self
     }
 
+    /// Send every request through a transport of the host's choosing.
+    ///
+    /// The embedder builds the same request it always built and hands it
+    /// to `transport` instead of the reqwest carrier; the pool and timeout
+    /// knobs are ignored, exactly as for an injected client.
+    ///
+    /// # Example
+    ///
+    /// A double answering the embedding route from memory, so the embedder
+    /// never opens a connection:
+    ///
+    /// ```
+    /// # async fn example() -> Result<(), loopctl::api::error::ApiError> {
+    /// use loopctl::api::error::ApiError;
+    /// use loopctl::provider::OpenAiEmbedder;
+    /// use loopctl::transport::{
+    ///     BoxSendFuture, HttpTransport, TransportRequest, TransportResponse,
+    /// };
+    /// use std::sync::Arc;
+    ///
+    /// #[derive(Debug)]
+    /// struct EmbeddingDouble;
+    ///
+    /// impl HttpTransport for EmbeddingDouble {
+    ///     fn send(
+    ///         &self,
+    ///         _request: TransportRequest,
+    ///     ) -> BoxSendFuture<Result<TransportResponse, ApiError>> {
+    ///         let body = serde_json::json!({ "data": [{ "embedding": vec![0.1_f32; 256], "index": 0 }] })
+    ///             .to_string()
+    ///             .into_bytes();
+    ///         Box::pin(async move {
+    ///             Ok(TransportResponse::from_bytes(200, Vec::new(), body))
+    ///         })
+    ///     }
+    ///
+    ///     fn name(&self) -> &'static str {
+    ///         "embedding-double"
+    ///     }
+    /// }
+    ///
+    /// let embedder = OpenAiEmbedder::builder()
+    ///     .with_api_key("sk-test")
+    ///     .with_dimensions(256)
+    ///     .with_transport(Arc::new(EmbeddingDouble))
+    ///     .build()?;
+    /// let vectors = embedder.embed_texts(&["hello"]).await?;
+    /// assert_eq!(vectors[0].dim(), 256);
+    /// # Ok(())
+    /// # }
+    /// # fn main() {
+    /// #     tokio::runtime::Runtime::new().unwrap().block_on(example()).unwrap();
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
+        self.http = self.http.with_transport(transport);
+        self
+    }
+
     /// Install a tap on every exchange this embedder makes: each request's
     /// head and body bytes as sent, the response's head, the whole response
     /// body, and one summary at the end, with credential headers redacted
     /// by name.
     ///
-    /// A live tap serializes the request body in the embedder rather than
-    /// in the transport, so the bytes the tap reports are the bytes that
-    /// leave; without one the embedder sends and reads exactly as before.
+    /// The request body is serialized in the embedder, so the bytes the
+    /// tap reports are the bytes that leave; without one the embedder
+    /// sends and reads exactly as before.
     #[must_use]
     #[cfg(feature = "wire-tap")]
     pub fn with_wire_tap(mut self, tap: std::sync::Arc<dyn super::wire::WireTap>) -> Self {
@@ -1598,7 +1719,7 @@ impl OpenAiEmbedderBuilder {
         })?;
         let dim = self.dimensions.unwrap_or(OPENAI_DEFAULT_DIM);
         Ok(OpenAiEmbedder {
-            http: self.http.build()?,
+            transport: self.http.build_transport()?,
             api_key,
             base_url,
             model,
@@ -1625,8 +1746,10 @@ mod tests {
 
     use super::{
         OPENAI_DEFAULT_MODEL, OPENAI_MAX_INPUT_CHARS, OpenAiEmbedResponse, OpenAiEmbedder,
-        bearer_header, l2_normalize_in_place,
+        bearer_header, l2_normalize_in_place, read_body_bounded,
     };
+    use crate::api::error::ApiError;
+    use crate::transport::TransportResponse;
 
     #[test]
     #[cfg(feature = "ollama")]
@@ -1705,6 +1828,27 @@ mod tests {
                 "a legal truncation reports itself as the dimension"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_body_read_failure_surfaces_the_carriers_error_once() {
+        let body: crate::transport::BodyStream = Box::pin(futures::stream::iter(vec![
+            Ok(vec![b'a'; 4]),
+            Err(ApiError::http("the connection dropped")),
+        ]));
+        let response = TransportResponse {
+            status: 200,
+            headers: Vec::new(),
+            body,
+        };
+        let error = read_body_bounded(response, 1024)
+            .await
+            .expect_err("a failed chunk ends the read");
+        assert_eq!(
+            error.to_string(),
+            "HTTP error: the connection dropped",
+            "the carrier's failure rides through as it was, never wrapped a second time"
+        );
     }
 
     #[test]
@@ -1873,11 +2017,11 @@ mod tests {
     fn the_bearer_header_is_marked_sensitive() {
         let header = bearer_header("sk-test").unwrap();
         assert!(
-            header.is_sensitive(),
+            header.sensitive,
             "the Authorization value must carry the sensitivity marker"
         );
         assert_eq!(
-            header.to_str().unwrap(),
+            header.value.as_str(),
             "Bearer sk-test",
             "the header renders the bearer scheme with the key"
         );

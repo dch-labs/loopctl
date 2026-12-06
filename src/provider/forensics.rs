@@ -7,9 +7,10 @@
 //! line arrives with. The rules this module holds to:
 //!
 //! - **Capture at HTTP time, in one place.** [`capture_provider_meta`]
-//!   reads a [`HeaderMap`] once; every provider inherits the capture by
-//!   going through [`post_json_checked`](super::post_json_checked). The
-//!   data is never reconstructed from an error string afterwards.
+//!   reads a response's headers once, as the transport seam holds them; every
+//!   provider inherits the capture by going through
+//!   [`send_checked`](super::send_checked). The data is never
+//!   reconstructed from an error string afterwards.
 //! - **Verbatim values, bounded.** Ids and quota strings are stored as
 //!   the provider spelled them (units differ per provider — see
 //!   [`RateLimitSnapshot`]), each cut at a documented character bound on
@@ -26,21 +27,20 @@
 
 use std::sync::{Arc, Mutex};
 
-use reqwest::header::{HeaderMap, HeaderName};
-
 use crate::api::error::{
     MAX_RATE_LIMIT_VALUE_CHARS, MAX_REQUEST_ID_CHARS, ProviderMeta, RATE_LIMIT_LIMIT_HEADERS,
     RATE_LIMIT_REMAINING_HEADERS, RATE_LIMIT_RESET_HEADERS, REQUEST_ID_HEADERS, RateLimitSnapshot,
     bounded_header_value,
 };
+use crate::transport::Header;
 
 /// The request id from a response's headers, or `None`.
 ///
-/// First present, valid-`String`, non-empty header of
-/// [`REQUEST_ID_HEADERS`] wins, in that order. `to_str()` failing (a
-/// non-UTF-8 id from a broken proxy) skips that candidate rather than
+/// First present, usable, non-empty header of [`REQUEST_ID_HEADERS`] wins,
+/// in that order. A value that cannot be read as text (a control
+/// character in a hand-built header) skips that candidate rather than
 /// losing the whole lookup — the next header is still a real id.
-pub(super) fn capture_request_id(headers: &HeaderMap) -> Option<String> {
+pub(super) fn capture_request_id(headers: &[Header]) -> Option<String> {
     first_header(headers, REQUEST_ID_HEADERS, MAX_REQUEST_ID_CHARS)
 }
 
@@ -49,7 +49,7 @@ pub(super) fn capture_request_id(headers: &HeaderMap) -> Option<String> {
 ///
 /// `None` when no family member is present — capture never stores an
 /// all-`None` snapshot, so `Some(_)` always carries at least one string.
-pub(super) fn capture_rate_limit(headers: &HeaderMap) -> Option<RateLimitSnapshot> {
+pub(super) fn capture_rate_limit(headers: &[Header]) -> Option<RateLimitSnapshot> {
     let snapshot = RateLimitSnapshot {
         limit: first_header(
             headers,
@@ -80,27 +80,41 @@ pub(super) fn capture_rate_limit(headers: &HeaderMap) -> Option<RateLimitSnapsho
 /// to the body reader: the reader consumes the response object, and the
 /// open response is the last point its headers are readable — that
 /// ordering is the whole forensics contract for mid-stream failures.
-pub(super) fn capture_provider_meta(headers: &HeaderMap) -> ProviderMeta {
+pub(super) fn capture_provider_meta(headers: &[Header]) -> ProviderMeta {
     ProviderMeta {
         request_id: capture_request_id(headers),
         rate_limit: capture_rate_limit(headers),
     }
 }
 
-/// First present, valid, non-empty value among `names`, bounded to `max`.
+/// First present, usable, non-empty value among `names`, bounded to `max`.
 ///
-/// A candidate whose header name fails to parse, whose value is not
-/// visible ASCII, or which trims to empty is skipped rather than fatal —
-/// the next name in the list still gets its chance at the lookup.
-fn first_header(headers: &HeaderMap, names: &[&str], max: usize) -> Option<String> {
+/// A candidate that is absent, whose value cannot be read as text, or
+/// which trims to empty is skipped rather than fatal — the next name in
+/// the list still gets its chance at the lookup. Names compare without
+/// case, as HTTP spells them.
+fn first_header(headers: &[Header], names: &[&str], max: usize) -> Option<String> {
     names.iter().find_map(|name| {
-        HeaderName::from_bytes(name.as_bytes())
-            .ok()
-            .as_ref()
-            .and_then(|name| headers.get(name))
-            .and_then(|value| value.to_str().ok())
+        headers
+            .iter()
+            .find(|header| header.name.eq_ignore_ascii_case(name))
+            .and_then(|header| readable(&header.value))
             .and_then(|value| bounded_header_value(value, max))
     })
+}
+
+/// The value as text when the wire could have carried it as such.
+///
+/// The rule a received header value already satisfies, since the carrier
+/// keeps only the ones that do — visible ASCII with a tab allowed, the
+/// exact set the HTTP crate renders as `str` — so a hand-built header
+/// carrying a control character or a non-ASCII byte is skipped exactly
+/// as such a value was before the seam, and the next candidate is read.
+fn readable(value: &str) -> Option<&str> {
+    value
+        .bytes()
+        .all(|byte| byte == b'\t' || (0x20..=0x7e).contains(&byte))
+        .then_some(value)
 }
 
 /// The failure class a wire-failure telemetry event carries.
@@ -165,28 +179,6 @@ pub(super) fn log_wire_failure(status: u16, meta: &ProviderMeta) {
             );
         }
     }
-}
-
-/// One forensic line and one `class=network` counter event per transport
-/// failure (no response, so no id).
-///
-/// The `network` class of the failure taxonomy: there is no status line
-/// and no header to carry, only the transport's own message. `DEBUG` — a
-/// connect failure is usually transient and the retry narrates it at the
-/// caller's level.
-pub(super) fn log_transport_failure(error: &str) {
-    tracing::debug!(
-        target: "loopctl::metrics",
-        metric = "loopctl.provider.wire_failures",
-        class = "network",
-        "one provider transport failure"
-    );
-    tracing::debug!(
-        target: "loopctl::provider::forensics",
-        class = "network",
-        error,
-        "provider transport failure"
-    );
 }
 
 /// The numeric arms of the low-water test: `(remaining, limit)` when both
@@ -263,7 +255,7 @@ impl RateLimitSlot {
     /// filtering at `WARN` or above included; the latch bounds it, so it
     /// cannot flood. A disabled-interest subscriber pays a callsite
     /// check, nothing more.
-    pub(crate) fn record(&self, headers: &HeaderMap) {
+    pub(crate) fn record(&self, headers: &[Header]) {
         let snapshot = capture_rate_limit(headers);
         if let Some(seen) = snapshot.as_ref() {
             tracing::debug!(
@@ -311,16 +303,12 @@ impl RateLimitSlot {
 mod tests {
     use super::*;
 
-    /// Headers from raw name/value pairs (one-shot; invalid names drop).
-    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
-        let mut map = HeaderMap::new();
-        for (name, value) in pairs {
-            map.append(
-                HeaderName::from_bytes(name.as_bytes()).expect("valid header name"),
-                value.parse().expect("valid header value"),
-            );
-        }
-        map
+    /// Headers from raw name/value pairs, as the seam holds them.
+    fn headers(pairs: &[(&str, &str)]) -> Vec<Header> {
+        pairs
+            .iter()
+            .map(|(name, value)| Header::new(*name, *value))
+            .collect()
     }
 
     #[test]
@@ -356,10 +344,14 @@ mod tests {
 
     #[test]
     fn header_names_match_case_insensitively() {
-        // HTTP headers are case-insensitive and reqwest lowercases its
-        // map — a provider spelling `X-Amzn-RequestId` still lands.
+        // HTTP headers are case-insensitive; the carrier lower-cases the
+        // names it holds, and a header stored in any other case by a
+        // hand-built response is still found.
         let h = headers(&[("X-Amzn-RequestId", "Mixed.1")]);
         assert_eq!(capture_request_id(&h).as_deref(), Some("Mixed.1"));
+        let mut spelled = headers(&[("x-amzn-requestid", "Lower.1")]);
+        spelled[0].name = "X-Amzn-RequestId".to_string();
+        assert_eq!(capture_request_id(&spelled).as_deref(), Some("Lower.1"));
     }
 
     #[test]
@@ -372,18 +364,32 @@ mod tests {
 
     #[test]
     fn a_non_ascii_id_is_skipped_not_garbled() {
-        // HeaderValue::to_str fails on non-visible-ASCII; the candidate
+        // A value the wire cannot carry as text — a control character in
+        // a hand-built header, the shape a non-UTF-8 id from a broken
+        // proxy takes once it is a string — is unusable; the candidate
         // drops and the family rule (never invent) leaves the next id.
-        let mut map = HeaderMap::new();
-        map.append(
-            HeaderName::from_static("x-request-id"),
-            reqwest::header::HeaderValue::from_bytes(b"\xff\xfe").expect("raw bytes accepted"),
-        );
-        map.append(
-            HeaderName::from_static("cf-ray"),
-            reqwest::header::HeaderValue::from_static("cf.2"),
-        );
-        assert_eq!(capture_request_id(&map).as_deref(), Some("cf.2"));
+        let h = vec![
+            Header {
+                name: "x-request-id".to_string(),
+                value: "bad\u{7f}id".to_string(),
+                sensitive: false,
+            },
+            Header::new("cf-ray", "cf.2"),
+        ];
+        assert_eq!(capture_request_id(&h).as_deref(), Some("cf.2"));
+    }
+
+    #[test]
+    fn a_non_ascii_id_in_valid_utf8_is_skipped_as_it_always_was() {
+        // The HTTP crate renders only visible ASCII (a tab allowed) as
+        // `str`; an id outside that set was never captured, and the seam's
+        // rule keeps that: skipped, with the next candidate read.
+        let h = vec![
+            Header::new("x-request-id", "req-\u{e9}"),
+            Header::new("cf-ray", "cf.3"),
+        ];
+        assert_eq!(capture_request_id(&h).as_deref(), Some("cf.3"));
+        assert!(capture_rate_limit(&[Header::new("x-ratelimit-remaining", "1\u{2028}")]).is_none());
     }
 
     #[test]

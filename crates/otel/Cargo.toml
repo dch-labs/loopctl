@@ -12,9 +12,13 @@ categories = ["development-tools::debugging", "api-bindings"]
 
 [dependencies]
 loopctl = { path = "../..", version = "=0.7.0", default-features = false, features = ["metrics"] }
+async-trait = "0.1.92"
+http = "1.6.0"
 opentelemetry = "0.33.1"
 opentelemetry_sdk = { version = "0.33.1", features = ["rt-tokio", "metrics"] }
+opentelemetry-http = { version = "0.33.1", features = ["reqwest-blocking"] }
 opentelemetry-otlp = { version = "0.33.1", features = ["trace", "metrics", "http-proto"] }
+reqwest = { version = "0.13.2", default-features = false, features = ["blocking"] }
 tonic = { version = "0.14.9", default-features = false, optional = true }
 tracing-opentelemetry = "0.34"
 tracing = "0.1.43"

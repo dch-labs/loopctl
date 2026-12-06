@@ -21,12 +21,20 @@ use loopctl::metrics::MetricsRegistry;
 use loopctl_otel::{OtelConfig, OtelMetricsMode, ShutdownGuard};
 use opentelemetry::trace::Tracer as _;
 
-/// The pairs under test: a credential a collector authenticates by, and a
-/// tenant key beside it — two, so the whole list is proven to travel, not
-/// the first pair alone.
-const HEADERS: &[(&str, &str)] = &[
+/// What the host configures: a mixed-case spelling of the credential ahead
+/// of the real one — names fold, so the last configured value must win — and
+/// a tenant key carrying a literal percent sequence, which must reach the
+/// collector as the host wrote it.
+const CONFIGURED: &[(&str, &str)] = &[
+    ("Authorization", "first"),
     ("authorization", "Bearer opentelemetry-collector-token"),
-    ("x-tenant", "acme"),
+    ("x-tenant", "acme%2Fwest"),
+];
+
+/// What every request must carry: the configured list, folded and settled.
+const SENT: &[(&str, &str)] = &[
+    ("authorization", "Bearer opentelemetry-collector-token"),
+    ("x-tenant", "acme%2Fwest"),
 ];
 
 /// The process's one install: the guard both pins flush through, the
@@ -72,7 +80,7 @@ fn installed() -> &'static Installed {
         let registry = Arc::new(MetricsRegistry::default());
         let guard = loopctl_otel::install(&OtelConfig {
             endpoint: base,
-            headers: HEADERS
+            headers: CONFIGURED
                 .iter()
                 .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
                 .collect(),
@@ -92,9 +100,9 @@ fn installed() -> &'static Installed {
     })
 }
 
-/// Every configured pair is on the request by name and value.
+/// Every configured pair is on the request by name and value, as settled.
 fn assert_carries(delivery: &Delivery) {
-    for (name, value) in HEADERS {
+    for (name, value) in SENT {
         assert_eq!(
             delivery.headers.get(*name).map(String::as_str),
             Some(*value),
@@ -103,6 +111,11 @@ fn assert_carries(delivery: &Delivery) {
             delivery.headers
         );
     }
+    assert!(
+        delivery.headers.contains_key("user-agent"),
+        "the SDK's own headers still ride beside the configured ones: {:?}",
+        delivery.headers
+    );
 }
 
 #[test]

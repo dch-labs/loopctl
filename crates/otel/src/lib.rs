@@ -62,9 +62,12 @@ pub mod layer;
 pub mod mapping;
 pub mod metrics;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+
+use async_trait::async_trait;
+use http::header::{HeaderName, HeaderValue};
+use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
 
 use loopctl::metrics::{AgentMetrics, MetricsObserver, MetricsRegistry};
 use opentelemetry::metrics::MeterProvider as _;
@@ -73,7 +76,7 @@ use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
 #[cfg(feature = "grpc")]
-use tonic::metadata::{AsciiMetadataKey, MetadataMap, MetadataValue};
+use tonic::metadata::{Ascii, AsciiMetadataKey, MetadataValue};
 use tracing_subscriber::Registry;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::filter::Targets;
@@ -193,13 +196,16 @@ pub struct OtelConfig {
     /// A collector behind authentication takes them — an `Authorization`
     /// token, a tenant key — and the values are the host's to resolve and
     /// never logged: the [`Debug`](std::fmt::Debug) listing prints the
-    /// names alone. Over HTTP they join the `SDK`'s own request headers on
-    /// the traces and the metrics request alike; over gRPC they ride as
-    /// metadata, where a name or a value outside tonic's syntax fails the
-    /// install rather than being sent wrong; both transports read names
-    /// without case, and a name given twice keeps its last value on either,
-    /// the way the `SDK`'s own header map folds duplicates. Empty by default,
-    /// which sends exactly what was sent before this field existed.
+    /// names alone. They are put on every request after the `SDK` has
+    /// applied its own headers — the ones read from
+    /// `OTEL_EXPORTER_OTLP_HEADERS` included — so a configured pair is the
+    /// pair sent and the environment's other pairs stand. Names fold
+    /// without case in configuration order, so a name given twice keeps its
+    /// last value, and values travel verbatim. A name outside the header
+    /// syntax, or a value outside visible `ASCII`, fails the install rather
+    /// than being sent wrong, on either transport; over gRPC the pairs ride
+    /// as metadata. Empty by default, which sends exactly what was sent
+    /// before this field existed.
     pub headers: Vec<(String, String)>,
 }
 
@@ -345,10 +351,11 @@ pub enum OtelInstallError {
     ///
     /// A malformed endpoint; gRPC requested without the crate's `grpc`
     /// feature — refused rather than quietly downgraded to HTTP, because a
-    /// fallback would send metrics somewhere the host never configured; or,
-    /// over gRPC, a configured header whose name or value tonic's metadata
-    /// cannot carry. The first two carry the SDK's own reason, the last
-    /// names the header.
+    /// fallback would send metrics somewhere the host never configured; or
+    /// a configured header a request cannot carry — a name outside the
+    /// header syntax, or a value outside visible `ASCII`. The first two
+    /// carry the SDK's own reason, the last names the header and never its
+    /// value.
     #[error("OTLP exporter construction failed: {0}")]
     Exporter(String),
 
@@ -641,8 +648,8 @@ fn build_span_exporter(
         let builder = opentelemetry_otlp::SpanExporter::builder()
             .with_tonic()
             .with_endpoint(config.endpoint.clone());
-        let builder = match exporter_metadata(config)? {
-            Some(metadata) => builder.with_metadata(metadata),
+        let builder = match configured_metadata(config)? {
+            Some(interceptor) => builder.with_interceptor(interceptor),
             None => builder,
         };
         return builder
@@ -658,8 +665,8 @@ fn build_span_exporter(
         .with_http()
         .with_endpoint(traces_endpoint(&config.endpoint))
         .with_timeout(Duration::from_secs(10));
-    let builder = match exporter_headers(config) {
-        Some(headers) => builder.with_headers(headers),
+    let builder = match configured_http_client(config)? {
+        Some(client) => builder.with_shared_http_client(client),
         None => builder,
     };
     builder
@@ -692,8 +699,8 @@ fn build_metric_exporter(
             .with_tonic()
             .with_endpoint(config.endpoint.clone())
             .with_timeout(Duration::from_secs(10));
-        let builder = match exporter_metadata(config)? {
-            Some(metadata) => builder.with_metadata(metadata),
+        let builder = match configured_metadata(config)? {
+            Some(interceptor) => builder.with_interceptor(interceptor),
             None => builder,
         };
         return builder
@@ -709,8 +716,8 @@ fn build_metric_exporter(
         .with_http()
         .with_endpoint(metrics_endpoint(&config.endpoint))
         .with_timeout(Duration::from_secs(10));
-    let builder = match exporter_headers(config) {
-        Some(headers) => builder.with_headers(headers),
+    let builder = match configured_http_client(config)? {
+        Some(client) => builder.with_shared_http_client(client),
         None => builder,
     };
     builder
@@ -718,40 +725,204 @@ fn build_metric_exporter(
         .map_err(|err| OtelInstallError::Exporter(err.to_string()))
 }
 
-/// The configured headers as the `OTLP`/HTTP builders take them.
-///
-/// `None` for an empty list leaves the builder untouched, so the `SDK`'s
-/// own request headers stand exactly as they did before the field existed;
-/// a `Some` is merged into those defaults by the builder.
-fn exporter_headers(config: &OtelConfig) -> Option<HashMap<String, String>> {
-    (!config.headers.is_empty()).then(|| config.headers.iter().cloned().collect())
-}
-
-/// The configured headers as gRPC metadata — the tonic twin of
-/// [`exporter_headers`].
+/// The configured headers as both transports send them: names folded
+/// without case in configuration order — so a name spelled twice, in any
+/// case, is one header whose last configured value wins — and values
+/// verbatim, since a tenant key like `acme%2Fwest` is the host's exact
+/// string and not an encoding to undo.
 ///
 /// # Errors
 ///
-/// [`OtelInstallError::Exporter`] for a name or a value outside tonic's
-/// metadata syntax, refused at install rather than sent wrong.
-#[cfg(feature = "grpc")]
-fn exporter_metadata(config: &OtelConfig) -> Result<Option<MetadataMap>, OtelInstallError> {
-    if config.headers.is_empty() {
-        return Ok(None);
-    }
-    let mut metadata = MetadataMap::new();
+/// Every value is marked sensitive, so the `http` crate's own `Debug` and
+/// `Display` redact it wherever a value might otherwise be printed.
+///
+/// # Errors
+///
+/// [`OtelInstallError::Exporter`] for the first pair a request header
+/// cannot carry; the message names the header and never its value.
+fn configured_headers(
+    config: &OtelConfig,
+) -> Result<Vec<(HeaderName, HeaderValue)>, OtelInstallError> {
+    let mut headers: Vec<(HeaderName, HeaderValue)> = Vec::with_capacity(config.headers.len());
     for (name, value) in &config.headers {
-        let key: AsciiMetadataKey = name.parse().map_err(|err| {
-            OtelInstallError::Exporter(format!("header {name:?} is not valid gRPC metadata: {err}"))
+        let name = name.parse::<HeaderName>().map_err(|err| {
+            OtelInstallError::Exporter(format!("header {name:?} is not a header name: {err}"))
         })?;
-        let value = MetadataValue::try_from(value.as_str()).map_err(|err| {
+        let mut value = HeaderValue::from_str(value).map_err(|err| {
             OtelInstallError::Exporter(format!(
-                "header {name:?} has a value gRPC cannot carry: {err}"
+                "header {:?} has a value a header cannot carry: {err}",
+                name.as_str()
             ))
         })?;
-        metadata.insert(key, value);
+        value.set_sensitive(true);
+        match headers.iter_mut().find(|(existing, _)| *existing == name) {
+            Some((_, slot)) => *slot = value,
+            None => headers.push((name, value)),
+        }
     }
-    Ok(Some(metadata))
+    Ok(headers)
+}
+
+/// An [`HttpClient`] that sets the configured headers on every request
+/// after the `SDK` has applied its own — the ones it read from
+/// `OTEL_EXPORTER_OTLP_HEADERS` included, which it merges last when it
+/// builds the exporter — so a configured pair is the pair sent and the
+/// environment's non-conflicting pairs stand.
+///
+/// Its `Debug` listing prints the header names alone: the values are
+/// credentials, and everything built from the config keeps the config's
+/// discipline of never printing them.
+struct ConfiguredHeaders {
+    headers: Vec<(HeaderName, HeaderValue)>,
+    inner: Arc<dyn HttpClient>,
+}
+
+impl std::fmt::Debug for ConfiguredHeaders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfiguredHeaders")
+            .field(
+                "headers",
+                &self
+                    .headers
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl HttpClient for ConfiguredHeaders {
+    async fn send_bytes(&self, mut request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+        for (name, value) in &self.headers {
+            request.headers_mut().insert(name.clone(), value.clone());
+        }
+        self.inner.send_bytes(request).await
+    }
+}
+
+/// The HTTP client the exporters use when headers are configured: the
+/// `SDK`'s own client shape — a blocking client, which the exporter drives
+/// from its batch thread with no runtime beneath it — wrapped so the
+/// configured pairs win. That client refuses to be built inside a runtime,
+/// where `install` often runs, so it is built on a fresh thread, the way the
+/// `SDK`'s default path builds it; its timeout is the one the builders pass,
+/// which the `SDK` honors over any environment value. `None` for an empty
+/// list leaves the builder on the `SDK`'s default client, exactly as before
+/// the field existed.
+///
+/// # Errors
+///
+/// [`OtelInstallError::Exporter`] for a pair a header cannot carry, or when
+/// the underlying client fails to build.
+fn configured_http_client(
+    config: &OtelConfig,
+) -> Result<Option<Arc<dyn HttpClient>>, OtelInstallError> {
+    let headers = configured_headers(config)?;
+    if headers.is_empty() {
+        return Ok(None);
+    }
+    let timeout = Duration::from_secs(10);
+    let inner = std::thread::Builder::new()
+        .spawn(move || {
+            reqwest::blocking::Client::builder()
+                .timeout(timeout)
+                .build()
+        })
+        .map_err(|err| {
+            OtelInstallError::Exporter(format!(
+                "failed to spawn the thread that builds the HTTP client: {err}"
+            ))
+        })?
+        .join()
+        .map_err(|_| {
+            OtelInstallError::Exporter("the thread building the HTTP client panicked".to_string())
+        })?
+        .map_err(|err| {
+            OtelInstallError::Exporter(format!("failed to build the HTTP client: {err}"))
+        })?;
+    Ok(Some(Arc::new(ConfiguredHeaders {
+        headers,
+        inner: Arc::new(inner),
+    })))
+}
+
+/// The configured headers as gRPC metadata, carried by an interceptor the
+/// `SDK` invokes after its own metadata step — the one that appends
+/// `OTEL_EXPORTER_OTLP_HEADERS` — so a configured pair is the pair sent
+/// and the environment's non-conflicting pairs stand. The `SDK`'s
+/// metadata setter merges the environment last, so it is not used.
+///
+/// # Errors
+///
+/// [`OtelInstallError::Exporter`] for a pair a header cannot carry, which
+/// [`configured_headers`] decides once for both transports; the message
+/// names the header and never its value.
+#[cfg(feature = "grpc")]
+fn configured_metadata(
+    config: &OtelConfig,
+) -> Result<Option<ConfiguredMetadata>, OtelInstallError> {
+    /// The refusal for a header tonic's metadata cannot carry.
+    ///
+    /// [`configured_headers`] has already settled what a request header
+    /// takes, so this guards the one conversion tonic adds; it names the
+    /// header and never its value.
+    fn refused(name: &HeaderName, err: impl std::fmt::Display) -> OtelInstallError {
+        OtelInstallError::Exporter(format!(
+            "header {:?} has a value gRPC cannot carry: {err}",
+            name.as_str()
+        ))
+    }
+    let headers = configured_headers(config)?;
+    if headers.is_empty() {
+        return Ok(None);
+    }
+    let mut metadata = Vec::with_capacity(headers.len());
+    for (name, value) in headers {
+        let mut value =
+            MetadataValue::<Ascii>::try_from(value.to_str().map_err(|err| refused(&name, err))?)
+                .map_err(|err| refused(&name, err))?;
+        value.set_sensitive(true);
+        let key = name
+            .as_str()
+            .parse::<AsciiMetadataKey>()
+            .map_err(|err| refused(&name, err))?;
+        metadata.push((key, value));
+    }
+    Ok(Some(ConfiguredMetadata(metadata)))
+}
+
+/// The interceptor that sets the configured metadata on every request.
+///
+/// tonic calls it per request, after the `SDK`'s own metadata step, so an
+/// `insert` here replaces what that step appended for a configured name and
+/// leaves every other pair alone. Values are marked sensitive and the
+/// `Debug` listing prints the names alone — the config's discipline, kept.
+#[cfg(feature = "grpc")]
+#[derive(Clone)]
+struct ConfiguredMetadata(Vec<(AsciiMetadataKey, MetadataValue<Ascii>)>);
+
+#[cfg(feature = "grpc")]
+impl std::fmt::Debug for ConfiguredMetadata {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|(name, _)| name.as_str()))
+            .finish()
+    }
+}
+
+#[cfg(feature = "grpc")]
+impl tonic::service::Interceptor for ConfiguredMetadata {
+    fn call(
+        &mut self,
+        mut request: tonic::Request<()>,
+    ) -> Result<tonic::Request<()>, tonic::Status> {
+        for (name, value) in &self.0 {
+            let _replaced = request.metadata_mut().insert(name.clone(), value.clone());
+        }
+        Ok(request)
+    }
 }
 
 /// The close-time stamp sources, when configured.
@@ -811,6 +982,7 @@ fn compose_layer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     #[test]
     fn a_registry_only_config_still_builds_a_stamper() {
@@ -852,29 +1024,240 @@ mod tests {
             !printed.contains("collector-token") && !printed.contains("acme"),
             "the values never print: {printed}"
         );
-        let headers = exporter_headers(&config).expect("a configured list reaches the builder");
+        let headers = configured_headers(&config).expect("valid pairs build");
+        assert_eq!(headers.len(), 2, "every pair travels once: {headers:?}");
         assert_eq!(
-            headers.get("authorization").map(String::as_str),
-            Some("Bearer collector-token"),
-            "every pair travels, by name and value"
+            headers[0].1.as_bytes(),
+            b"Bearer collector-token",
+            "a pair travels by name and value"
         );
         assert!(
-            exporter_headers(&OtelConfig::default()).is_none(),
-            "no headers, no builder call — the SDK's own headers stand"
+            headers.iter().all(|(_, value)| value.is_sensitive()),
+            "every value is marked sensitive, so the http crate redacts it wherever it prints"
         );
-        let twice = OtelConfig {
+        assert!(
+            configured_headers(&OtelConfig::default())
+                .expect("an empty list is fine")
+                .is_empty(),
+            "no headers, nothing to apply"
+        );
+        assert!(
+            configured_http_client(&OtelConfig::default())
+                .expect("an empty list is fine")
+                .is_none(),
+            "no headers, no client of our own — the SDK's default stands"
+        );
+    }
+
+    #[test]
+    fn configured_headers_fold_case_in_order_and_keep_values_verbatim() {
+        let config = OtelConfig {
             headers: vec![
-                ("x-tenant".to_string(), "first".to_string()),
-                ("x-tenant".to_string(), "second".to_string()),
+                ("Authorization".to_string(), "first".to_string()),
+                ("authorization".to_string(), "second".to_string()),
+                ("x-tenant".to_string(), "acme%2Fwest".to_string()),
             ],
             ..OtelConfig::default()
         };
-        let headers = exporter_headers(&twice).expect("a configured list reaches the builder");
-        assert_eq!(headers.len(), 1, "a name travels once: {headers:?}");
+        let headers = configured_headers(&config).expect("valid pairs build");
         assert_eq!(
-            headers.get("x-tenant").map(String::as_str),
+            headers.len(),
+            2,
+            "a name spelled twice, in any case, is one header: {headers:?}"
+        );
+        let sent = |name: &str| {
+            headers
+                .iter()
+                .find(|(existing, _)| existing.as_str() == name)
+                .and_then(|(_, value)| value.to_str().ok())
+        };
+        assert_eq!(
+            sent("authorization"),
             Some("second"),
-            "a name given twice keeps its last value, as the SDK's header map folds duplicates"
+            "the last configured value wins, in configuration order — never an unordered map's pick"
+        );
+        assert_eq!(
+            sent("x-tenant"),
+            Some("acme%2Fwest"),
+            "a value is the host's exact string: nothing decodes it on the way to the wire"
+        );
+        let invalid = OtelConfig {
+            headers: vec![("x tenant".to_string(), "acme".to_string())],
+            ..OtelConfig::default()
+        };
+        let refused = configured_headers(&invalid)
+            .expect_err("a space is outside the header name syntax")
+            .to_string();
+        assert!(
+            refused.contains("x tenant"),
+            "the refusal names the header: {refused}"
+        );
+        let control = OtelConfig {
+            headers: vec![("x-tenant".to_string(), "acme\nsecret".to_string())],
+            ..OtelConfig::default()
+        };
+        let refused = configured_headers(&control)
+            .expect_err("a control character is outside the header value syntax")
+            .to_string();
+        assert!(
+            refused.contains("x-tenant") && !refused.contains("secret"),
+            "the refusal names the header and never the value: {refused}"
+        );
+        let non_ascii = OtelConfig {
+            headers: vec![("x-tenant".to_string(), "café".to_string())],
+            ..OtelConfig::default()
+        };
+        let refused = configured_headers(&non_ascii)
+            .expect_err("a header value is visible ASCII on either transport")
+            .to_string();
+        assert!(
+            refused.contains("x-tenant") && !refused.contains("café"),
+            "the refusal names the header and never the value: {refused}"
+        );
+    }
+
+    /// A client that records the headers it is handed and answers with an
+    /// empty `200`, in place of a collector.
+    #[derive(Debug)]
+    struct CapturingClient(Mutex<Option<http::HeaderMap>>);
+
+    #[async_trait]
+    impl HttpClient for CapturingClient {
+        async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+            *self.0.lock().expect("the capture is not poisoned") = Some(request.headers().clone());
+            Ok(Response::builder()
+                .status(200)
+                .body(Bytes::new())
+                .expect("an empty response builds"))
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_headers_replace_the_environments_and_keep_its_others() {
+        let config = OtelConfig {
+            headers: vec![
+                ("authorization".to_string(), "from-config".to_string()),
+                ("x-tenant".to_string(), "acme%2Fwest".to_string()),
+            ],
+            ..OtelConfig::default()
+        };
+        let capture = Arc::new(CapturingClient(Mutex::new(None)));
+        let client = ConfiguredHeaders {
+            headers: configured_headers(&config).expect("valid pairs build"),
+            inner: Arc::clone(&capture) as Arc<dyn HttpClient>,
+        };
+        let printed = format!("{client:?}");
+        assert!(
+            printed.contains("authorization") && printed.contains("x-tenant"),
+            "the client's Debug names its headers: {printed}"
+        );
+        assert!(
+            !printed.contains("from-config") && !printed.contains("acme%2Fwest"),
+            "and never their values: {printed}"
+        );
+        // What the SDK's own merge leaves on the request: its defaults, the
+        // environment's pairs, and — because it merges the environment last —
+        // the inherited credential where a configured one should be.
+        let request = Request::builder()
+            .header("authorization", "from-env")
+            .header("x-env-only", "kept")
+            .body(Bytes::new())
+            .expect("a request builds");
+        client
+            .send_bytes(request)
+            .await
+            .expect("the inner client answers");
+        let sent = capture.0.lock().expect("the capture is not poisoned");
+        let sent = sent.as_ref().expect("the request reached the inner client");
+        let header = |name: &str| sent.get(name).and_then(|value| value.to_str().ok());
+        assert_eq!(
+            header("authorization"),
+            Some("from-config"),
+            "the configured pair replaces the inherited one"
+        );
+        assert_eq!(
+            header("x-env-only"),
+            Some("kept"),
+            "a non-conflicting environment pair stands"
+        );
+        assert_eq!(
+            header("x-tenant"),
+            Some("acme%2Fwest"),
+            "a value reaches the wire verbatim"
+        );
+    }
+
+    #[cfg(feature = "grpc")]
+    #[test]
+    fn configured_metadata_replaces_the_environments_and_keeps_its_others() {
+        use tonic::service::Interceptor as _;
+        let config = OtelConfig {
+            headers: vec![
+                ("Authorization".to_string(), "first".to_string()),
+                ("authorization".to_string(), "from-config".to_string()),
+            ],
+            ..OtelConfig::default()
+        };
+        let mut interceptor = configured_metadata(&config)
+            .expect("valid pairs build")
+            .expect("a non-empty list");
+        let printed = format!("{interceptor:?}");
+        assert!(
+            printed.contains("authorization") && !printed.contains("from-config"),
+            "the interceptor's Debug names its headers and never their values: {printed}"
+        );
+        assert!(
+            interceptor.0.iter().all(|(_, value)| value.is_sensitive()),
+            "every value is marked sensitive, so tonic redacts it wherever it prints"
+        );
+        let mut request = tonic::Request::new(());
+        // What the SDK's metadata step leaves: the environment appended after
+        // the configured pairs, so the inherited credential is the last value.
+        request
+            .metadata_mut()
+            .append("authorization", "from-env".parse().expect("a valid value"));
+        request
+            .metadata_mut()
+            .insert("x-env-only", "kept".parse().expect("a valid value"));
+        let request = interceptor
+            .call(request)
+            .expect("the interceptor forwards the request");
+        assert_eq!(
+            request
+                .metadata()
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some("from-config"),
+            "the configured pair is the one sent"
+        );
+        assert_eq!(
+            request.metadata().get_all("authorization").iter().count(),
+            1,
+            "replaced, not appended to: one value"
+        );
+        assert_eq!(
+            request
+                .metadata()
+                .get("x-env-only")
+                .and_then(|value| value.to_str().ok()),
+            Some("kept"),
+            "a non-conflicting environment pair stands"
+        );
+        assert!(
+            configured_metadata(&OtelConfig::default())
+                .expect("an empty list is fine")
+                .is_none(),
+            "no headers, no interceptor — the builder's defaults stand"
+        );
+        let refused = configured_metadata(&OtelConfig {
+            headers: vec![("x-tenant".to_string(), "acme\nsecret".to_string())],
+            ..OtelConfig::default()
+        })
+        .expect_err("a value a header cannot carry is refused before any metadata exists")
+        .to_string();
+        assert!(
+            refused.contains("x-tenant") && !refused.contains("secret"),
+            "the refusal names the header and never the value: {refused}"
         );
     }
 
@@ -917,88 +1300,6 @@ mod tests {
         assert!(
             build_metric_exporter(&config).is_ok(),
             "so does the tonic metric exporter"
-        );
-    }
-
-    #[cfg(feature = "grpc")]
-    #[test]
-    fn grpc_metadata_carries_the_pairs_and_refuses_an_invalid_name() {
-        let config = OtelConfig {
-            headers: vec![("authorization".to_string(), "Bearer t".to_string())],
-            ..OtelConfig::default()
-        };
-        let metadata = exporter_metadata(&config)
-            .expect("a valid pair builds")
-            .expect("a non-empty list");
-        assert_eq!(
-            metadata
-                .get("authorization")
-                .and_then(|value| value.to_str().ok()),
-            Some("Bearer t"),
-            "the pair rides as metadata, by name and value"
-        );
-        assert!(
-            exporter_metadata(&OtelConfig::default())
-                .expect("an empty list is fine")
-                .is_none(),
-            "no headers, no metadata call — the builder's defaults stand"
-        );
-        let folded = OtelConfig {
-            headers: vec![("Authorization".to_string(), "Bearer t".to_string())],
-            ..OtelConfig::default()
-        };
-        let metadata = exporter_metadata(&folded)
-            .expect("a name is read without case, as HTTP reads it")
-            .expect("a non-empty list");
-        assert_eq!(
-            metadata
-                .get("authorization")
-                .and_then(|value| value.to_str().ok()),
-            Some("Bearer t"),
-            "an uppercase name folds, the way the HTTP transport reads it"
-        );
-        let invalid = OtelConfig {
-            headers: vec![("x tenant".to_string(), "acme".to_string())],
-            ..OtelConfig::default()
-        };
-        let refused = exporter_metadata(&invalid)
-            .expect_err("a space is outside the metadata key syntax")
-            .to_string();
-        assert!(
-            refused.contains("x tenant"),
-            "the refusal names the pair: {refused}"
-        );
-        let control = OtelConfig {
-            headers: vec![("x-tenant".to_string(), "acme\nsecret".to_string())],
-            ..OtelConfig::default()
-        };
-        let refused = exporter_metadata(&control)
-            .expect_err("a control character is outside the metadata value syntax")
-            .to_string();
-        assert!(
-            refused.contains("x-tenant") && refused.contains("cannot carry"),
-            "the refusal names the header and the cause: {refused}"
-        );
-        assert!(
-            !refused.contains("secret"),
-            "the refusal never echoes the value: {refused}"
-        );
-        let twice = OtelConfig {
-            headers: vec![
-                ("x-tenant".to_string(), "first".to_string()),
-                ("x-tenant".to_string(), "second".to_string()),
-            ],
-            ..OtelConfig::default()
-        };
-        let metadata = exporter_metadata(&twice)
-            .expect("valid pairs build")
-            .expect("a non-empty list");
-        assert_eq!(
-            metadata
-                .get("x-tenant")
-                .and_then(|value| value.to_str().ok()),
-            Some("second"),
-            "a name given twice keeps its last value, as the HTTP map does"
         );
     }
 

@@ -202,10 +202,10 @@ pub struct OtelConfig {
     /// pair sent and the environment's other pairs stand. Names fold
     /// without case in configuration order, so a name given twice keeps its
     /// last value, and values travel verbatim. A name outside the header
-    /// syntax, or a value outside visible `ASCII`, fails the install rather
-    /// than being sent wrong, on either transport; over gRPC the pairs ride
-    /// as metadata. Empty by default, which sends exactly what was sent
-    /// before this field existed.
+    /// syntax, or a value outside visible `ASCII` (`0x20` through `0x7e`,
+    /// so a tab fails too), fails the install rather than being sent wrong,
+    /// on either transport; over gRPC the pairs ride as metadata. Empty by
+    /// default, which sends exactly what was sent before this field existed.
     pub headers: Vec<(String, String)>,
 }
 
@@ -353,7 +353,8 @@ pub enum OtelInstallError {
     /// feature — refused rather than quietly downgraded to HTTP, because a
     /// fallback would send metrics somewhere the host never configured; or
     /// a configured header a request cannot carry — a name outside the
-    /// header syntax, or a value outside visible `ASCII`. The first two
+    /// header syntax, or a value outside visible `ASCII` (`0x20` through
+    /// `0x7e`). The first two
     /// carry the SDK's own reason, the last names the header and never its
     /// value.
     #[error("OTLP exporter construction failed: {0}")]
@@ -733,8 +734,13 @@ fn build_metric_exporter(
 ///
 /// # Errors
 ///
-/// Every value is marked sensitive, so the `http` crate's own `Debug` and
-/// `Display` redact it wherever a value might otherwise be printed.
+/// A value must be visible `ASCII` — `0x20` through `0x7e`, space through
+/// tilde — decided here once for both transports: a tab is legal in a raw
+/// header value, and `HeaderValue` would pass it through, but a credential
+/// or tenant key carrying one is a host's mistake worth refusing rather
+/// than sending. Every value is marked sensitive, so the `http` crate's own
+/// `Debug` and `Display` redact it wherever a value might otherwise be
+/// printed.
 ///
 /// # Errors
 ///
@@ -748,6 +754,12 @@ fn configured_headers(
         let name = name.parse::<HeaderName>().map_err(|err| {
             OtelInstallError::Exporter(format!("header {name:?} is not a header name: {err}"))
         })?;
+        if !value.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+            return Err(OtelInstallError::Exporter(format!(
+                "header {:?} has a value outside visible ASCII",
+                name.as_str()
+            )));
+        }
         let mut value = HeaderValue::from_str(value).map_err(|err| {
             OtelInstallError::Exporter(format!(
                 "header {:?} has a value a header cannot carry: {err}",
@@ -1098,6 +1110,17 @@ mod tests {
         };
         let refused = configured_headers(&control)
             .expect_err("a control character is outside the header value syntax")
+            .to_string();
+        assert!(
+            refused.contains("x-tenant") && !refused.contains("secret"),
+            "the refusal names the header and never the value: {refused}"
+        );
+        let tabbed = OtelConfig {
+            headers: vec![("x-tenant".to_string(), "acme\tsecret".to_string())],
+            ..OtelConfig::default()
+        };
+        let refused = configured_headers(&tabbed)
+            .expect_err("a tab is outside visible ASCII, though a raw header value may carry it")
             .to_string();
         assert!(
             refused.contains("x-tenant") && !refused.contains("secret"),

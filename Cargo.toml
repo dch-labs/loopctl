@@ -53,11 +53,17 @@ regex = { version = "1.13.2", optional = true, default-features = false, feature
 base64 = { version = "0.23", optional = true }
 serde_yaml_ng = { version = "0.10", optional = true }
 schemars = { version = "1.2", optional = true }
-libc = { version = "0.2.183", optional = true }
 tempfile = { version = "3.0.2", optional = true }
 rmcp = { version = "3.4", optional = true, default-features = false, features = ["client", "server", "macros", "transport-async-rw", "transport-child-process", "transport-streamable-http-client-reqwest", "transport-io"] }
 ignore = { version = "0.4.15", optional = true }
 lru = { version = "0.19.0", optional = true }
+
+# Only the unix arm of the fs tools reaches `libc`, so it is a dependency
+# of unix targets alone: a windows build never links it, and cargo's
+# unused-dependency lint would otherwise flag every feature that pulls it
+# in on that target.
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2.183", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net", "io-util", "test-util"] }

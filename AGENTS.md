@@ -262,7 +262,9 @@ cross-compile legs; and the vector/client companion checks. The GitHub
 `security` job (`cargo deny --workspace --all-features check advisories`,
 so every member and every feature's optional dependencies are in the
 graph; `deny.toml` is the policy)
-runs beside `make ci`, not inside it.
+runs beside `make ci`, not inside it. `make affected` plans the legs a
+diff touches and runs just those — a convenience while a branch is in
+flight; `make ci` remains the merge gate.
 
 Deliberately **not** in `ci`: the `make conformance` and `make doc-census`
 *wrapper targets* — the single-threaded battery over recorded cassettes
@@ -283,9 +285,9 @@ that file is the list.
 Keep a Changelog; an `[Unreleased]` section always exists at the top.
 Every public-API PR updates it; breaks carry a migration note. **An
 entry states changes between versions and nothing else**: what was
-added/changed/fixed/removed, migrations, API names, wire shapes, pinning
-test names — never task ids, roadmap tags, review-round provenance, or
-process narrative. Enforced by the source-hygiene ratchet
+added/changed/fixed/removed, security advisories, migrations, API names, wire
+shapes, pinning test names — never task ids, roadmap tags, review-round
+provenance, or process narrative. Enforced by the source-hygiene ratchet
 (`tests/source_hygiene.rs`), which fails the build on planning metadata
 inside `CHANGELOG.md`. Development history belongs to the commit log.
 
@@ -317,7 +319,9 @@ The floors are proven, not asserted: `make floors` (nightly, the
 dependency to its minimum version in a temporary copy of the workspace
 and checks the copy, so a floor that no longer builds fails there rather
 than downstream. Raising a floor is a manifest change with a changelog
-entry; the script only proves what the manifest already claims.
+entry; the script only proves what the manifest already claims. The script,
+and the pins that drive it (`tests/dependency_floors.rs`), need `python3`
+3.11 or newer for `tomllib`; the pins skip where it is absent.
 
 ## 12. Git
 
@@ -383,6 +387,7 @@ working commands contributors and agents actually run:
 ```bash
 make ci              # the full gate — the target is the contract
 make -n ci           # print the live leg list; trust no prose count
+make affected        # the legs a diff touches (BASE=<ref>): a convenience; ci is the gate
 make test            # default, all-features, doctests, companions
 make lint            # auto-format (does not check)
 make floors          # every direct dependency at its minimum, in a temp copy (nightly)

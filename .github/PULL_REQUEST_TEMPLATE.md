@@ -9,6 +9,24 @@ PRs. -->
 
 <!-- The problem, the doc claim, or the issue this closes. -->
 
+## Changelog
+
+<!-- Every reader-visible change, one line each, in the Keep a Changelog
+vocabulary: Added / Changed / Fixed / Removed / Security — what differs for a
+reader of the version, not how it was built. "None" for tooling and tests.
+The lines land in CHANGELOG.md `[Unreleased]`, assembled by hand — no script
+writes the file. -->
+
+- <Added|Changed|Fixed|Removed|Security> — <what differs for a reader of the version>
+
+## Migration
+
+<!-- Only for breaking changes: what a host must change, concretely.
+"None" for every other PR. A breaking change also has a maintainer's
+go-ahead from an open issue (CONTRIBUTING §3). -->
+
+- <only for breaking changes: what a host must change>
+
 ## Checklist
 
 - [ ] `make ci` green from the crate root

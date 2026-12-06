@@ -1,6 +1,28 @@
-.PHONY: check test clippy fmt docs ci lint examples e2e e2e-providers e2e-ollama conformance check-default check-no-default check-features package-check floors redaction-minimal search_tools-minimal digest-canonical derive-consumer darwin-clippy windows-check vector-check vector-e2e client-check doc-census
+.PHONY: check test clippy fmt docs ci lint examples e2e e2e-providers e2e-ollama conformance check-default check-no-default check-features package-check affected affected-plan golden fs-golden derive-check providers provider-tests floors redaction-minimal search_tools-minimal digest-canonical derive-consumer darwin-clippy windows-check vector-check vector-e2e client-check doc-census
 
 ci: fmt package-check check check-default check-no-default check-features clippy test docs examples redaction-minimal search_tools-minimal digest-canonical derive-consumer darwin-clippy windows-check vector-check client-check
+
+affected:
+	@bash scripts/affected.sh --base $${BASE:-origin/master}
+
+affected-plan:
+	@bash scripts/affected.sh --base $${BASE:-origin/master} --print
+
+golden:
+	cargo test --all-features --test golden_requests
+
+fs-golden:
+	cargo test --all-features --test fs_golden
+
+derive-check:
+	cargo clippy --all-targets -p loopctl-derive -- -D warnings
+	cargo test -p loopctl-derive
+
+providers:
+	cargo test --all-features --lib provider::
+
+provider-tests:
+	cargo test --all-features --test provider_error_path --test provider_forensics --test provider_probes --test provider_survival --test provider_wires --test wire_tap
 
 check:
 	cargo check --all-features
@@ -11,9 +33,6 @@ check-default:
 check-no-default:
 	cargo clippy --all-targets --no-default-features -- -D warnings
 
-# Every provider feature compiles on its own, tests included: an all-features
-# build never shows a gate left on an item every provider needs, nor an item
-# whose gate a neighbour took.
 check-features:
 	cargo check --features openai --tests
 	cargo check --features anthropic --tests
@@ -81,7 +100,6 @@ examples:
 	cargo build -p loopctl-sqlite --examples
 	cargo build -p loopctl-otel --examples
 	cargo build -p loopctl-langfuse --examples
-	cargo build -p loopctl-hnsw --examples
 
 define PROBE_TEXT
 fn main() {
@@ -196,12 +214,13 @@ derive-consumer:
 vector-check:
 	cargo fmt --all --check --manifest-path crates/vector/Cargo.toml
 	cargo clippy --manifest-path crates/vector/Cargo.toml --all-targets -- -D warnings
-	cargo clippy --manifest-path crates/vector/Cargo.toml --no-default-features --all-targets -- -D warnings
+	cargo clippy --manifest-path crates/vector/Cargo.toml --no-default-features --features testing --all-targets -- -D warnings
 	cargo clippy --manifest-path crates/vector/Cargo.toml --no-default-features --features qdrant --all-targets -- -D warnings
 	cargo clippy --manifest-path crates/vector/Cargo.toml --no-default-features --features pgvector --all-targets -- -D warnings
 	cargo clippy --manifest-path crates/vector/Cargo.toml --all-targets --all-features -- -D warnings
 	cargo check --manifest-path crates/vector/Cargo.toml --all-features
 	RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path crates/vector/Cargo.toml --no-deps --all-features
+	RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path crates/vector/Cargo.toml --no-deps --no-default-features
 	cargo test --manifest-path crates/vector/Cargo.toml --lib --all-features
 	cargo test --manifest-path crates/vector/Cargo.toml --doc --all-features
 

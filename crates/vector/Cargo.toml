@@ -14,12 +14,12 @@ categories = ["api-bindings", "database"]
 
 [features]
 default = []
-qdrant = ["dep:qdrant-client"]
-pgvector = ["dep:pgvector", "dep:sqlx"]
-testing = []
+qdrant = ["dep:qdrant-client", "dep:loopctl"]
+pgvector = ["dep:pgvector", "dep:sqlx", "dep:loopctl"]
+testing = ["dep:loopctl"]
 
 [dependencies]
-loopctl = { path = "../..", version = "=0.7.0", default-features = false, features = ["vector_index"] }
+loopctl = { path = "../..", version = "=0.7.0", optional = true, default-features = false, features = ["vector_index"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 
@@ -58,3 +58,6 @@ let_underscore_must_use = "deny"
 
 [lints]
 workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

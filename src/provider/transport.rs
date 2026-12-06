@@ -1,6 +1,6 @@
 //! The transport seam's reqwest carrier.
 //!
-//! [`ReqwestTransport`](crate::provider::transport::ReqwestTransport) wraps a `reqwest::Client` in the crate's
+//! [`ReqwestTransport`] wraps a `reqwest::Client` in the crate's
 //! [`HttpTransport`] trait, so a provider client sends through the seam
 //! exactly as it did before the seam existed: the client's own pool,
 //! timeouts, and TLS settings stay authoritative, each request's headers

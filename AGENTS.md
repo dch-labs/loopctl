@@ -319,7 +319,9 @@ The floors are proven, not asserted: `make floors` (nightly, the
 dependency to its minimum version in a temporary copy of the workspace
 and checks the copy, so a floor that no longer builds fails there rather
 than downstream. Raising a floor is a manifest change with a changelog
-entry; the script only proves what the manifest already claims.
+entry; the script only proves what the manifest already claims. The script,
+and the pins that drive it (`tests/dependency_floors.rs`), need `python3`
+3.11 or newer for `tomllib`; the pins skip where it is absent.
 
 ## 12. Git
 

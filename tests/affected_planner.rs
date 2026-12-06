@@ -90,9 +90,13 @@ fn a_docs_only_diff_selects_exactly_the_light_legs() {
 }
 
 #[test]
-fn a_manifest_or_makefile_diff_selects_the_light_legs() {
+fn a_manifest_or_makefile_diff_selects_the_full_gate() {
     for path in ["Cargo.toml", "Makefile"] {
-        assert_eq!(plan(&[path]), vec!["package-check", "docs"], "{path}");
+        assert_eq!(
+            plan(&[path]),
+            vec!["ci"],
+            "{path}: a feature, a dependency, or a leg definition can reach every leg"
+        );
     }
 }
 
@@ -113,12 +117,17 @@ fn a_provider_test_diff_selects_the_provider_legs() {
     for path in [
         "tests/provider_wires.rs",
         "tests/provider_conformance.rs",
+        "tests/provider_error_path.rs",
         "tests/wire_tap.rs",
     ] {
         let legs = plan(&[path]);
         assert!(
             legs.contains(&"conformance".to_string()),
             "{path}: {legs:?}"
+        );
+        assert!(
+            legs.contains(&"provider-tests".to_string()),
+            "{path}: the changed integration test runs, not just compiles: {legs:?}"
         );
         assert!(!legs.contains(&"ci".to_string()), "{path}: {legs:?}");
     }
@@ -134,11 +143,16 @@ fn a_derive_diff_selects_the_derive_legs() {
 }
 
 #[test]
-fn a_golden_diff_selects_the_golden_leg() {
+fn a_golden_diff_selects_the_leg_that_reads_it() {
     assert_eq!(
         plan(&["tests/golden/openai_wire.json"]),
         vec!["golden"],
-        "a golden change reruns the golden binary"
+        "a request JSON change reruns golden_requests"
+    );
+    assert_eq!(
+        plan(&["tests/golden/fs/edit_found.golden"]),
+        vec!["fs-golden"],
+        "an fs fixture change reruns fs_golden, the binary that reads it"
     );
 }
 
@@ -164,6 +178,7 @@ fn a_mixed_diff_takes_the_union_in_ci_order() {
             "check-features",
             "providers",
             "conformance",
+            "provider-tests",
             "golden",
             "docs"
         ],
@@ -230,10 +245,11 @@ fn every_planned_leg_is_a_target_make_knows() {
         "src/provider/openai.rs",
         "crates/derive/src/lib.rs",
         "tests/golden/x.json",
+        "tests/golden/fs/x.golden",
         "README.md",
     ]);
     assert!(
-        legs.len() >= 6,
+        legs.len() >= 7,
         "the union covers the planner's own legs: {legs:?}"
     );
     for leg in legs {

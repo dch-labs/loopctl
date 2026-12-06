@@ -1,27 +1,27 @@
 //! External vector-store backends for loopctl's semantic memory.
 //!
-//! Two [`VectorIndex`](loopctl::memory::vector::VectorIndex) implementations that take semantic memory past
+//! Two [`VectorIndex`](https://docs.rs/loopctl/latest/loopctl/memory/vector/trait.VectorIndex.html) implementations that take semantic memory past
 //! a single process — a shared server tier and the Postgres a team
 //! already runs — each behind its own feature (`qdrant`, `pgvector`;
 //! `default = []` pulls nothing):
 //!
 //! | Store | Tier | The one-line story |
 //! |---|---|---|
-//! | [`LinearVectorIndex`](loopctl::memory::vector::LinearVectorIndex) | in-process, exact | The loopctl default: brute-force cosine, zero services, always right. |
+//! | [`LinearVectorIndex`](https://docs.rs/loopctl/latest/loopctl/memory/vector/struct.LinearVectorIndex.html) | in-process, exact | The loopctl default: brute-force cosine, zero services, always right. |
 //! | [`HnswIndex`](https://docs.rs/loopctl-hnsw) | in-process, ANN | Millions of vectors in RAM at ~90%+ recall; the `loopctl-hnsw` companion. |
-//! | [`QdrantIndex`](crate::qdrant::QdrantIndex) | server | The dedicated vector DB — memory shared across sessions and hosts, self-hosted or cloud. |
-//! | [`PgVectorIndex`](crate::pgvector::PgVectorIndex) | your Postgres | One table in the database most teams already run and back up; zero new infrastructure. |
+//! | [`QdrantIndex`](https://docs.rs/loopctl-vector/latest/loopctl_vector/qdrant/struct.QdrantIndex.html) | server | The dedicated vector DB — memory shared across sessions and hosts, self-hosted or cloud. |
+//! | [`PgVectorIndex`](https://docs.rs/loopctl-vector/latest/loopctl_vector/pgvector/struct.PgVectorIndex.html) | your Postgres | One table in the database most teams already run and back up; zero new infrastructure. |
 //!
 //! Every backend implements the same trait, so a
 //! `VectorMemoryStore` (the memory feature's store)
 //! swaps tiers with one constructor call and nothing else changes —
-//! same hybrid retrieval, same [`LoopMemory`](loopctl::memory::LoopMemory)
+//! same hybrid retrieval, same [`LoopMemory`](https://docs.rs/loopctl/latest/loopctl/memory/trait.LoopMemory.html)
 //! contract, same golden-set quality bar. Each backend auto-provisions
 //! its target on first use (collection, table, or on-disk dataset,
 //! create-if-absent, idempotent — and validates an existing target's
 //! vector shape before adopting it, so a mismatched reuse rejects at
 //! connect instead of failing on use), maps every failure to
-//! [`LoopError::Memory`](loopctl::error::LoopError::Memory) with the
+//! [`LoopError::Memory`](https://docs.rs/loopctl/latest/loopctl/error/enum.LoopError.html#variant.Memory) with the
 //! backend's message preserved but bounded, and emits the same
 //! `loopctl.vector.index.search` metric event the in-process indexes
 //! emit — one uniform stream across all four tiers.

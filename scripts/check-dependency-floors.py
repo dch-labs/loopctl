@@ -41,7 +41,6 @@ PACKAGE_FILES = ("build.rs", "rust-toolchain", "rust-toolchain.toml")
 IGNORED = shutil.ignore_patterns("target")
 TARGET_DIR = ROOT / "target" / "floors"
 SECTION_HEADER = re.compile(r"^\s*\[([^\]]+)\]\s*$")
-TARGET_HEADER = re.compile(r"^target\.(.+)\.(dependencies|dev-dependencies|build-dependencies)$")
 BARE_REQUIREMENT = re.compile(r'^(\s*)([A-Za-z0-9_-]+)\s*=\s*"([^"]+)"(.*)$', re.DOTALL)
 TABLE_OPENING = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*=\s*\{")
 INLINE_VERSION = re.compile(r'(\bversion\s*=\s*)"([^"]+)"')
@@ -91,17 +90,24 @@ def floor_of(requirement: str) -> str:
 def canonical_table(header: str) -> str:
     """Key a manifest table header the way ``direct_requirements`` reports it.
 
-    A per-target header keeps its target with the quoting a manifest writes
-    it with removed, so ``[target.'cfg(unix)'.dependencies]`` and the parsed
-    ``target`` → ``cfg(unix)`` → ``dependencies`` path meet on one key.
+    A per-target header is decoded as TOML, so a target a manifest writes
+    with quotes or escaped quotes meets the ``tomllib``-decoded key on one
+    string; anything that does not decode to one target and one table is
+    left as written.
     """
-    match = TARGET_HEADER.match(header)
-    if match is None:
+    if not header.startswith("target."):
         return header
-    target = match.group(1).strip()
-    if len(target) >= 2 and target[0] == target[-1] and target[0] in "'\"":
-        target = target[1:-1]
-    return f"target.{target}.{match.group(2)}"
+    try:
+        decoded = tomllib.loads(f"[{header}]")
+    except tomllib.TOMLDecodeError:
+        return header
+    tables = decoded.get("target", {})
+    if len(tables) != 1:
+        return header
+    target, sections = next(iter(tables.items()))
+    if len(sections) != 1:
+        return header
+    return f"target.{target}.{next(iter(sections))}"
 
 
 def direct_requirements(manifest: Path, label: str) -> dict[tuple[str, str], str]:

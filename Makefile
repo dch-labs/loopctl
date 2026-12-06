@@ -1,4 +1,4 @@
-.PHONY: check test clippy fmt docs ci lint examples e2e e2e-providers e2e-ollama conformance check-default check-no-default check-features package-check affected affected-plan golden derive-check providers floors redaction-minimal search_tools-minimal digest-canonical derive-consumer darwin-clippy windows-check vector-check vector-e2e client-check doc-census
+.PHONY: check test clippy fmt docs ci lint examples e2e e2e-providers e2e-ollama conformance check-default check-no-default check-features package-check affected affected-plan golden fs-golden derive-check providers provider-tests floors redaction-minimal search_tools-minimal digest-canonical derive-consumer darwin-clippy windows-check vector-check vector-e2e client-check doc-census
 
 ci: fmt package-check check check-default check-no-default check-features clippy test docs examples redaction-minimal search_tools-minimal digest-canonical derive-consumer darwin-clippy windows-check vector-check client-check
 
@@ -11,12 +11,18 @@ affected-plan:
 golden:
 	cargo test --all-features --test golden_requests
 
+fs-golden:
+	cargo test --all-features --test fs_golden
+
 derive-check:
 	cargo clippy --all-targets -p loopctl-derive -- -D warnings
 	cargo test -p loopctl-derive
 
 providers:
 	cargo test --all-features --lib provider::
+
+provider-tests:
+	cargo test --all-features --test provider_error_path --test provider_forensics --test provider_probes --test provider_survival --test provider_wires --test wire_tap
 
 check:
 	cargo check --all-features
@@ -214,6 +220,7 @@ vector-check:
 	cargo clippy --manifest-path crates/vector/Cargo.toml --all-targets --all-features -- -D warnings
 	cargo check --manifest-path crates/vector/Cargo.toml --all-features
 	RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path crates/vector/Cargo.toml --no-deps --all-features
+	RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path crates/vector/Cargo.toml --no-deps --no-default-features
 	cargo test --manifest-path crates/vector/Cargo.toml --lib --all-features
 	cargo test --manifest-path crates/vector/Cargo.toml --doc --all-features
 

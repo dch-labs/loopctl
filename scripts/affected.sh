@@ -6,7 +6,9 @@
 # in flight. The plan is the union of the legs each changed path maps to,
 # emitted in `make ci` order, and one path that maps to the full gate
 # makes the whole plan the full gate — a leg list that quietly skipped a
-# leg would be worse than no list at all.
+# leg would be worse than no list at all. `Cargo.toml` and the `Makefile`
+# map to the full gate for the same reason: a feature, a dependency, or a
+# leg definition can reach any of them.
 #
 # Usage:
 #   scripts/affected.sh [--base REF] [--print] [--stdin]
@@ -54,11 +56,12 @@ done
 legs_for() {
     case "$1" in
         crates/derive/*) printf '%s\n' derive-check derive-consumer ;;
-        src/provider/*|tests/provider_*|tests/wire_tap.rs)
-            printf '%s\n' providers check-features conformance
-            ;;
+        tests/golden/fs/*) printf '%s\n' fs-golden ;;
         tests/golden/*) printf '%s\n' golden ;;
-        *.md|Cargo.toml|Makefile) printf '%s\n' package-check docs ;;
+        src/provider/*|tests/provider_*|tests/wire_tap.rs)
+            printf '%s\n' providers check-features conformance provider-tests
+            ;;
+        *.md) printf '%s\n' package-check docs ;;
         *) printf '%s\n' ci ;;
     esac
 }
@@ -78,7 +81,7 @@ fi
 
 order=(
     fmt package-check check check-default check-no-default check-features
-    providers conformance golden clippy test docs examples
+    providers conformance provider-tests golden fs-golden clippy test docs examples
     redaction-minimal search_tools-minimal digest-canonical derive-check
     derive-consumer darwin-clippy windows-check vector-check client-check
 )

@@ -143,6 +143,24 @@ mod forensics;
 ))]
 pub(crate) use forensics::RateLimitSlot;
 
+#[cfg(feature = "providers")]
+pub mod transport;
+
+#[cfg(any(
+    feature = "openai",
+    feature = "anthropic",
+    feature = "gemini",
+    feature = "bedrock"
+))]
+use crate::transport::{Header, HttpTransport, TransportRequest, TransportResponse};
+#[cfg(any(
+    feature = "openai",
+    feature = "anthropic",
+    feature = "gemini",
+    feature = "bedrock"
+))]
+use std::sync::Arc;
+
 /// Extract the payload of an SSE `data:` field line, or `None` for any other
 /// line.
 ///
@@ -280,19 +298,25 @@ pub(super) const MAX_RESPONSE_BODY: usize = 10 * 1024 * 1024;
 /// via the header pre-check or the streaming cap), or on a transport error
 /// reading the body.
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
-pub(super) async fn read_bounded_body(resp: reqwest::Response) -> Result<bytes::Bytes, ApiError> {
-    if let Some(len) = resp.content_length()
+pub(super) async fn read_bounded_body(
+    response: TransportResponse,
+) -> Result<bytes::Bytes, ApiError> {
+    let mut response = response;
+    if let Some(len) = response.content_length()
         && usize::try_from(len).map_or(true, |n| n > MAX_RESPONSE_BODY)
     {
         return Err(ApiError::http(format!(
             "response body too large: declared {len} bytes (max {MAX_RESPONSE_BODY})"
         )));
     }
-    let mut stream = resp.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk =
-            chunk.map_err(|e| ApiError::http(format!("error reading response body: {e}")))?;
+    while let Some(chunk) = response.body.next().await {
+        let chunk = chunk.map_err(|e| {
+            ApiError::http(format!(
+                "error reading response body: {}",
+                transport::failure_text(&e)
+            ))
+        })?;
         buf.extend_from_slice(&chunk);
         if buf.len() > MAX_RESPONSE_BODY {
             return Err(ApiError::http(format!(
@@ -395,16 +419,16 @@ pub(super) fn refuse_images(
 /// printable text for logs, and an oversized body yields an empty one —
 /// its status alone classifies the error.
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
-pub(super) async fn read_error_body(resp: reqwest::Response) -> Vec<u8> {
-    if let Some(len) = resp.content_length()
+pub(super) async fn read_error_body(response: TransportResponse) -> Vec<u8> {
+    let mut response = response;
+    if let Some(len) = response.content_length()
         && usize::try_from(len).map_or(true, |n| n > MAX_ERROR_BODY)
     {
         return Vec::new();
     }
-    let mut stream = resp.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
     while buf.len() < MAX_ERROR_BODY
-        && let Some(chunk) = stream.next().await
+        && let Some(chunk) = response.body.next().await
     {
         match chunk {
             Ok(bytes) => {
@@ -509,27 +533,70 @@ pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
     feature = "bedrock"
 ))]
 async fn response_failure_error(
-    resp: reqwest::Response,
+    response: TransportResponse,
     rate_limit: Option<&RateLimitSlot>,
     exchange: &mut wire::WireTapExchange,
 ) -> ApiError {
-    let status = resp.status();
-    let retry_after = resp
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
+    let status = response.status;
+    let retry_after = response
+        .header("retry-after")
         .and_then(crate::api::error::parse_retry_after);
-    let meta = forensics::capture_provider_meta(resp.headers());
+    let meta = forensics::capture_provider_meta(&response.headers);
     if let Some(slot) = rate_limit {
-        slot.record(resp.headers());
+        slot.record(&response.headers);
     }
-    forensics::log_wire_failure(status.as_u16(), &meta);
-    exchange.on_response(resp.status().as_u16(), resp.headers());
-    let body = read_error_body(resp).await;
+    forensics::log_wire_failure(status, &meta);
+    exchange.on_response(status, &response.headers);
+    let body = read_error_body(response).await;
     exchange.on_chunk("", &body);
     let body_text = String::from_utf8_lossy(&body).into_owned();
-    let error = classify_error_response(status.as_u16(), body_text, retry_after, meta);
+    let error = classify_error_response(status, body_text, retry_after, meta);
     std::mem::take(exchange).fail(error)
+}
+
+/// Send one request through the transport and classify what came back.
+///
+/// The single site every provider request passes through once it is a
+/// [`TransportRequest`]: the exchange opens for the host's tap as the
+/// request leaves, and a transport-level failure ends it with the error
+/// and nothing else. A success records the rate-limit slot, reports the
+/// response head, and hands the response back with the exchange still
+/// open, for the caller's body read to report. Any other status runs
+/// [`response_failure_error`], which reports the head and the diagnostic
+/// body itself before failing the exchange — so a tap sees each callback
+/// exactly once, in order, and auth, throttle, and server failures keep
+/// the variants and the forensics they always carried, whatever carrier
+/// served the exchange.
+///
+/// # Errors
+///
+/// Returns [`ApiError::http`] when the transport could not reach or read
+/// the wire, or the classified variant for any non-success status.
+#[cfg(any(
+    feature = "openai",
+    feature = "anthropic",
+    feature = "gemini",
+    feature = "bedrock"
+))]
+pub(super) async fn send_checked(
+    transport: &dyn HttpTransport,
+    request: TransportRequest,
+    rate_limit: Option<&RateLimitSlot>,
+    wire: &wire::WireSlot,
+) -> Result<(TransportResponse, wire::WireTapExchange), ApiError> {
+    let mut exchange = wire.begin(&request);
+    let response = match transport.send(request).await {
+        Ok(response) => response,
+        Err(error) => return Err(exchange.fail(error)),
+    };
+    if response.is_success() {
+        if let Some(slot) = rate_limit {
+            slot.record(&response.headers);
+        }
+        exchange.on_response(response.status, &response.headers);
+        return Ok((response, exchange));
+    }
+    Err(response_failure_error(response, rate_limit, &mut exchange).await)
 }
 
 /// Send a credentialed GET and hand back a success response, classifying
@@ -559,36 +626,15 @@ async fn response_failure_error(
     feature = "bedrock"
 ))]
 pub(super) async fn get_checked(
-    client: &reqwest::Client,
+    transport: &dyn HttpTransport,
     url: &str,
-    headers: &[(reqwest::header::HeaderName, reqwest::header::HeaderValue)],
+    headers: Vec<Header>,
     rate_limit: Option<&RateLimitSlot>,
     wire: &wire::WireSlot,
-) -> Result<(reqwest::Response, wire::WireTapExchange), ApiError> {
-    let mut exchange = wire.begin(
-        "GET",
-        url,
-        headers.iter().map(|(name, value)| (name.as_str(), value)),
-        &[],
-    );
-    let request = headers.iter().fold(client.get(url), |req, (name, value)| {
-        req.header(name.clone(), value.clone())
-    });
-    let resp = match request.timeout(PROBE_TIMEOUT).send().await {
-        Ok(resp) => resp,
-        Err(error) => {
-            forensics::log_transport_failure(&error.to_string());
-            return Err(exchange.fail(ApiError::http(error.to_string())));
-        }
-    };
-    if resp.status().is_success() {
-        if let Some(slot) = rate_limit {
-            slot.record(resp.headers());
-        }
-        exchange.on_response(resp.status().as_u16(), resp.headers());
-        return Ok((resp, exchange));
-    }
-    Err(response_failure_error(resp, rate_limit, &mut exchange).await)
+) -> Result<(TransportResponse, wire::WireTapExchange), ApiError> {
+    let mut request = TransportRequest::get(url, headers);
+    request.deadline = Some(PROBE_TIMEOUT);
+    send_checked(transport, request, rate_limit, wire).await
 }
 
 /// Read the entries array out of an answered listing document.
@@ -631,23 +677,25 @@ pub(crate) fn listing_entries<'a>(
 /// [`ApiError`] variants.
 ///
 /// The single HTTP-error construction site shared by the provider clients:
-/// it sends the request with `headers` applied, and on a non-success status
-/// it reads the `Retry-After` header while the response is still in hand,
-/// reads the diagnostic body capped at [`MAX_ERROR_BODY`] bytes, and maps the
-/// status via [`classify_error_response`]. Callers therefore get the right
+/// it builds the request — `headers` applied, the body serialized once,
+/// a JSON content type added when the caller named none — and hands it to
+/// the transport through [`send_checked`], which on a non-success status
+/// reads the `Retry-After` header while the response is in hand, reads the
+/// diagnostic body capped at [`MAX_ERROR_BODY`] bytes, and maps the status
+/// via [`classify_error_response`]. Callers therefore get the right
 /// variant — auth rejections as [`ApiError::Auth`], rate limits with the
 /// server-advised delay as [`ApiError::RateLimit`] — without each provider
 /// re-implementing (and drifting on) the same branches. Header values are
 /// applied verbatim: callers mark credential headers sensitive
-/// ([`HeaderValue::set_sensitive`](reqwest::header::HeaderValue::set_sensitive))
-/// so they are redacted in debug output and never indexed into HTTP/2's
-/// header-compression table.
+/// ([`Header::sensitive`]) so they are redacted in debug output, never
+/// indexed into HTTP/2's header-compression table, and scrubbed by a
+/// recorder.
 ///
 /// This is also the single provider-forensics site: every response,
 /// success or failure, has its request-id and `x-ratelimit-*` headers read
-/// here while it is in hand — the diagnostic-body read below consumes the
-/// response, and these headers are never reachable again. A failure error
-/// carries the captured
+/// by [`send_checked`] while it is in hand — the diagnostic-body read
+/// consumes the response, and these headers are never reachable again. A
+/// failure error carries the captured
 /// [`ProviderMeta`](crate::api::error::ProviderMeta); when `rate_limit` is
 /// given, its slot records the snapshot from every response (cleared when a
 /// response reports no family, rearmed for the bounded low-water event).
@@ -657,71 +705,21 @@ pub(crate) fn listing_entries<'a>(
 ///
 /// # Errors
 ///
-/// Returns [`ApiError::http`] when the request fails at the transport level,
-/// or the classified variant for any non-success status.
+/// Returns [`ApiError::http`] when the request fails at the transport level
+/// or its body cannot be serialized, or the classified variant for any
+/// non-success status.
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
 pub(super) async fn post_json_checked(
-    client: &reqwest::Client,
+    transport: &dyn HttpTransport,
     url: &str,
-    headers: &[(reqwest::header::HeaderName, reqwest::header::HeaderValue)],
+    headers: Vec<Header>,
     body: &serde_json::Value,
     rate_limit: Option<&RateLimitSlot>,
     wire: &wire::WireSlot,
-) -> Result<(reqwest::Response, wire::WireTapExchange), ApiError> {
-    let request = headers.iter().fold(client.post(url), |req, (name, value)| {
-        req.header(name.clone(), value.clone())
-    });
-    let mut exchange = wire::WireTapExchange::detached();
-    let request = if wire.is_live() {
-        let bytes = serde_json::to_vec(body).map_err(|error| {
-            ApiError::http(format!("request body serialization failed: {error}"))
-        })?;
-        let content_type = (!headers
-            .iter()
-            .any(|(name, _)| *name == reqwest::header::CONTENT_TYPE))
-        .then(|| {
-            (
-                reqwest::header::CONTENT_TYPE,
-                reqwest::header::HeaderValue::from_static("application/json"),
-            )
-        });
-        exchange = wire.begin(
-            "POST",
-            url,
-            headers
-                .iter()
-                .map(|(name, value)| (name.as_str(), value))
-                .chain(
-                    content_type
-                        .iter()
-                        .map(|(name, value)| (name.as_str(), value)),
-                ),
-            &bytes,
-        );
-        let request = match content_type {
-            Some((name, value)) => request.header(name, value),
-            None => request,
-        };
-        request.body(bytes)
-    } else {
-        request.json(body)
-    };
-    let resp = match request.send().await {
-        Ok(resp) => resp,
-        Err(error) => {
-            forensics::log_transport_failure(&error.to_string());
-            return Err(exchange.fail(ApiError::http(error.to_string())));
-        }
-    };
-    let status = resp.status();
-    if status.is_success() {
-        if let Some(slot) = rate_limit {
-            slot.record(resp.headers());
-        }
-        exchange.on_response(resp.status().as_u16(), resp.headers());
-        return Ok((resp, exchange));
-    }
-    Err(response_failure_error(resp, rate_limit, &mut exchange).await)
+) -> Result<(TransportResponse, wire::WireTapExchange), ApiError> {
+    let request = TransportRequest::post_json(url, headers, body)
+        .map_err(|error| ApiError::http(format!("request body serialization failed: {error}")))?;
+    send_checked(transport, request, rate_limit, wire).await
 }
 
 /// Shared HTTP-client configuration embedded by every provider builder.
@@ -769,6 +767,16 @@ pub(super) struct HttpClientConfig {
     /// client, not here.
     http: Option<reqwest::Client>,
 
+    /// A transport installed with [`with_transport`](Self::with_transport),
+    /// the seam's spelling of an injected carrier.
+    ///
+    /// When set, [`build_transport`](Self::build_transport) hands it back
+    /// as the client's carrier whatever `http` holds — a builder that
+    /// named both sends through this one — while [`build`](Self::build)
+    /// still answers about the `reqwest::Client` alone. The pool/TCP knobs
+    /// are ignored, exactly as for an injected client.
+    transport: Option<Arc<dyn HttpTransport>>,
+
     /// Maximum idle connections kept alive per host.
     ///
     /// `None` defers to reqwest's default (unlimited). Set to a small value
@@ -804,6 +812,7 @@ impl Default for HttpClientConfig {
             timeout: Duration::from_mins(2),
             connect_timeout: Duration::from_secs(10),
             http: None,
+            transport: None,
             pool_max_idle_per_host: None,
             pool_idle_timeout: None,
             tcp_keepalive: None,
@@ -844,6 +853,39 @@ impl HttpClientConfig {
     pub(super) fn with_http_client(mut self, client: reqwest::Client) -> Self {
         self.http = Some(client);
         self
+    }
+
+    /// Install the transport every request of the built client goes through.
+    ///
+    /// The seam's spelling of [`with_http_client`](Self::with_http_client):
+    /// any [`HttpTransport`] — the reqwest carrier, a cassette replayer, a
+    /// test double — becomes the client's carrier, and the pool/TCP knobs
+    /// are ignored exactly as for an injected client. A builder that names
+    /// both sends through the transport.
+    #[must_use]
+    pub(super) fn with_transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
+        self.transport = Some(transport);
+        self
+    }
+
+    /// Build the transport every request of the built client goes through.
+    ///
+    /// A transport installed with [`with_transport`](Self::with_transport)
+    /// is handed back as installed. Otherwise the client this
+    /// configuration [`builds`](Self::build) — the injected one, or a fresh
+    /// one with the configured timeouts and pool knobs — is wrapped in the
+    /// reqwest carrier, so a client built without a transport sends exactly
+    /// as it did before the seam existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError`] when `reqwest::Client::builder().build()`
+    /// fails, exactly as [`build`](Self::build) does.
+    pub(super) fn build_transport(mut self) -> Result<Arc<dyn HttpTransport>, ApiError> {
+        if let Some(installed) = self.transport.take() {
+            return Ok(installed);
+        }
+        Ok(Arc::new(transport::ReqwestTransport::new(self.build()?)))
     }
 
     /// Set the maximum idle connections kept alive per host.
@@ -2968,6 +3010,54 @@ mod tests {
     }
 
     #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
+    /// A transport that answers nothing; its name is what the pins read.
+    #[derive(Debug)]
+    struct NamedTransport(&'static str);
+
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
+    impl HttpTransport for NamedTransport {
+        fn send(
+            &self,
+            _request: TransportRequest,
+        ) -> crate::transport::BoxSendFuture<Result<TransportResponse, ApiError>> {
+            Box::pin(async { Err(ApiError::http("a named transport never answers")) })
+        }
+
+        fn name(&self) -> &'static str {
+            self.0
+        }
+    }
+
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
+    #[test]
+    fn build_transport_wraps_a_configured_client_in_the_reqwest_carrier() {
+        let transport = HttpClientConfig::default()
+            .with_pool_max_idle_per_host(4)
+            .build_transport()
+            .expect("a default configuration builds");
+        assert_eq!(
+            transport.name(),
+            "reqwest",
+            "no transport installed: the configured client is wrapped"
+        );
+    }
+
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
+    #[test]
+    fn build_transport_hands_back_an_installed_transport_over_an_injected_client() {
+        let transport = HttpClientConfig::default()
+            .with_http_client(reqwest::Client::new())
+            .with_transport(Arc::new(NamedTransport("installed")))
+            .build_transport()
+            .expect("an installed transport needs no client");
+        assert_eq!(
+            transport.name(),
+            "installed",
+            "a builder that names both sends through the transport"
+        );
+    }
+
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
     async fn serve_once(
         status: u16,
         headers: String,
@@ -2997,10 +3087,9 @@ mod tests {
     }
 
     #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
-    async fn get_response(url: &str) -> reqwest::Response {
-        reqwest::Client::new()
-            .get(url)
-            .send()
+    async fn get_response(url: &str) -> TransportResponse {
+        transport::ReqwestTransport::new(reqwest::Client::new())
+            .send(TransportRequest::get(url, Vec::new()))
             .await
             .expect("request to test server must succeed")
     }

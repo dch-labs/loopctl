@@ -22,6 +22,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use futures::stream::Stream;
 use serde_json::Value;
@@ -37,6 +38,7 @@ use crate::stream::{
 use crate::structured::ToolConstraint;
 use crate::structured::tighten_json_schema;
 use crate::tool::ToolSchema;
+use crate::transport::{Header, HttpTransport, TransportResponse};
 
 /// Default Generative Language API endpoint used when a builder sets none.
 ///
@@ -70,11 +72,14 @@ const THINKING_PART_INDEX: usize = 1;
 /// Implements [`ApiClient`] by translating between the framework's
 /// [`StreamEvent`] protocol and the Gemini Streaming Generate Content API.
 pub struct GeminiClient {
-    /// The underlying HTTP client (connection-pooled `reqwest::Client`).
+    /// The transport every request is sent through.
     ///
-    /// Created once at build time with the configured timeouts; reused
-    /// across all requests for connection pooling.
-    http: reqwest::Client,
+    /// The reqwest carrier over the configured client unless a host
+    /// installed its own with
+    /// [`with_transport`](GeminiClientBuilder::with_transport); created once
+    /// at build time and shared by every request, so the connection pool
+    /// underneath is reused.
+    transport: Arc<dyn HttpTransport>,
 
     /// The host's wire tap, installed with
     /// [`with_wire_tap`](GeminiClientBuilder::with_wire_tap) under the `wire-tap`
@@ -265,18 +270,13 @@ impl GeminiClient {
     /// deadline, or the classified variant for a non-success status.
     async fn fetch_model_listing(
         &self,
-    ) -> Result<(reqwest::Response, super::wire::WireTapExchange), ApiError> {
-        let mut key_header = reqwest::header::HeaderValue::from_str(&self.api_key)
-            .map_err(|e| ApiError::auth_invalid_key(format!("invalid api key header: {e}")))?;
-        key_header.set_sensitive(true);
+    ) -> Result<(TransportResponse, super::wire::WireTapExchange), ApiError> {
+        let key_header = key_header(&self.api_key)?;
         let url = format!("{}/models", self.base_url);
         super::get_checked(
-            &self.http,
+            self.transport.as_ref(),
             &url,
-            &[(
-                reqwest::header::HeaderName::from_static("x-goog-api-key"),
-                key_header,
-            )],
+            vec![key_header],
             Some(&self.rate_limit),
             &self.wire_slot(),
         )
@@ -432,6 +432,7 @@ impl GeminiClient {
     /// installed tap sees every request the client makes; with none
     /// installed the slot is empty and each exchange reports nothing. The
     /// `wire-tap` feature off compiles the slot to the empty shape.
+    #[cfg_attr(not(feature = "wire-tap"), allow(clippy::unused_self))]
     fn wire_slot(&self) -> super::wire::WireSlot {
         #[cfg(feature = "wire-tap")]
         return super::wire::WireSlot::new(self.wire_tap.clone());
@@ -454,29 +455,32 @@ impl GeminiClient {
     /// Returns [`ApiError`] if the request fails or the server
     /// responds with a non-success status code.
     async fn post_content(
-        http: &reqwest::Client,
+        transport: &dyn HttpTransport,
         url: &str,
         api_key: &str,
         body: &Value,
         rate_limit: Option<&super::RateLimitSlot>,
         wire: &super::wire::WireSlot,
-    ) -> Result<(reqwest::Response, super::wire::WireTapExchange), ApiError> {
-        let mut key_header = reqwest::header::HeaderValue::from_str(api_key)
-            .map_err(|e| ApiError::auth_invalid_key(format!("invalid api key header: {e}")))?;
-        key_header.set_sensitive(true);
-        super::post_json_checked(
-            http,
-            url,
-            &[(
-                reqwest::header::HeaderName::from_static("x-goog-api-key"),
-                key_header,
-            )],
-            body,
-            rate_limit,
-            wire,
-        )
-        .await
+    ) -> Result<(TransportResponse, super::wire::WireTapExchange), ApiError> {
+        let key_header = key_header(api_key)?;
+        super::post_json_checked(transport, url, vec![key_header], body, rate_limit, wire).await
     }
+}
+
+/// The `x-goog-api-key` header for one Gemini key, marked sensitive.
+///
+/// The single construction site for the credential header the generation
+/// path and the model listing both send: the mark keeps the key out of
+/// debug output and of HTTP/2's header-compression table.
+///
+/// # Errors
+///
+/// Returns [`ApiError::auth_invalid_key`] when the key cannot form a header
+/// value (non-ASCII or control characters).
+fn key_header(api_key: &str) -> Result<Header, ApiError> {
+    reqwest::header::HeaderValue::from_str(api_key)
+        .map_err(|e| ApiError::auth_invalid_key(format!("invalid api key header: {e}")))?;
+    Ok(Header::sensitive("x-goog-api-key", api_key))
 }
 
 /// Normalize a function call's `args` field into the tool-call input.
@@ -581,7 +585,7 @@ impl ApiClient for GeminiClient {
         Box::pin(async move {
             let started = std::time::Instant::now();
             let (response, exchange) = self.fetch_model_listing().await?;
-            let meta = crate::provider::forensics::capture_provider_meta(response.headers());
+            let meta = crate::provider::forensics::capture_provider_meta(&response.headers);
             exchange.end_ok();
             let mut report = crate::api::probe::PingReport::new(started.elapsed());
             if let Some(rate_limit) = meta.rate_limit {
@@ -624,7 +628,7 @@ impl ApiClient for GeminiClient {
 
         Box::pin(async move {
             let (resp, mut exchange) = Self::post_content(
-                &self.http,
+                self.transport.as_ref(),
                 &url,
                 &self.api_key,
                 &body,
@@ -632,7 +636,7 @@ impl ApiClient for GeminiClient {
                 &self.wire_slot(),
             )
             .await?;
-            let meta = crate::provider::forensics::capture_provider_meta(resp.headers());
+            let meta = crate::provider::forensics::capture_provider_meta(&resp.headers);
             let resp = match super::read_bounded_body(resp).await {
                 Ok(resp) => resp,
                 Err(error) => return Err(exchange.fail(error.with_provider_meta(meta.clone()))),
@@ -683,16 +687,17 @@ impl ApiClient for GeminiClient {
             .clone()
             .unwrap_or_else(|| crate::error::recover_guard(self.model.lock()).clone());
         let url = self.stream_url_for_model(&model);
-        let http = self.http.clone();
+        let transport = Arc::clone(&self.transport);
         let api_key = self.api_key.clone();
         let rate_limit = self.rate_limit.clone();
         let tap = self.wire_slot();
 
         Box::pin(async_stream::try_stream! {
             let (resp, mut exchange) =
-                Self::post_content(&http, &url, &api_key, &body, Some(&rate_limit), &tap).await?;
-            let meta = crate::provider::forensics::capture_provider_meta(resp.headers());
-            let mut sse = SseReader::from_response(resp);
+                Self::post_content(transport.as_ref(), &url, &api_key, &body, Some(&rate_limit), &tap)
+                    .await?;
+            let meta = crate::provider::forensics::capture_provider_meta(&resp.headers);
+            let mut sse = SseReader::new(resp);
             let mut emitter = StreamEmitter::default();
 
             loop {
@@ -706,9 +711,6 @@ impl ApiClient for GeminiClient {
                 };
                 emitter.process_chunk(&data);
                 if emitter.error_recorded() {
-                    // The provider's error frame: handed over before the
-                    // loop ends, since the blank line that would end it is
-                    // never read. The end that follows reports the failure.
                     let frame = sse.take_frame();
                     if !frame.is_empty() {
                         exchange.on_chunk("", &frame);
@@ -730,10 +732,6 @@ impl ApiClient for GeminiClient {
             let finish = emitter
                 .finish()
                 .map_err(|error| exchange.report_error(error.with_provider_meta(meta.clone())))?;
-            // The body is read to its end and decoded, so the exchange is
-            // complete before its terminal events leave: a consumer that
-            // stops at the MessageStop still sees it completed, never
-            // cancelled.
             exchange.end_ok();
             for ev in finish {
                 yield ev;
@@ -776,7 +774,7 @@ impl ApiClient for GeminiClient {
         let url = self.generate_url_for_model(&model);
         Box::pin(async move {
             let (resp, mut exchange) = Self::post_content(
-                &self.http,
+                self.transport.as_ref(),
                 &url,
                 &self.api_key,
                 &body,
@@ -784,7 +782,7 @@ impl ApiClient for GeminiClient {
                 &self.wire_slot(),
             )
             .await?;
-            let meta = crate::provider::forensics::capture_provider_meta(resp.headers());
+            let meta = crate::provider::forensics::capture_provider_meta(&resp.headers);
             let resp = match super::read_bounded_body(resp).await {
                 Ok(resp) => resp,
                 Err(error) => return Err(exchange.fail(error.with_provider_meta(meta.clone()))),
@@ -979,14 +977,76 @@ impl GeminiClientBuilder {
         self
     }
 
+    /// Send every request through a transport of the host's choosing.
+    ///
+    /// The client builds the same request it always built — method, URL,
+    /// headers with the credential marked sensitive, the serialized body
+    /// — and hands it to `transport` instead of the reqwest carrier; a
+    /// cassette replayer, a recording proxy, or a test double stands in
+    /// for the network without a byte of the client changing. A builder
+    /// that also named a client with
+    /// [`with_http_client`](Self::with_http_client) sends through the
+    /// transport; the pool and timeout knobs are ignored either way.
+    /// # Example
+    ///
+    /// A double answering the model listing from memory, so the client
+    /// never opens a connection:
+    ///
+    /// ```
+    /// # async fn example() -> Result<(), loopctl::api::error::ApiError> {
+    /// use loopctl::api::ApiClient;
+    /// use loopctl::api::error::ApiError;
+    /// use loopctl::provider::GeminiClient;
+    /// use loopctl::transport::{
+    ///     BoxSendFuture, HttpTransport, TransportRequest, TransportResponse,
+    /// };
+    /// use std::sync::Arc;
+    ///
+    /// #[derive(Debug)]
+    /// struct ListingDouble;
+    ///
+    /// impl HttpTransport for ListingDouble {
+    ///     fn send(
+    ///         &self,
+    ///         _request: TransportRequest,
+    ///     ) -> BoxSendFuture<Result<TransportResponse, ApiError>> {
+    ///         let body = br#"{"models":[{"name":"models/gemini-test"}]}"#.to_vec();
+    ///         Box::pin(async move {
+    ///             Ok(TransportResponse::from_bytes(200, Vec::new(), body))
+    ///         })
+    ///     }
+    ///
+    ///     fn name(&self) -> &'static str {
+    ///         "listing-double"
+    ///     }
+    /// }
+    ///
+    /// let client = GeminiClient::builder()
+    ///     .with_api_key("gemini-test-key")
+    ///     .with_transport(Arc::new(ListingDouble))
+    ///     .build()?;
+    /// let models = client.list_models().await?;
+    /// assert_eq!(models[0].id, "gemini-test");
+    /// # Ok::<(), ApiError>(())
+    /// # }
+    /// # fn main() {
+    /// #     tokio::runtime::Runtime::new().unwrap().block_on(example()).unwrap();
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
+        self.http = self.http.with_transport(transport);
+        self
+    }
+
     /// Install a tap on every exchange this client makes: each request's
     /// head and body bytes as sent, the response's head, every streamed
     /// frame as it arrived, and one summary at the end, with credential
     /// headers and key-like query values redacted by name.
     ///
-    /// A client built without a tap sends and reads exactly as before. A
-    /// live tap serializes the request body in the client rather than in
-    /// the transport, so the bytes the tap reports are the bytes that leave.
+    /// A client built without a tap sends and reads exactly as before. The
+    /// request body is serialized in the client, so the bytes the tap
+    /// reports are the bytes that leave.
     #[must_use]
     #[cfg(feature = "wire-tap")]
     pub fn with_wire_tap(mut self, tap: std::sync::Arc<dyn super::wire::WireTap>) -> Self {
@@ -1044,10 +1104,10 @@ impl GeminiClientBuilder {
         let api_key = self
             .api_key
             .ok_or_else(|| ApiError::auth_invalid_key("API key not provided"))?;
-        let http = self.http.build()?;
+        let transport = self.http.build_transport()?;
 
         Ok(GeminiClient {
-            http,
+            transport,
             api_key,
             base_url: self.base_url,
             model: std::sync::Mutex::new(self.model),
@@ -4507,6 +4567,7 @@ mod tests {
         let mut reader = SseReader {
             bytes: Box::pin(futures::stream::empty()),
             buf: "data: hello\n".into(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -4522,6 +4583,7 @@ mod tests {
         let mut reader = SseReader {
             bytes: Box::pin(futures::stream::empty()),
             buf: "partial".into(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -4536,6 +4598,7 @@ mod tests {
         let mut reader = SseReader {
             bytes: Box::pin(futures::stream::empty()),
             buf: "line1\nline2\n".into(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -4551,6 +4614,7 @@ mod tests {
         let mut reader = SseReader {
             bytes: Box::pin(futures::stream::empty()),
             buf: "data: hi\r\n".into(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -4600,6 +4664,7 @@ mod tests {
         let mut reader = SseReader {
             bytes: Box::pin(futures::stream::empty()),
             buf: "data: {\"candidates\":[]}\n\n".to_string().into_bytes(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -4617,11 +4682,11 @@ mod tests {
     #[tokio::test]
     async fn sse_reader_next_data_extracts_payload() {
         let chunk = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}\n\n";
-        let stream =
-            futures::stream::iter(vec![Ok::<bytes::Bytes, ApiError>(chunk.to_string().into())]);
+        let stream = futures::stream::iter(vec![Ok::<Vec<u8>, ApiError>(chunk.to_string().into())]);
         let mut reader = SseReader {
             bytes: Box::pin(stream),
             buf: Vec::new(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -4637,11 +4702,11 @@ mod tests {
     #[tokio::test]
     async fn sse_reader_next_data_malformed_returns_none() {
         let chunk = "data: not valid json\n\ndata: {\"ok\":true}\n\n";
-        let stream =
-            futures::stream::iter(vec![Ok::<bytes::Bytes, ApiError>(chunk.to_string().into())]);
+        let stream = futures::stream::iter(vec![Ok::<Vec<u8>, ApiError>(chunk.to_string().into())]);
         let mut reader = SseReader {
             bytes: Box::pin(stream),
             buf: Vec::new(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -4658,10 +4723,11 @@ mod tests {
     #[tokio::test]
     async fn sse_reader_buffer_overflow_returns_error() {
         let huge = "x".repeat(2 * 1024 * 1024);
-        let stream = futures::stream::iter(vec![Ok::<bytes::Bytes, ApiError>(huge.into())]);
+        let stream = futures::stream::iter(vec![Ok::<Vec<u8>, ApiError>(huge.into())]);
         let mut reader = super::SseReader {
             bytes: Box::pin(stream),
             buf: Vec::new(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -5655,11 +5721,11 @@ mod tests {
     #[tokio::test]
     async fn sse_data_line_without_space_is_parsed() {
         let chunk = "data:{\"candidates\":[]}\n\n";
-        let stream =
-            futures::stream::iter(vec![Ok::<bytes::Bytes, ApiError>(chunk.to_string().into())]);
+        let stream = futures::stream::iter(vec![Ok::<Vec<u8>, ApiError>(chunk.to_string().into())]);
         let mut reader = SseReader {
             bytes: Box::pin(stream),
             buf: Vec::new(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -5853,11 +5919,11 @@ mod tests {
     #[tokio::test]
     async fn bare_data_line_is_skipped_and_next_chunk_parses() {
         let chunk = "data:\n\ndata:{\"candidates\":[]}\n\n";
-        let stream =
-            futures::stream::iter(vec![Ok::<bytes::Bytes, ApiError>(chunk.to_string().into())]);
+        let stream = futures::stream::iter(vec![Ok::<Vec<u8>, ApiError>(chunk.to_string().into())]);
         let mut reader = SseReader {
             bytes: Box::pin(stream),
             buf: Vec::new(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),

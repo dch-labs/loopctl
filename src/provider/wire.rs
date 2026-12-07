@@ -1,7 +1,8 @@
 //! A host's window on the wire: every request a provider client sends, the
 //! response's head, each frame as it arrived, and one summary at the end.
 //!
-//! The crate's clients own their `reqwest` exchanges, so a host that wants
+//! The crate's clients own their exchanges, through the transport seam, so a
+//! host that wants
 //! the bytes — a debugger asking why a provider answered 400, a telemetry
 //! exporter recording what the run actually said — has no other place to
 //! stand. [`WireTap`] is that place: a trait the host implements and
@@ -28,14 +29,23 @@
     feature = "bedrock"
 ))]
 use crate::api::error::ApiError;
-
+#[cfg(all(
+    feature = "wire-tap",
+    any(
+        feature = "openai",
+        feature = "anthropic",
+        feature = "gemini",
+        feature = "bedrock"
+    )
+))]
+use crate::transport::Method;
 #[cfg(any(
     feature = "openai",
     feature = "anthropic",
     feature = "gemini",
     feature = "bedrock"
 ))]
-use reqwest::header::HeaderValue;
+use crate::transport::{Header, TransportRequest};
 #[cfg(feature = "wire-tap")]
 use std::borrow::Cow;
 #[cfg(all(
@@ -62,7 +72,8 @@ use std::time::Instant;
 #[cfg(feature = "wire-tap")]
 /// Header names whose values never reach the host.
 ///
-/// Spellings are the lowercase forms `HeaderName` compares by, so a
+/// Spellings are the lowercase forms the transport seam stores header
+/// names by, so a
 /// provider's `Authorization`, `X-Api-Key`, `Api-Key`, `Cookie`,
 /// `Set-Cookie`, and `Proxy-Authorization` all arrive
 /// [`WireHeader::Redacted`] whatever case the wire carried.
@@ -200,7 +211,8 @@ pub struct WireRequestHead<'a> {
     /// Every header the client applied, credential-named ones as
     /// [`WireHeader::Redacted`].
     ///
-    /// In the order the client applied them, by the name it used; the
+    /// In the order the client applied them, by the name the seam holds
+    /// them (lower-cased); the
     /// content type the client adds for a JSON body is among them. The
     /// transport's own additions — a `User-Agent` or `Accept-Encoding`
     /// the HTTP client injects at the send, or the Basic `Authorization`
@@ -231,8 +243,11 @@ pub struct WireResponseHead<'a> {
 
     /// Every header, credential-named ones as [`WireHeader::Redacted`].
     ///
-    /// In the order the server sent them, by the name it used, so a
-    /// request id or a rate-limit header reads exactly as on the wire.
+    /// In the order the carrier lists them, names lower-cased as the seam
+    /// holds them, so a request id or a rate-limit header reads as on the
+    /// wire; a name the server sent twice sits with its values together,
+    /// not where each sat on the wire, so the wire's own sequence is not
+    /// reconstructed here.
     pub headers: Vec<(&'a str, WireHeader<'a>)>,
 
     /// The time from the request's send to the response head's arrival.
@@ -335,8 +350,8 @@ pub enum WireOutcome {
 #[cfg(feature = "wire-tap")]
 /// A header's value, or the fact of one.
 ///
-/// Bytes, not `&str`: a `HeaderValue` is not always UTF-8, and the host
-/// decodes what it can.
+/// Bytes, the shape the tap has always handed over, though the seam holds
+/// a header's value as a string: the host decodes what it can.
 #[derive(Debug)]
 pub enum WireHeader<'a> {
     /// The header was present; its value is a credential and stays here.
@@ -366,8 +381,8 @@ pub enum WireHeader<'a> {
         feature = "bedrock"
     )
 ))]
-fn is_redacted(name: &str, value: &HeaderValue) -> bool {
-    value.is_sensitive() || REDACTED_HEADERS.contains(&name.to_ascii_lowercase().as_str())
+fn is_redacted(header: &Header) -> bool {
+    header.sensitive || REDACTED_HEADERS.contains(&header.name.to_ascii_lowercase().as_str())
 }
 
 /// The headers as the host sees them, credential-named ones redacted.
@@ -385,18 +400,16 @@ fn is_redacted(name: &str, value: &HeaderValue) -> bool {
         feature = "bedrock"
     )
 ))]
-fn redacted_headers<'a>(
-    headers: impl IntoIterator<Item = (&'a str, &'a HeaderValue)>,
-) -> Vec<(&'a str, WireHeader<'a>)> {
+fn redacted_headers(headers: &[Header]) -> Vec<(&str, WireHeader<'_>)> {
     headers
-        .into_iter()
-        .map(|(name, value)| {
-            let seen = if is_redacted(name, value) {
+        .iter()
+        .map(|header| {
+            let seen = if is_redacted(header) {
                 WireHeader::Redacted
             } else {
-                WireHeader::Value(value.as_bytes())
+                WireHeader::Value(header.value.as_bytes())
             };
-            (name, seen)
+            (header.name.as_str(), seen)
         })
         .collect()
 }
@@ -558,7 +571,7 @@ fn decoded_name(name: &str) -> Cow<'_, str> {
 fn request_head<'a>(
     method: &'a str,
     url: &'a str,
-    headers: impl IntoIterator<Item = (&'a str, &'a HeaderValue)>,
+    headers: &'a [Header],
     body: &'a [u8],
 ) -> WireRequestHead<'a> {
     WireRequestHead {
@@ -566,6 +579,26 @@ fn request_head<'a>(
         url: redacted_url(url),
         headers: redacted_headers(headers),
         body,
+    }
+}
+
+/// The request's method, upper-cased as the request line spells it.
+///
+/// The two methods the seam carries, spelled the way a host reading a
+/// request head expects them; the tap builds its head from this.
+#[cfg(all(
+    feature = "wire-tap",
+    any(
+        feature = "openai",
+        feature = "anthropic",
+        feature = "gemini",
+        feature = "bedrock"
+    )
+))]
+fn method_name(method: Method) -> &'static str {
+    match method {
+        Method::Get => "GET",
+        Method::Post => "POST",
     }
 }
 
@@ -707,10 +740,10 @@ impl WireSlot {
 
     /// Whether exchanges opened from this slot reach a host.
     ///
-    /// The one branch the client takes: a live slot serializes the request
-    /// body itself so the tap sees the exact bytes, and reads the whole of
-    /// a non-streaming body before parsing it; an empty slot keeps today's
-    /// calls untouched.
+    /// The one branch a hook site takes when reading for the tap alone
+    /// would cost a body read nobody would see: a live slot is worth a
+    /// diagnostic body, an empty one is not.
+    #[cfg_attr(not(feature = "anthropic"), allow(dead_code))]
     #[must_use]
     pub(crate) fn is_live(&self) -> bool {
         self.tap.is_some()
@@ -719,17 +752,13 @@ impl WireSlot {
     /// Open an exchange as the request leaves, firing the tap's request
     /// callback with the head and body as sent.
     ///
-    /// The head is built here from the parts the caller knows at the send — method, URL, headers, and the serialized body.
-    /// Redaction is applied once, here, so no caller can forget it.
+    /// The head is built here from the request the client hands the
+    /// transport — method, URL, headers, and the serialized body — so what
+    /// the host sees is exactly what leaves. Redaction is applied once,
+    /// here, so no caller can forget it.
     #[must_use]
-    pub(crate) fn begin<'a>(
-        &self,
-        method: &'a str,
-        url: &'a str,
-        headers: impl IntoIterator<Item = (&'a str, &'a HeaderValue)>,
-        body: &'a [u8],
-    ) -> WireTapExchange {
-        WireTapExchange::open(self.tap.clone(), method, url, headers, body)
+    pub(crate) fn begin(&self, request: &TransportRequest) -> WireTapExchange {
+        WireTapExchange::open(self.tap.clone(), request)
     }
 }
 
@@ -742,12 +771,11 @@ impl WireSlot {
         feature = "bedrock"
     )
 ))]
+#[cfg_attr(not(feature = "wire-tap"), allow(clippy::unused_self))]
 impl WireSlot {
     /// Whether exchanges opened from this slot reach a host: never, with
     /// no tap to reach.
-    ///
-    /// The one branch the hook sites take, so an untapped client keeps today's calls untouched.
-    /// No body is re-serialized and no whole body is read before parsing.
+    #[cfg_attr(not(feature = "anthropic"), allow(dead_code))]
     #[must_use]
     pub(crate) fn is_live(&self) -> bool {
         false
@@ -755,17 +783,11 @@ impl WireSlot {
 
     /// Open an exchange that reports nothing.
     ///
-    /// The feature-off shape every hook site calls; its arguments are the
+    /// The feature-off shape every hook site calls; its argument is the
     /// same so the sites compile identically in both builds.
     #[must_use]
-    pub(crate) fn begin<'a>(
-        &self,
-        method: &'a str,
-        url: &'a str,
-        headers: impl IntoIterator<Item = (&'a str, &'a HeaderValue)>,
-        body: &'a [u8],
-    ) -> WireTapExchange {
-        let _ = (method, url, headers, body);
+    pub(crate) fn begin(&self, request: &TransportRequest) -> WireTapExchange {
+        let _ = request;
         WireTapExchange {}
     }
 }
@@ -785,6 +807,7 @@ impl WireTapExchange {
     ///
     /// Every method on it is a no-op, so the sites compile and read the
     /// same as with a tap.
+    #[cfg_attr(not(feature = "bedrock"), allow(dead_code))]
     #[must_use]
     pub(crate) fn detached() -> Self {
         Self { open: None }
@@ -794,13 +817,11 @@ impl WireTapExchange {
     ///
     /// Takes the status and headers as the client holds them, so a probe
     /// holding only parts and a loop holding the response both report.
-    pub(crate) fn on_response(&mut self, status: u16, headers: &reqwest::header::HeaderMap) {
+    pub(crate) fn on_response(&mut self, status: u16, headers: &[Header]) {
         if let Some(open) = &mut self.open {
             let head = WireResponseHead {
                 status,
-                headers: redacted_headers(
-                    headers.iter().map(|(name, value)| (name.as_str(), value)),
-                ),
+                headers: redacted_headers(headers),
                 latency: open.started.elapsed(),
             };
             open.tap.on_response(open.id, head);
@@ -866,28 +887,28 @@ impl WireTapExchange {
     /// Open an exchange: assign its id, fire the request callback with the
     /// head and body as sent, and start its clock.
     ///
-    /// With no tap installed this returns a detached exchange without reading the arguments.
+    /// With no tap installed this returns a detached exchange without reading
+    /// the request.
     /// A tapless client in a feature-on build pays nothing beyond the id it never reads.
-    fn open<'a>(
-        tap: Option<Arc<dyn WireTap>>,
-        method: &'a str,
-        url: &'a str,
-        headers: impl IntoIterator<Item = (&'a str, &'a HeaderValue)>,
-        body: &'a [u8],
-    ) -> Self {
+    fn open(tap: Option<Arc<dyn WireTap>>, request: &TransportRequest) -> Self {
         let Some(tap) = tap else {
             return Self { open: None };
         };
         let id =
             WireExchangeId(NEXT_EXCHANGE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        let head = request_head(method, url, headers, body);
+        let head = request_head(
+            method_name(request.method),
+            &request.url,
+            &request.headers,
+            &request.body,
+        );
         tap.on_request(id, head);
         Self {
             open: Some(OpenExchange {
                 id,
                 tap,
                 started: Instant::now(),
-                bytes_out: body.len() as u64,
+                bytes_out: request.body.len() as u64,
                 bytes_in: 0,
                 ended: false,
             }),
@@ -904,11 +925,13 @@ impl WireTapExchange {
         feature = "bedrock"
     )
 ))]
+#[cfg_attr(not(feature = "wire-tap"), allow(clippy::unused_self))]
 impl WireTapExchange {
     /// An exchange that reaches no host.
     ///
     /// The handle a site holds before it knows whether a tap is installed,
     /// or when none is; every report on it is a no-op.
+    #[cfg_attr(not(feature = "bedrock"), allow(dead_code))]
     #[must_use]
     pub(crate) fn detached() -> Self {
         Self {}
@@ -919,7 +942,7 @@ impl WireTapExchange {
     /// The feature-off shape of the response callback.
     /// The feature-off shape of the response callback.
     /// The arguments are kept so the hook sites are one shape of code in both builds.
-    pub(crate) fn on_response(&mut self, status: u16, headers: &reqwest::header::HeaderMap) {
+    pub(crate) fn on_response(&mut self, status: u16, headers: &[Header]) {
         let _ = (status, headers);
     }
 
@@ -1058,30 +1081,36 @@ mod tests {
         WireSlot::new(Some(tap.clone()))
     }
 
-    fn header(name: &'static str, value: &'static str) -> (&'static str, HeaderValue) {
-        (
-            name,
-            HeaderValue::from_str(value).expect("a valid header value"),
-        )
+    /// A seam request for the request callback: a method, an address, the
+    /// headers the client applied, and the body about to leave.
+    fn request(
+        method: Method,
+        url: &str,
+        headers: Vec<Header>,
+        body: &'static [u8],
+    ) -> TransportRequest {
+        TransportRequest {
+            method,
+            url: url.to_string(),
+            headers,
+            body: body.to_vec(),
+            deadline: None,
+        }
     }
 
     #[test]
     fn a_credential_header_arrives_redacted_and_a_content_type_by_value() {
         let tap = Arc::new(RecordingTap::default());
-        let headers = [
-            header("authorization", "Bearer sk-secret"),
-            header("x-api-key", "sk-ant-secret"),
-            header("api-key", "gemini-secret"),
-            header("cookie", "session=secret"),
-            header("proxy-authorization", "Basic secret"),
-            header("content-type", "application/json"),
+        let headers = vec![
+            Header::new("authorization", "Bearer sk-secret"),
+            Header::new("x-api-key", "sk-ant-secret"),
+            Header::new("api-key", "gemini-secret"),
+            Header::new("cookie", "session=secret"),
+            Header::new("proxy-authorization", "Basic secret"),
+            Header::new("content-type", "application/json"),
         ];
-        let _exchange = slot(&tap).begin(
-            "POST",
-            "https://x.test/v1",
-            headers.iter().map(|(name, value)| (*name, value)),
-            b"{}",
-        );
+        let _exchange =
+            slot(&tap).begin(&request(Method::Post, "https://x.test/v1", headers, b"{}"));
         let log = tap.log.lock().expect("log lock");
         let request = &log[0];
         assert!(request.contains("authorization=<redacted>"), "{request}");
@@ -1104,9 +1133,8 @@ mod tests {
     #[test]
     fn a_sensitive_header_value_arrives_redacted_whatever_its_name() {
         let tap = Arc::new(RecordingTap::default());
-        let (name, mut value) = header("x-custom", "secret");
-        value.set_sensitive(true);
-        let _exchange = slot(&tap).begin("POST", "https://x.test", [(name, &value)], b"");
+        let headers = vec![Header::sensitive("x-custom", "secret")];
+        let _exchange = slot(&tap).begin(&request(Method::Post, "https://x.test", headers, b""));
         let log = tap.log.lock().expect("log lock");
         assert!(
             log[0].contains("x-custom=<redacted>"),
@@ -1119,7 +1147,7 @@ mod tests {
     fn a_key_like_query_value_arrives_redacted_with_its_name_kept() {
         let tap = Arc::new(RecordingTap::default());
         let url = "https://x.test/v1/models?model=gpt-x&key=sk-secret&api_key=k2&apikey=k3&token=t&access_token=a&sig=s&limit=5";
-        let _exchange = slot(&tap).begin("GET", url, [], b"");
+        let _exchange = slot(&tap).begin(&request(Method::Get, url, Vec::new(), b""));
         let log = tap.log.lock().expect("log lock");
         let request = &log[0];
         assert!(request.contains("model=gpt-x"), "{request}");
@@ -1231,8 +1259,12 @@ mod tests {
             ends: std::sync::atomic::AtomicUsize::new(0),
         });
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut exchange =
-                WireSlot::new(Some(tap.clone())).begin("GET", "https://x.test", [], b"");
+            let mut exchange = WireSlot::new(Some(tap.clone())).begin(&request(
+                Method::Get,
+                "https://x.test",
+                Vec::new(),
+                b"",
+            ));
             exchange.on_chunk("", b"frame");
         }));
         assert!(result.is_err(), "the tap's own panic propagates");
@@ -1246,13 +1278,13 @@ mod tests {
     #[test]
     fn a_live_exchange_fires_the_four_callbacks_in_order_under_one_id() {
         let tap = Arc::new(RecordingTap::default());
-        let mut exchange = slot(&tap).begin("POST", "https://x.test", [], br#"{"a":1}"#);
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            "content-type",
-            HeaderValue::from_static("text/event-stream"),
-        );
-        exchange.on_response(200, &headers);
+        let mut exchange = slot(&tap).begin(&request(
+            Method::Post,
+            "https://x.test",
+            Vec::new(),
+            br#"{"a":1}"#,
+        ));
+        exchange.on_response(200, &[Header::new("content-type", "text/event-stream")]);
         exchange.on_chunk("message_start", b"event: message_start\ndata: {}\n");
         exchange.on_chunk("message_stop", b"data: [done]\n");
         exchange.end_ok();
@@ -1280,7 +1312,8 @@ mod tests {
     fn an_exchange_dropped_without_an_end_reports_cancelled() {
         let tap = Arc::new(RecordingTap::default());
         {
-            let _exchange = slot(&tap).begin("GET", "https://x.test", [], b"");
+            let _exchange =
+                slot(&tap).begin(&request(Method::Get, "https://x.test", Vec::new(), b""));
         }
         let log = tap.log.lock().expect("log lock");
         assert_eq!(log.len(), 2, "{log:?}");
@@ -1290,7 +1323,7 @@ mod tests {
     #[test]
     fn fail_ends_the_exchange_as_failed_and_hands_the_error_back() {
         let tap = Arc::new(RecordingTap::default());
-        let exchange = slot(&tap).begin("GET", "https://x.test", [], b"");
+        let exchange = slot(&tap).begin(&request(Method::Get, "https://x.test", Vec::new(), b""));
         let error = exchange.fail(ApiError::http("boom"));
         assert!(error.to_string().contains("boom"), "{}", error);
         let log = tap.log.lock().expect("log lock");
@@ -1298,11 +1331,11 @@ mod tests {
     }
 
     #[test]
-    fn a_slot_without_a_tap_is_not_live_and_opens_nothing() {
+    fn a_slot_without_a_tap_opens_nothing() {
         let slot = WireSlot::default();
         assert!(!slot.is_live());
-        let mut exchange = slot.begin("GET", "https://x.test", [], b"");
-        exchange.on_response(204, &reqwest::header::HeaderMap::new());
+        let mut exchange = slot.begin(&request(Method::Get, "https://x.test", Vec::new(), b""));
+        exchange.on_response(204, &[]);
         exchange.on_chunk("", b"ignored");
         exchange.end_ok();
     }
@@ -1310,8 +1343,8 @@ mod tests {
     #[test]
     fn two_exchanges_never_share_an_id() {
         let tap = Arc::new(RecordingTap::default());
-        let _first = slot(&tap).begin("GET", "https://x.test/a", [], b"");
-        let _second = slot(&tap).begin("GET", "https://x.test/b", [], b"");
+        let _first = slot(&tap).begin(&request(Method::Get, "https://x.test/a", Vec::new(), b""));
+        let _second = slot(&tap).begin(&request(Method::Get, "https://x.test/b", Vec::new(), b""));
         let log = tap.log.lock().expect("log lock");
         let first = log[0].split(' ').nth(1).unwrap_or("").to_string();
         let second = log[1].split(' ').nth(1).unwrap_or("").to_string();

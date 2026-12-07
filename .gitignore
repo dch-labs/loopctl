@@ -6,3 +6,4 @@ Cargo.lock
 .DS_Store
 .env
 proptest-regressions/
+__pycache__

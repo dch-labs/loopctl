@@ -729,7 +729,9 @@ impl ApiClient for AnthropicClient {
                 Err(effort_tool_choice_conflict_error())
             }));
         }
-        if let Err(error) = super::refuse_images_outside_user(&request.messages, "anthropic") {
+        if let Err(error) = super::refuse_images_outside_user(&request.messages, "anthropic")
+            .and_then(|()| super::refuse_documents(&request.messages, "anthropic"))
+        {
             return Box::pin(futures::stream::once(async move { Err(error) }));
         }
         let system = request.system.clone();
@@ -821,7 +823,9 @@ impl ApiClient for AnthropicClient {
         {
             return Box::pin(async move { Err(effort_tool_choice_conflict_error()) });
         }
-        if let Err(error) = super::refuse_images_outside_user(&request.messages, "anthropic") {
+        if let Err(error) = super::refuse_images_outside_user(&request.messages, "anthropic")
+            .and_then(|()| super::refuse_documents(&request.messages, "anthropic"))
+        {
             return Box::pin(async move { Err(error) });
         }
         let system = request.system.clone();
@@ -2493,6 +2497,7 @@ pub(super) fn convert_message(
                 super::record_reasoning_skip();
             }
             MessagePart::Image { .. } => has_image = true,
+            MessagePart::Document { .. } => {}
         }
     }
 

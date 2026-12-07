@@ -530,6 +530,7 @@ fn render_message_with(msg: &Message, thinking_chars: usize, omit_requery: bool)
                 }
             }
             MessagePart::Image { .. } => line.push_str(" [image]"),
+            MessagePart::Document { .. } => line.push_str(" [document]"),
             MessagePart::Text { .. } => {}
         }
     }
@@ -759,7 +760,7 @@ mod tests {
     }
 
     #[test]
-    fn render_covers_roles_calls_results_and_images() {
+    fn render_covers_roles_calls_results_images_and_documents() {
         let messages = vec![
             Message::user("find the weather"),
             Message::new(
@@ -789,9 +790,12 @@ mod tests {
             ),
             Message::new(
                 Role::User,
-                vec![MessagePart::Image {
-                    source: ImageSource::new_base64("image/png", "opaque-bytes"),
-                }],
+                vec![
+                    MessagePart::Image {
+                        source: ImageSource::new_base64("image/png", "opaque-bytes"),
+                    },
+                    MessagePart::document_pdf(Some("report.pdf"), "AAECAw=="),
+                ],
             ),
         ];
         let rendered = render_evicted(&messages, DEFAULT_MAX_CHARS);
@@ -818,6 +822,10 @@ mod tests {
         assert!(
             rendered.contains("[image]"),
             "image parts render as a marker: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("[document]"),
+            "document parts render as a marker: {rendered:?}"
         );
     }
 

@@ -20391,3 +20391,277 @@ async fn an_aborting_pre_compact_hook_declines_the_manual_pass() {
         "a vetoed pass never reaches the post-compact hook"
     );
 }
+
+/// A mock whose model states the given input modalities, counting how
+/// often it is asked and recording every request it is asked to serve.
+struct ModalityClient {
+    /// The scripted responses, served in order.
+    inner: MockClient,
+
+    /// What the model states about its input, or `None` to state nothing.
+    modalities: Option<Vec<crate::api::probe::Modality>>,
+
+    /// Every request that reached the client.
+    seen: Arc<Mutex<Vec<crate::api::StreamRequest>>>,
+
+    /// How many times the engine asked for the model's metadata.
+    metadata_calls: Arc<AtomicUsize>,
+}
+
+impl ApiClient for ModalityClient {
+    fn model(&self) -> String {
+        self.inner.model()
+    }
+    fn set_model(&self, model: &str) -> bool {
+        self.inner.set_model(model)
+    }
+    fn model_metadata(
+        &self,
+        _model: &str,
+    ) -> Pin<Box<dyn Future<Output = crate::api::probe::ModelMetadata> + Send + '_>> {
+        self.metadata_calls.fetch_add(1, Ordering::SeqCst);
+        let metadata = match &self.modalities {
+            Some(modalities) => crate::api::probe::ModelMetadata::unreported()
+                .with_input_modalities(modalities.clone()),
+            None => crate::api::probe::ModelMetadata::unreported(),
+        };
+        Box::pin(async move { metadata })
+    }
+    fn stream_messages(
+        &self,
+        request: &crate::api::StreamRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = Result<StreamEvent, ApiError>> + Send + 'static>> {
+        self.seen.lock().unwrap().push(request.clone());
+        self.inner.stream_messages(request)
+    }
+    fn create_message(
+        &self,
+        request: &crate::api::StreamRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<crate::api::NonStreamingResponse, ApiError>> + Send + '_>>
+    {
+        self.seen.lock().unwrap().push(request.clone());
+        self.inner.create_message(request)
+    }
+}
+
+fn modality_client(
+    model: &str,
+    modalities: Option<Vec<crate::api::probe::Modality>>,
+) -> (
+    ModalityClient,
+    Arc<Mutex<Vec<crate::api::StreamRequest>>>,
+    Arc<AtomicUsize>,
+) {
+    let inner = MockClient::new(model);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let metadata_calls = Arc::new(AtomicUsize::new(0));
+    (
+        ModalityClient {
+            inner,
+            modalities,
+            seen: Arc::clone(&seen),
+            metadata_calls: Arc::clone(&metadata_calls),
+        },
+        seen,
+        metadata_calls,
+    )
+}
+
+fn document_pinned_agent(
+    model: &str,
+    modalities: Option<Vec<crate::api::probe::Modality>>,
+) -> (
+    BareLoop<ModalityClient>,
+    Arc<Mutex<Vec<crate::api::StreamRequest>>>,
+    Arc<AtomicUsize>,
+) {
+    let (client, seen, metadata_calls) = modality_client(model, modalities);
+    client.inner.add_text_response("read it");
+    let document =
+        crate::attachment::DocumentAttachment::new("spec.pdf", b"%PDF-1.5".to_vec(), 100)
+            .expect("within the cap");
+    (
+        BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config())
+            .with_attachment(Arc::new(document)),
+        seen,
+        metadata_calls,
+    )
+}
+
+/// A tool that offers a document to the run's steering slot while its
+/// call is in flight, so the turn after it would carry the document.
+struct SteeringDocumentTool {
+    /// The run's slot.
+    steering: Arc<Steering>,
+    /// Whether the push was taken, recorded for the test to read.
+    accepted: Arc<Mutex<Vec<bool>>>,
+}
+
+impl Tool for SteeringDocumentTool {
+    fn name(&self) -> &'static str {
+        "steer_document"
+    }
+
+    fn description(&self) -> &'static str {
+        "Offer a document to this run's steering slot mid-dispatch"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            tool: "steer_document".into(),
+            description: self.description().into(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    fn call(
+        &self,
+        _input: Value,
+        _ctx: &ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send + '_>> {
+        let took = self.steering.push(Message::new(
+            Role::User,
+            vec![MessagePart::document_pdf(Some("steered.pdf"), "JVBERi0=")],
+        ));
+        self.accepted.lock().unwrap().push(took);
+        Box::pin(async { Ok(ToolOutput::text("steered a document")) })
+    }
+}
+
+#[tokio::test]
+async fn test_engine_refuses_a_document_for_a_model_without_the_modality() {
+    use crate::api::probe::Modality;
+
+    let (mut agent, seen, asked) =
+        document_pinned_agent("text-only-model", Some(vec![Modality::Text]));
+    let error = agent
+        .run("what does the spec say?", &RunConfig::default())
+        .await
+        .expect_err("a text-only model is refused the document before any request leaves");
+    let text = error.to_string();
+    assert!(
+        matches!(error, LoopError::InvalidInput(_)),
+        "typed: {error}"
+    );
+    assert!(text.contains("text-only-model"), "names the model: {text}");
+    assert!(text.contains("extracted text"), "names the way out: {text}");
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "no request reached the wire"
+    );
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        1,
+        "the engine asked the client for the metadata once"
+    );
+
+    let (mut agent, seen, asked) = document_pinned_agent(
+        "document-model",
+        Some(vec![Modality::Text, Modality::Document]),
+    );
+    agent
+        .run("what does the spec say?", &RunConfig::default())
+        .await
+        .expect("the engine hands the request to the client");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let carries_document = {
+        let requests = seen.lock().unwrap();
+        requests.iter().any(|request| {
+            request.messages.iter().any(|message| {
+                message
+                    .parts
+                    .iter()
+                    .any(|part| matches!(part, MessagePart::Document { .. }))
+            })
+        })
+    };
+    assert!(carries_document, "the request carries the document part");
+
+    let (mut agent, seen, _) = document_pinned_agent("mystery-model", None);
+    agent
+        .run("what does the spec say?", &RunConfig::default())
+        .await
+        .expect("unreported modalities are not a refusal; the wire refuses the part by name");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "the request reached the wire"
+    );
+
+    let (client, _, asked) = modality_client("text-only-model", Some(vec![Modality::Text]));
+    client.inner.add_text_response("plain text");
+    let mut agent = BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config());
+    agent
+        .run("no document here", &RunConfig::default())
+        .await
+        .expect("a request without a document is served");
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        0,
+        "the engine never asks for metadata when no document rides the request"
+    );
+
+    let seeded = vec![Message::new(
+        Role::User,
+        vec![MessagePart::document_pdf(Some("old.pdf"), "JVBERi0=")],
+    )];
+    let (client, _, _) = modality_client("text-only-model", Some(vec![Modality::Text]));
+    client.inner.add_text_response("never served");
+    let mut agent = BareLoop::from_machine_with_managers(
+        crate::engine::core::LoopMachine::from_history(seeded),
+        make_config(),
+        Arc::new(client),
+        ToolRegistry::new(),
+        crate::managers::LoopManagers::new(),
+    );
+    let error = agent
+        .run("and this one?", &RunConfig::default())
+        .await
+        .expect_err("a document in the stored history is refused like a pinned one");
+    assert!(
+        error.to_string().contains("text-only-model"),
+        "names the model: {error}"
+    );
+
+    let (client, seen, _) = modality_client("text-only-model", Some(vec![Modality::Text]));
+    client
+        .inner
+        .add_tool_only_response("c0", "steer_document", &json!({}));
+    let mut agent = BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config());
+    let steering = agent.steering();
+    let accepted = Arc::new(Mutex::new(Vec::new()));
+    agent.tool_registry().register(SteeringDocumentTool {
+        steering,
+        accepted: Arc::clone(&accepted),
+    });
+    let error = agent
+        .run("inspect things", &RunConfig::default())
+        .await
+        .expect_err("a document steered into the run is refused at the turn that would carry it");
+    assert_eq!(
+        *accepted.lock().unwrap(),
+        vec![true],
+        "the push landed while the run was in flight"
+    );
+    assert!(
+        error.to_string().contains("text-only-model"),
+        "names the model: {error}"
+    );
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "the first turn's request alone left; the turn that would carry the document never reached the wire"
+    );
+
+    let (mut agent, seen, _) = document_pinned_agent("text-only-model", Some(vec![Modality::Text]));
+    agent.set_turn_mode(TurnMode::NonStreaming);
+    let error = agent
+        .run("what does the spec say?", &RunConfig::default())
+        .await
+        .expect_err("the non-streaming turn path refuses the document too");
+    assert!(error.to_string().contains("text-only-model"), "{error}");
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "no request reached the wire"
+    );
+}

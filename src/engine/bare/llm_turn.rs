@@ -165,6 +165,46 @@ impl<C: ApiClient> BareLoop<C> {
         }
     }
 
+    /// Refuse a request that carries a document for a model whose stated
+    /// input modalities leave documents out.
+    ///
+    /// A pinned document rides every turn through the consolidated
+    /// attachment message, so the check runs on each build; it costs a
+    /// scan of the request's parts — the transients, the committed
+    /// history, and the pending messages steering injected — and asks
+    /// the client for metadata only when a document is actually there.
+    /// Modalities the model never stated permit the request — unreported
+    /// is not "text only" — and the wire then refuses a document part by
+    /// name, as every client in this crate does.
+    ///
+    /// # Errors
+    ///
+    /// [`LoopError::InvalidInput`](crate::error::LoopError::InvalidInput)
+    /// naming the model when the request carries a
+    /// [`Document`](crate::message::MessagePart::Document) part and the
+    /// model's metadata states input modalities without documents.
+    pub(super) async fn refuse_unsupported_documents(
+        &self,
+        transients: &[Message],
+        model: &str,
+    ) -> Result<(), LoopError> {
+        let carries_document = transients
+            .iter()
+            .chain(self.machine.history())
+            .chain(self.machine.pending())
+            .any(carries_document);
+        if !carries_document {
+            return Ok(());
+        }
+        let metadata = self.client.model_metadata(model).await;
+        if metadata.input_modalities.is_some() && !metadata.accepts_documents() {
+            return Err(LoopError::InvalidInput(format!(
+                "model {model} does not accept document input; send the document's extracted text instead, as loopctl::loaders reads it"
+            )));
+        }
+        Ok(())
+    }
+
     /// Build the per-turn [`StreamRequest`] shared by both turn paths.
     ///
     /// Merges the transient contributor messages with the machine's full
@@ -407,10 +447,12 @@ impl<C: ApiClient> BareLoop<C> {
         tools: Option<Vec<crate::tool::ToolSchema>>,
         options: crate::structured::RequestOptions,
     ) -> Result<TurnServing, LoopError> {
+        let served = options.model.clone().unwrap_or_else(|| self.client.model());
+        self.refuse_unsupported_documents(&messages, &served)
+            .await?;
         let request = self.build_turn_request(messages, tools);
         let cancel = std::sync::Arc::clone(&self.cancelled);
         let client = &self.client;
-        let served = options.model.clone().unwrap_or_else(|| self.client.model());
         let timeout = self.turn_timeout();
         let result = tokio::select! {
             biased;
@@ -504,6 +546,9 @@ impl<C: ApiClient> BareLoop<C> {
         options: crate::structured::RequestOptions,
     ) -> Result<TurnServing, LoopError> {
         let handler = self.managers.stream_handler();
+        let served = options.model.clone().unwrap_or_else(|| self.client.model());
+        self.refuse_unsupported_documents(&messages, &served)
+            .await?;
         let request = self.build_turn_request(messages, tools);
         let mut stream = handler.stream_turn(&*self.client, &request, options, &self.cancelled);
 
@@ -883,6 +928,19 @@ fn coalesce_adjacent_user_text(messages: Vec<Message>) -> Vec<Message> {
         }
     }
     coalesced
+}
+
+/// Whether a message carries a [`Document`](MessagePart::Document) part.
+///
+/// Read over the transients, the committed history, and the pending
+/// messages alike, since a host may place a document in any of the
+/// three: the consolidated attachment ride lands among the transients,
+/// and a steering push lands in the pending set.
+fn carries_document(message: &Message) -> bool {
+    message
+        .parts
+        .iter()
+        .any(|part| matches!(part, MessagePart::Document { .. }))
 }
 
 /// Check whether a message is a user message of nothing but text.

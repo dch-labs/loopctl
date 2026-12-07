@@ -7,6 +7,8 @@
 //! (`next_data` / `next_event`) lives in each provider file as an
 //! `impl super::sse::SseReader` block.
 
+use std::collections::VecDeque;
+
 use futures::StreamExt;
 
 use crate::api::error::ApiError;
@@ -14,9 +16,10 @@ use crate::transport::{BodyStream, TransportResponse};
 
 /// Upper bound on the internal line buffer (`1 MiB`).
 ///
-/// A single SSE event that exceeds this without a newline is treated as a
-/// protocol error, preventing unbounded memory growth from a malformed or
-/// hostile stream.
+/// A single line that exceeds this, its newline present or not, is treated
+/// as a protocol error, preventing unbounded memory growth from a malformed
+/// or hostile stream. The bound is on the line in progress, never on a
+/// chunk: a chunk of short lines is consumed whatever its size.
 const SSE_MAX_BUFFER: usize = 1024 * 1024;
 
 /// Minimal SSE line reader over an HTTP byte stream.
@@ -31,12 +34,22 @@ pub(super) struct SseReader {
     /// Pinned because it is polled as an async stream.
     pub(super) bytes: BodyStream,
 
-    /// Byte accumulator for data that has not yet formed a complete line.
+    /// Byte accumulator for the line in progress: the data that has not
+    /// yet formed a complete line, plus its ending once it has.
     ///
-    /// Newly arrived chunks are appended here as raw bytes; complete
-    /// `\n`-terminated lines are drained by [`take_line`](SseReader::take_line)
-    /// and decoded as UTF-8.
+    /// [`next_chunk`](Self::next_chunk) moves bytes here from the chunk in
+    /// hand one line at a time, so the buffer never holds more than one
+    /// line; complete `\n`-terminated lines are drained by
+    /// [`take_line`](Self::take_line) and decoded as UTF-8.
     pub(super) buf: Vec<u8>,
+
+    /// The chunk in hand, not yet moved into the buffer.
+    ///
+    /// A chunk can carry any number of lines — a cassette hands a whole
+    /// recording over as one chunk — so it is kept here and moved into
+    /// [`buf`](Self::buf) one line at a time, which is what keeps the
+    /// buffer bound on the line in progress rather than on the chunk.
+    pub(super) pending: VecDeque<u8>,
 
     /// Whether an OpenAI-style `data: [DONE]` sentinel has been read.
     ///
@@ -100,6 +113,7 @@ impl SseReader {
         Self {
             bytes: response.body,
             buf: Vec::new(),
+            pending: VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -181,29 +195,40 @@ impl SseReader {
         self.done_marker_seen = true;
     }
 
-    /// Fetch the next chunk from the HTTP stream and append it to the buffer.
+    /// Move the next line of the chunk in hand into the buffer, fetching a
+    /// chunk from the HTTP stream when none is in hand.
     ///
-    /// Returns `Ok(Some(()))` when a chunk arrived, `Ok(None)` at
-    /// end-of-stream.
+    /// A chunk is held aside rather than appended whole, so the bound on
+    /// [`buf`](Self::buf) lands on the line in progress: a cassette that
+    /// hands a whole recording over as one chunk of short lines is consumed
+    /// line by line, while a line that would cross the bound is still
+    /// refused. Returns `Ok(Some(()))` when the buffer grew or the chunk
+    /// arrived empty, `Ok(None)` at end-of-stream.
     ///
     /// # Errors
     ///
-    /// Returns [`ApiError`] if the transport failed or the buffer
+    /// Returns [`ApiError`] if the transport failed or the line in progress
     /// exceeded [`SSE_MAX_BUFFER`].
     pub(super) async fn next_chunk(&mut self) -> Result<Option<()>, ApiError> {
-        match self.bytes.next().await {
-            Some(Ok(chunk)) => {
-                self.buf.extend_from_slice(&chunk);
-                if self.buf.len() > SSE_MAX_BUFFER {
-                    return Err(ApiError::http(format!(
-                        "SSE buffer exceeded {SSE_MAX_BUFFER} bytes"
-                    )));
-                }
-                Ok(Some(()))
+        if self.pending.is_empty() {
+            match self.bytes.next().await {
+                Some(Ok(chunk)) => self.pending.extend(chunk),
+                Some(Err(e)) => return Err(e),
+                None => return Ok(None),
             }
-            Some(Err(e)) => Err(e),
-            None => Ok(None),
         }
+        let line_end = self
+            .pending
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(self.pending.len(), |pos| pos.saturating_add(1));
+        self.buf.extend(self.pending.drain(..line_end));
+        if self.buf.len() > SSE_MAX_BUFFER {
+            return Err(ApiError::http(format!(
+                "SSE buffer exceeded {SSE_MAX_BUFFER} bytes"
+            )));
+        }
+        Ok(Some(()))
     }
 }
 
@@ -217,6 +242,7 @@ mod tests {
         let mut reader = SseReader {
             bytes: Box::pin(futures::stream::empty()),
             buf: vec![0xFF, 0xFE, 0xFD, b'\n'],
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -233,6 +259,7 @@ mod tests {
         let mut reader = SseReader {
             bytes: Box::pin(futures::stream::iter(vec![Ok(big)])),
             buf: Vec::new(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -249,11 +276,104 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_large_chunk_of_short_lines_is_consumed_one_line_at_a_time() {
+        let record = |n: usize| {
+            format!(
+                "data: {{\"id\":\"chatcmpl-1\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"token {n}\"}}}}]}}\n\n"
+            )
+        };
+        let records = 20_000;
+        let mut body = Vec::new();
+        for n in 0..records {
+            body.extend_from_slice(record(n).as_bytes());
+        }
+        body.extend_from_slice(b"data: [DONE]\n\n");
+        assert!(
+            body.len() > SSE_MAX_BUFFER,
+            "the recording outsizes the bound: {} bytes",
+            body.len()
+        );
+        let mut reader = SseReader::new(TransportResponse::from_bytes(200, Vec::new(), body));
+
+        let longest = record(records.saturating_sub(1)).len();
+        let mut records_read = 0_usize;
+        loop {
+            while let Some(text) = reader.take_line().expect("every line is UTF-8") {
+                if text.is_empty() {
+                    continue;
+                }
+                if records_read < records {
+                    assert_eq!(text, record(records_read).trim(), "record {records_read}");
+                } else {
+                    assert_eq!(text, "data: [DONE]", "the sentinel ends the recording");
+                }
+                records_read = records_read.saturating_add(1);
+            }
+            if reader
+                .next_chunk()
+                .await
+                .expect("no line crosses the bound")
+                .is_none()
+            {
+                break;
+            }
+            assert!(
+                reader.buf.len() <= longest,
+                "one line at a time, never the chunk: {} bytes buffered",
+                reader.buf.len()
+            );
+        }
+        assert_eq!(
+            records_read,
+            records.saturating_add(1),
+            "every record and the sentinel were consumed"
+        );
+        assert!(reader.buf.is_empty(), "nothing is left buffered");
+    }
+
+    #[tokio::test]
+    async fn a_complete_line_past_the_bound_is_still_refused() {
+        let mut body = vec![b'x'; SSE_MAX_BUFFER + 1];
+        body.push(b'\n');
+        body.extend_from_slice(b"data: after\n");
+        let mut reader = SseReader::new(TransportResponse::from_bytes(200, Vec::new(), body));
+        let err = reader
+            .next_chunk()
+            .await
+            .expect_err("a line past the bound is refused, newline notwithstanding");
+        assert!(
+            err.to_string().contains("exceeded"),
+            "the error names the guard: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_line_past_the_bound_is_refused_across_chunks() {
+        let stream = futures::stream::iter(vec![Ok(vec![b'x'; SSE_MAX_BUFFER]), Ok(vec![b'x'; 2])]);
+        let mut reader = SseReader::new(TransportResponse::from_bytes(200, Vec::new(), Vec::new()));
+        reader.bytes = Box::pin(stream);
+        assert_eq!(reader.next_chunk().await.unwrap(), Some(()));
+        assert!(
+            reader.take_line().unwrap().is_none(),
+            "a line of exactly the bound is not yet a line"
+        );
+        let err = reader
+            .next_chunk()
+            .await
+            .expect_err("the same line, two bytes on, is past the bound");
+        assert!(
+            err.to_string().contains("exceeded"),
+            "the error names the guard: {err}"
+        );
+    }
+
     #[test]
     fn take_line_valid_utf8_returns_ok() {
         let mut reader = SseReader {
             bytes: Box::pin(futures::stream::empty()),
             buf: b"data: hello\n".to_vec(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -289,15 +409,13 @@ mod tests {
         );
     }
 
-    /// The wire tap's frame is the frame's raw lines and nothing else: a
-    /// blank line ends it without joining it, and a frame is handed back
-    /// once, empty on a second ask.
     #[cfg(feature = "wire-tap")]
     #[test]
     fn take_frame_hands_back_one_frames_raw_lines_without_the_blank_line() {
         let mut reader = SseReader {
             bytes: Box::pin(futures::stream::empty()),
             buf: b"event: x\ndata: 1\r\n\ndata: 2\n\n".to_vec(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -327,15 +445,13 @@ mod tests {
         );
     }
 
-    /// A line of bare whitespace is a field line to the capture, not a frame
-    /// boundary: the parser still reads it as blank once trimmed, but the
-    /// frame keeps it, and the next blank line ends the frame whole.
     #[cfg(feature = "wire-tap")]
     #[test]
     fn a_whitespace_only_line_stays_in_the_captured_frame() {
         let mut reader = SseReader {
             bytes: Box::pin(futures::stream::empty()),
             buf: b"data: x\n   \n\n".to_vec(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -361,11 +477,6 @@ mod tests {
         );
     }
 
-    /// A frame stops growing at the buffer bound: a provider that never sends
-    /// a blank line cannot grow the capture without bound. Lines are admitted
-    /// whole while they fit, and once one would cross the bound the rest of
-    /// that frame is refused with it, so a later small line is never joined
-    /// onto the frame's head; the next frame starts clean.
     #[cfg(feature = "wire-tap")]
     #[test]
     fn a_frame_stops_growing_at_the_buffer_bound() {
@@ -382,6 +493,7 @@ mod tests {
         let mut reader = SseReader {
             bytes: Box::pin(futures::stream::empty()),
             buf,
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),

@@ -445,11 +445,13 @@ pub struct TransportResponse {
     /// caller's.
     pub status: u16,
 
-    /// The response headers, in receive order.
+    /// The response headers, in the order the carrier lists them.
     ///
-    /// Held as the transport read them off the wire; a lookup through
-    /// [`header`](Self::header) is case-insensitive and answers the first
-    /// match.
+    /// The order is the carrier's, not the wire's: a carrier that reads
+    /// its headers off a header map lists a name's values together,
+    /// wherever each sat on the wire, so the wire's own sequence cannot be
+    /// read back from here. A lookup through [`header`](Self::header) is
+    /// case-insensitive and answers the first match.
     pub headers: Vec<Header>,
 
     /// The response body, yielded in the chunks the wire delivered.
@@ -484,7 +486,7 @@ impl TransportResponse {
     /// Looks up a response header by name, without regard to case.
     ///
     /// A server spells `Content-Type` however it likes; the lookup reads
-    /// it the same either way and answers the first match in receive
+    /// it the same either way and answers the first match in the list's
     /// order.
     ///
     /// # Example

@@ -196,8 +196,11 @@ fn transport_failure(error: &reqwest::Error) -> ApiError {
 /// handed over as a stream of raw chunks — nothing is buffered. The seam
 /// carries headers as strings, so a header whose value is not valid
 /// UTF-8 (never a contract header) is left out; a sensitive mark on a
-/// received value travels with it. A chunk that fails to read surfaces as
-/// the transport-level [`ApiError::http`] its item carries.
+/// received value travels with it. The headers are listed in the order the
+/// header map holds them — a name's values together, not where each sat on
+/// the wire — so the wire's own sequence is not kept. A chunk that fails
+/// to read surfaces as the transport-level [`ApiError::http`] its item
+/// carries.
 fn split_response(response: reqwest::Response) -> TransportResponse {
     let status = response.status().as_u16();
     let headers = response
@@ -405,15 +408,16 @@ mod tests {
         assert!(response.is_success());
         assert_eq!(response.header("content-type"), Some("application/json"));
         assert_eq!(response.header("X-REQUEST-ID"), Some("req_7"));
-        let names: Vec<&str> = response
+        let mut names: Vec<&str> = response
             .headers
             .iter()
             .map(|header| header.name.as_str())
             .collect();
+        names.sort_unstable();
         assert_eq!(
             names,
             ["connection", "content-type", "x-request-id"],
-            "the server's order is kept and every name is lower-cased"
+            "every name is lower-cased; their order is the carrier's, not a promise"
         );
         let chunks: Vec<Vec<u8>> = response
             .body
@@ -421,6 +425,51 @@ mod tests {
             .collect()
             .await;
         assert_eq!(chunks.concat(), b"{\"ok\":true}");
+    }
+
+    #[tokio::test]
+    async fn a_repeated_header_name_is_listed_with_its_values_together() {
+        let url = serve_once(
+            "200 OK",
+            vec![
+                b"X-Multi: 1".to_vec(),
+                b"X-Other: o".to_vec(),
+                b"X-Multi: 2".to_vec(),
+            ],
+            vec![b"{}".to_vec()],
+        )
+        .await;
+        let response = send_to(&url, Vec::new()).await.expect("the server answers");
+        let names: Vec<&str> = response
+            .headers
+            .iter()
+            .map(|header| header.name.as_str())
+            .filter(|name| *name != "connection")
+            .collect();
+        let first = names
+            .iter()
+            .position(|name| *name == "x-multi")
+            .expect("x-multi is listed");
+        let last = names
+            .iter()
+            .rposition(|name| *name == "x-multi")
+            .expect("x-multi is listed twice");
+        assert_eq!(
+            last,
+            first.saturating_add(1),
+            "a name's values sit together, not where each sat on the wire: {names:?}"
+        );
+        let multi: Vec<&str> = response
+            .headers
+            .iter()
+            .filter(|header| header.name == "x-multi")
+            .map(|header| header.value.as_str())
+            .collect();
+        assert_eq!(
+            multi,
+            ["1", "2"],
+            "a name's values keep the order they arrived in"
+        );
     }
 
     #[tokio::test]

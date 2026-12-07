@@ -5161,6 +5161,7 @@ mod tests {
         let mut reader = SseReader {
             bytes: Box::pin(futures::stream::empty()),
             buf: "event: ping\n".into(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -5176,6 +5177,7 @@ mod tests {
         let mut reader = SseReader {
             bytes: Box::pin(futures::stream::empty()),
             buf: "partial".into(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -5190,6 +5192,7 @@ mod tests {
         let mut reader = SseReader {
             bytes: Box::pin(futures::stream::empty()),
             buf: "line1\nline2\n".into(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -5205,6 +5208,7 @@ mod tests {
         let mut reader = SseReader {
             bytes: Box::pin(futures::stream::empty()),
             buf: "data: hi\r\n".into(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -5231,6 +5235,7 @@ mod tests {
             buf: "event: message_start\ndata: {}\n\n"
                 .to_string()
                 .into_bytes(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -5252,6 +5257,7 @@ mod tests {
         let mut reader = SseReader {
             bytes: Box::pin(stream),
             buf: Vec::new(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -5272,6 +5278,7 @@ mod tests {
         let mut reader = SseReader {
             bytes: Box::pin(stream),
             buf: Vec::new(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -5300,6 +5307,7 @@ mod tests {
         let mut reader = SseReader {
             bytes: Box::pin(stream),
             buf: Vec::new(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -5320,6 +5328,7 @@ mod tests {
         let mut reader = super::SseReader {
             bytes: Box::pin(stream),
             buf: Vec::new(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -6669,6 +6678,7 @@ mod tests {
                 data.to_string().into(),
             )])),
             buf: Vec::new(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -7813,6 +7823,7 @@ mod tests {
                 data.to_string().into(),
             )])),
             buf: Vec::new(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),
@@ -8041,6 +8052,7 @@ mod tests {
                 data.to_string().into(),
             )])),
             buf: Vec::new(),
+            pending: std::collections::VecDeque::new(),
             #[cfg(feature = "openai")]
             done_marker_seen: false,
             frame: Vec::new(),

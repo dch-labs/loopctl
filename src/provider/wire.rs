@@ -243,9 +243,11 @@ pub struct WireResponseHead<'a> {
 
     /// Every header, credential-named ones as [`WireHeader::Redacted`].
     ///
-    /// In the order the server sent them, names lower-cased as the seam
-    /// holds them, so a request id or a rate-limit header reads exactly as
-    /// on the wire.
+    /// In the order the carrier lists them, names lower-cased as the seam
+    /// holds them, so a request id or a rate-limit header reads as on the
+    /// wire; a name the server sent twice sits with its values together,
+    /// not where each sat on the wire, so the wire's own sequence is not
+    /// reconstructed here.
     pub headers: Vec<(&'a str, WireHeader<'a>)>,
 
     /// The time from the request's send to the response head's arrival.

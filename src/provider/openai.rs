@@ -5501,6 +5501,7 @@ mod tests {
         let mut reader = SseReader {
             bytes: Box::pin(futures::stream::empty()),
             buf: "data: hello\n".into(),
+            pending: std::collections::VecDeque::new(),
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
@@ -5516,6 +5517,7 @@ mod tests {
         let mut reader = SseReader {
             bytes: Box::pin(futures::stream::empty()),
             buf: "partial".into(),
+            pending: std::collections::VecDeque::new(),
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
@@ -5529,6 +5531,7 @@ mod tests {
         let mut reader = SseReader {
             bytes: Box::pin(futures::stream::empty()),
             buf: "line1\nline2\n".into(),
+            pending: std::collections::VecDeque::new(),
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
@@ -5543,6 +5546,7 @@ mod tests {
         let mut reader = SseReader {
             bytes: Box::pin(futures::stream::empty()),
             buf: "data: hi\r\n".into(),
+            pending: std::collections::VecDeque::new(),
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
@@ -5567,6 +5571,7 @@ mod tests {
         let mut reader = SseReader {
             bytes: Box::pin(futures::stream::empty()),
             buf: "data: hello\ndata: world\n".to_string().into_bytes(),
+            pending: std::collections::VecDeque::new(),
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
@@ -5584,6 +5589,7 @@ mod tests {
         let mut reader = SseReader {
             bytes: Box::pin(stream),
             buf: Vec::new(),
+            pending: std::collections::VecDeque::new(),
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
@@ -5595,12 +5601,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sse_reader_streams_a_recording_handed_over_as_one_chunk() {
+        let record = |n: usize| {
+            format!(
+                "data: {{\"id\":\"chatcmpl-1\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"token {n}\"}}}}]}}\n\n"
+            )
+        };
+        let records = 20_000;
+        let mut body = Vec::new();
+        for n in 0..records {
+            body.extend_from_slice(record(n).as_bytes());
+        }
+        body.extend_from_slice(b"data: [DONE]\n\n");
+        assert!(
+            body.len() > 1_048_576,
+            "the recording outsizes the reader's 1 MiB bound: {} bytes",
+            body.len()
+        );
+        let mut reader = SseReader::new(crate::transport::TransportResponse::from_bytes(
+            200,
+            Vec::new(),
+            body,
+        ));
+
+        let mut deltas = 0_usize;
+        while let Some(data) = reader
+            .next_openai_data()
+            .await
+            .expect("no line of the recording crosses the bound")
+        {
+            assert!(data.contains("token "), "every record is a delta: {data}");
+            deltas = deltas.saturating_add(1);
+        }
+        assert_eq!(deltas, records, "every delta record was consumed");
+        assert!(
+            reader.done_marker_seen(),
+            "the sentinel ended the stream, not a cut connection"
+        );
+    }
+
+    #[tokio::test]
     async fn sse_reader_next_data_done_returns_none() {
         let stream =
             futures::stream::iter(vec![Ok::<Vec<u8>, ApiError>("data: [DONE]\n\n".into())]);
         let mut reader = SseReader {
             bytes: Box::pin(stream),
             buf: Vec::new(),
+            pending: std::collections::VecDeque::new(),
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
@@ -5617,6 +5664,7 @@ mod tests {
         let mut reader = super::SseReader {
             bytes: Box::pin(stream),
             buf: Vec::new(),
+            pending: std::collections::VecDeque::new(),
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
@@ -6859,6 +6907,7 @@ mod tests {
                 data.to_string().into(),
             )])),
             buf: Vec::new(),
+            pending: std::collections::VecDeque::new(),
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
@@ -6904,6 +6953,7 @@ mod tests {
                 data.to_string().into(),
             )])),
             buf: Vec::new(),
+            pending: std::collections::VecDeque::new(),
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,
@@ -6927,6 +6977,7 @@ mod tests {
                 data.to_string().into(),
             )])),
             buf: Vec::new(),
+            pending: std::collections::VecDeque::new(),
             done_marker_seen: false,
             frame: Vec::new(),
             frame_done: false,

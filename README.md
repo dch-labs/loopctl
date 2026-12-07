@@ -61,6 +61,7 @@ with a serializable, resumable run state, no panics anywhere in non-test code
 | [`engine`](https://docs.rs/loopctl/latest/loopctl/engine/index.html) | `BareLoop<C>` — the default agent loop engine (stream → accumulate → dispatch tools → repeat) |
 | [`error`](https://docs.rs/loopctl/latest/loopctl/error/index.html) | Central `LoopError` enum for all framework operations |
 | [`fallback`](https://docs.rs/loopctl/latest/loopctl/fallback/index.html) | Circuit-breaker pattern for automatic API model fallback (`FallbackManager`) |
+| [`loaders`](https://docs.rs/loopctl/latest/loopctl/loaders/index.html) | Document loaders: `Loader`, `TextLoader`, `LoadedDocument`, `PageText`, `require_text` — bytes in, pages of text out, blank pages counted rather than hidden; the `pdf` feature adds `loaders::pdf::PdfLoader` |
 | [`memory`](https://docs.rs/loopctl/latest/loopctl/memory/index.html) | `LoopMemory` trait and entry types; `memory::builtin` provides `InMemoryStore`; `memory::search_tool` provides `SearchMemoriesTool` — a read-only `Tool` the model itself calls (`search_memories`) to query any `LoopMemory` store mid-turn, the active complement to the engine's bounded per-turn retrieval, rendering results under the same provenance framing as the passive path and excluding `provider-derived` entries unless opted in; `memory::trajectory` captures runs as `TrajectoryRecord`s (JSONL or in-memory) via `TrajectoryObserver`; `memory::consolidate` decays, clusters, merges, and prunes entries (`consolidate_entries`); `memory::extractor` mines learned memories from recorded trajectories (`extract`, `ExtractionObserver`) |
 | [`message`](https://docs.rs/loopctl/latest/loopctl/message/index.html) | Conversation types: `Message`, `MessagePart`, `ToolContent`, roles |
 | [`metrics`](https://docs.rs/loopctl/latest/loopctl/metrics/index.html) | Per-run metrics behind the `metrics` feature: `AgentMetrics` snapshots (turn counts, `LatencyHistogram` percentiles, per-tool `ToolStats`, `TokenTotals` with cache/reasoning detail), the `MetricsObserver` that fills them from engine callbacks, the metric registry catalog (`registry::all`/`lookup`/`validate` — every signal declared under the telemetry contract, with kind and closed label set; every declared row has an emission site, enforced by a build gate), and `MetricsLayer` — a `tracing` layer that stores the crate's own telemetry events into the validated registry store; `tracing_spans` additionally records runs, turns, and tool calls as `OTel` GenAI-shaped spans; the workspace companion `loopctl-otel` exports the whole surface (spans, `AgentMetrics` rollups, registry snapshots), while `loopctl-langfuse` exports spans and `AgentMetrics` scores in Langfuse's native model |
@@ -278,6 +279,7 @@ async fn demo(
 | `redaction` | No | `regex` (+ `unicode-case`, `unicode-perl`) | `RedactingMiddleware` — scrub secrets (bearer headers, AWS keys, PEM blocks, PATs, high-entropy tokens) from tool output as `[REDACTED:<kind>]`; the curated literals need a Unicode-capable `regex`, so the feature scopes exactly those two `regex` features |
 | `mcp` | No | `rmcp`, `streaming`, `reqwest`, `jsonschema` | MCP client + server adapters — adapt foreign MCP servers' tools as `Tool` impls (`McpToolProvider`), or serve a `ToolRegistry` over MCP/stdio to any MCP client (`McpServerAdapter`; served schemas are validated with `jsonschema`, external refs refused) |
 | `manifest` | No | `serde_yaml_ng`, `schemars` | The v1 `loop.yaml` manifest model: `manifest::ManifestDocument` parsing, interpolation, merge, and validation through `ResolvedManifest` |
+| `pdf` | No | `lopdf`, `base64` | `loaders::pdf::PdfLoader` — page-level PDF text extraction over `lopdf` (page cap, blank pages counted), and `document_part` for the bytes as a `MessagePart::Document`; the `loaders` module itself needs no feature |
 | `metrics` | No | `tracing-subscriber` | Run metrics: `metrics::AgentMetrics` per-run snapshot (turn counts, fixed-bucket latency percentiles, per-tool stats, token totals with cache/reasoning detail; serde round-trip) filled by `MetricsObserver`, `metrics::registry` — the static catalog of every metric name declared under the telemetry contract, with kind and closed label set, validated through `registry::validate`; every declared row has an emission site, and a build gate fails when one loses it — plus `MetricsLayer`, which stores the crate's `DEBUG` metric events into that validated store, and the `loopctl-otel`/`loopctl-langfuse` companion crates that export it |
 
 ### Streaming vs non-streaming
@@ -304,6 +306,33 @@ in, though the feature gates what `Streaming` can do:
 The constructor default is `Streaming` when the `streaming` feature is enabled
 and `NonStreaming` otherwise — but a constructed loop can switch to either mode
 at runtime regardless of the default.
+
+### Documents
+
+A document reaches a model either as text a loader extracted or as the bytes
+themselves in a `MessagePart::Document` part — and until a provider wire carries
+the part (none does; a request with one is refused before the wire with a
+configuration error), text is the path that works. `loopctl::loaders` turns bytes
+into pages: `TextLoader` reads any UTF-8 text file as one page and needs no
+feature, and the `pdf` feature adds `loaders::pdf::PdfLoader`, which reads a PDF
+with `lopdf` and reports one `PageText` per page — a blank or image-only page
+comes back empty and is counted (`LoadedDocument::empty_pages`), never dropped,
+so a scanned file is a signal rather than a silent blank. `require_text` refuses
+a document with no text at all, naming the page count and the two ways out (a
+model that reads documents natively, or OCR outside loopctl); `into_text`
+renders the pages under `--- page N ---` headers, and `into_message_parts`
+yields one text part per page that has text. `PdfLoader::document_part`
+makes the bytes themselves a document part — after the same read, and under a
+byte cap the host names.
+
+```rust
+use loopctl::loaders::{Loader, TextLoader, require_text};
+
+let bytes = std::fs::read("notes.md").expect("the file reads");
+let document = TextLoader.load(bytes, "notes.md").expect("UTF-8 text loads");
+require_text(&document).expect("a text file has text");
+let parts = document.into_message_parts();
+```
 
 ## Architecture
 

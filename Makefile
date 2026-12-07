@@ -44,6 +44,7 @@ check-features:
 	cargo check --features ollama,vector_index --tests
 	cargo check --features wire-tap,openai,vector_index --tests
 	cargo check --features wire-tap --tests
+	cargo check --no-default-features --features pdf --tests
 	cargo check --features providers --tests
 
 test:

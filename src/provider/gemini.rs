@@ -610,7 +610,9 @@ impl ApiClient for GeminiClient {
         request: &crate::api::StreamRequest,
     ) -> Pin<Box<dyn Future<Output = Result<crate::api::NonStreamingResponse, ApiError>> + Send + '_>>
     {
-        if let Err(error) = super::refuse_images_outside_user(&request.messages, "gemini") {
+        if let Err(error) = super::refuse_images_outside_user(&request.messages, "gemini")
+            .and_then(|()| super::refuse_documents(&request.messages, "gemini"))
+        {
             return Box::pin(async move { Err(error) });
         }
         let system = request.system.clone();
@@ -667,7 +669,9 @@ impl ApiClient for GeminiClient {
                 Err(strict_unsupported_error("Gemini"))
             }));
         }
-        if let Err(error) = super::refuse_images_outside_user(&request.messages, "gemini") {
+        if let Err(error) = super::refuse_images_outside_user(&request.messages, "gemini")
+            .and_then(|()| super::refuse_documents(&request.messages, "gemini"))
+        {
             return Box::pin(futures::stream::once(async move { Err(error) }));
         }
         let system = request.system.clone();
@@ -752,7 +756,9 @@ impl ApiClient for GeminiClient {
         if options.response_format.as_ref().is_some_and(|rf| rf.strict) {
             return Box::pin(async move { Err(strict_unsupported_error("Gemini")) });
         }
-        if let Err(error) = super::refuse_images_outside_user(&request.messages, "gemini") {
+        if let Err(error) = super::refuse_images_outside_user(&request.messages, "gemini")
+            .and_then(|()| super::refuse_documents(&request.messages, "gemini"))
+        {
             return Box::pin(async move { Err(error) });
         }
         let system = request.system.clone();
@@ -1290,6 +1296,7 @@ fn convert_part(p: &MessagePart) -> Option<Value> {
         MessagePart::Image { source } => Some(serde_json::json!({
             "inlineData": {"mimeType": source.media_type, "data": source.data}
         })),
+        MessagePart::Document { .. } => None,
         MessagePart::ToolCall {
             id,
             name,

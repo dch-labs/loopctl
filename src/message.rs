@@ -2,8 +2,8 @@
 //!
 //! Core message representation used throughout the loopctl framework for communication between users, agents, and
 //! tools. Messages consist of a [`Role`] and a list of [`MessagePart`]s,
-//! supporting plain text, base64-encoded images, tool invocations, and
-//! tool results.
+//! supporting plain text, base64-encoded images, PDF documents, tool
+//! invocations, and tool results.
 //!
 //! Messages flow through the system in a conversation history — a
 //! `Vec<Message>` that is sent to the LLM API on each turn and appended
@@ -16,8 +16,9 @@
 //! - **[`Message`]** — A single message in a conversation, with a [`Role`]
 //!   and zero or more [`MessagePart`]s.
 //! - **[`Role`]** — Who sent the message (`User` or `Assistant`).
-//! - **[`MessagePart`]** — A polymorphic part (text, image, tool-call, or tool-result).
+//! - **[`MessagePart`]** — A polymorphic part (text, image, document, tool-call, or tool-result).
 //! - **[`ImageSource`]** — Base64-encoded image data in loopctl API format.
+//! - **[`DocumentSource`]** / **[`DocumentMediaType`]** — A document part's base64 bytes and format (PDF).
 //! - **[`ToolContent`]** — Content returned by a tool (string or multipart).
 //! - **[`ToolContentPart`]** — A single part of a multipart tool result.
 //!
@@ -308,6 +309,41 @@ impl Message {
     }
 }
 
+/// The bytes that `data` decodes to, as a floor.
+///
+/// Four base64 characters carry three bytes, `=` padding carries none, and
+/// a final short group counts only in whole bytes; whitespace and any other
+/// character outside the alphabet count nothing. Every step is `checked`,
+/// so a hostile length answers `None` instead of overflowing.
+fn base64_decoded_len(data: &str) -> Option<u64> {
+    let is_data = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/');
+    let chars = u64::try_from(data.chars().filter(|c| is_data(*c)).count()).ok()?;
+    chars.checked_mul(3)?.checked_div(4)
+}
+
+/// A byte count for a reader: `768 B`, `1 KiB`, `1.5 MiB`.
+///
+/// The unit is chosen by the count — bytes under a kibibyte, kibibytes
+/// under a mebibyte, mebibytes above — with a decimal shown only when the
+/// count is not whole in that unit, and never more than one.
+fn format_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes < KIB {
+        return format!("{bytes} B");
+    }
+    let (whole, tenths, unit) = if bytes < MIB {
+        (bytes / KIB, (bytes % KIB).saturating_mul(10) / KIB, "KiB")
+    } else {
+        (bytes / MIB, (bytes % MIB).saturating_mul(10) / MIB, "MiB")
+    };
+    if tenths == 0 {
+        format!("{whole} {unit}")
+    } else {
+        format!("{whole}.{tenths} {unit}")
+    }
+}
+
 impl fmt::Display for Message {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut chunks = Vec::new();
@@ -327,6 +363,21 @@ impl fmt::Display for Message {
                 }
                 MessagePart::Image { source } => {
                     chunks.push(format!("[Image: {}]", source.media_type));
+                }
+                MessagePart::Document {
+                    title,
+                    media_type,
+                    source,
+                } => {
+                    let name = title.as_deref().unwrap_or("untitled");
+                    let size = match base64_decoded_len(&source.data) {
+                        Some(bytes) => format_size(bytes),
+                        None => "unknown size".to_string(),
+                    };
+                    chunks.push(format!(
+                        "[document {name} ({}, {size})]",
+                        media_type.as_mime()
+                    ));
                 }
             }
         }
@@ -392,8 +443,8 @@ impl fmt::Display for Role {
 /// A part of message content within a [`Message`].
 ///
 /// Messages can contain multiple types of content interleaved in a
-/// single response: plain text, base64-encoded images, tool-call
-/// invocations by the assistant, and tool results. Each variant
+/// single response: plain text, base64-encoded images, PDF documents,
+/// tool-call invocations by the assistant, and tool results. Each variant
 /// corresponds to a possible part type with tagged JSON serialization.
 ///
 /// # Serialization
@@ -405,8 +456,9 @@ impl fmt::Display for Role {
 /// # Construction
 ///
 /// Use the constructors [`text`](MessagePart::text),
-/// [`tool_call`](MessagePart::tool_call), and
-/// [`tool_result`](MessagePart::tool_result) rather than building
+/// [`tool_call`](MessagePart::tool_call),
+/// [`tool_result`](MessagePart::tool_result), and
+/// [`document_pdf`](MessagePart::document_pdf) rather than building
 /// variants directly.
 ///
 /// # Example
@@ -455,6 +507,44 @@ pub enum MessagePart {
         /// Contains the MIME type, encoding type, and base64-encoded
         /// image bytes. See [`ImageSource`] for details.
         source: ImageSource,
+    },
+
+    /// A document handed to the model as base64 bytes.
+    ///
+    /// Serialized as
+    /// `{"type":"document","source":{"data":"…"},"media_type":"pdf"}`,
+    /// with `title` present only when one was given. Like an image, a
+    /// document part is only valid in [`Role::User`] messages. No provider
+    /// wire carries a document: a request that includes one is refused
+    /// before the wire with a configuration error naming the wire, so a
+    /// request never reaches a model without the document the host
+    /// attached.
+    #[serde(rename = "document")]
+    Document {
+        /// The document's bytes and nothing else, in standard base64.
+        ///
+        /// Held verbatim as delivered — no decode happens on construction —
+        /// and read as a length only by
+        /// [`document_bytes`](Self::document_bytes). See [`DocumentSource`]
+        /// for the shape and what deserialization refuses.
+        source: DocumentSource,
+
+        /// The format of the bytes in `source`.
+        ///
+        /// The one variant of [`DocumentMediaType`]; the MIME name for it
+        /// is the variant's [`as_mime`](DocumentMediaType::as_mime), never
+        /// a guess made from the bytes.
+        media_type: DocumentMediaType,
+
+        /// A display name for the document, when the host gave one.
+        ///
+        /// A label for a host's reader — [`Display`](std::fmt::Display)
+        /// prints it inside the part's bracket — and absent from the JSON
+        /// entirely when `None`, so an untitled document serializes exactly
+        /// as one that never had a title. Deserialization defaults it to
+        /// `None` when the JSON lacks the key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
     },
 
     /// A tool-call invocation by the assistant.
@@ -818,6 +908,61 @@ impl MessagePart {
         }
     }
 
+    /// Create a PDF document part.
+    ///
+    /// The bytes are taken as standard base64 and stored verbatim — no
+    /// decoding happens on construction; [`document_bytes`](Self::document_bytes)
+    /// is the size reader.
+    ///
+    /// # Arguments
+    ///
+    /// - `title` - A display name for the document, or `None` for an
+    ///   untitled one.
+    /// - `data` - The document's bytes, in standard base64.
+    ///
+    /// # Returns
+    ///
+    /// A [`Document`](MessagePart::Document) variant.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use loopctl::message::{DocumentMediaType, MessagePart};
+    /// let part = MessagePart::document_pdf(Some("report.pdf"), "JVBERi0=");
+    /// assert_eq!(part.document_bytes(), Some(5));
+    /// ```
+    #[must_use]
+    pub fn document_pdf(title: Option<impl Into<String>>, data: impl Into<String>) -> Self {
+        Self::Document {
+            source: DocumentSource { data: data.into() },
+            media_type: DocumentMediaType::Pdf,
+            title: title.map(Into::into),
+        }
+    }
+
+    /// The decoded size of a [`Document`](MessagePart::Document) part's bytes, as a floor.
+    ///
+    /// Read from the base64 length rather than by decoding: four base64
+    /// characters carry three bytes, padding carries none, and a final
+    /// short group counts only in whole bytes — so the figure is the size
+    /// or one or two bytes under it, which is what a size display or a cap
+    /// needs without paying for a decode. `None` for every other part.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use loopctl::message::MessagePart;
+    /// assert_eq!(MessagePart::document_pdf(None::<&str>, "AAECAw==").document_bytes(), Some(4));
+    /// assert_eq!(MessagePart::text("hi").document_bytes(), None);
+    /// ```
+    #[must_use]
+    pub fn document_bytes(&self) -> Option<u64> {
+        let Self::Document { source, .. } = self else {
+            return None;
+        };
+        base64_decoded_len(&source.data)
+    }
+
     /// Returns `true` if this is a [`Text`](MessagePart::Text) block.
     ///
     /// Allows filtering or pattern matching on parts
@@ -1146,6 +1291,71 @@ impl fmt::Display for ToolContent {
     }
 }
 
+/// The bytes of a [`Document`](MessagePart::Document) part, in standard base64.
+///
+/// Serialized as `{ "data": "..." }`. Only the `data` member is accepted
+/// (`deny_unknown_fields`), so a payload that grew a second field fails
+/// at the edge instead of losing it silently; a part that deserializes
+/// carries exactly what the wire said. The string is stored verbatim —
+/// no decoding happens on construction — and
+/// [`document_bytes`](MessagePart::document_bytes) is the one reader
+/// that interprets its length.
+///
+/// # Example
+///
+/// ```rust
+/// use loopctl::message::DocumentSource;
+/// let source = DocumentSource { data: "JVBERi0=".to_string() };
+/// assert_eq!(source.data, "JVBERi0=");
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocumentSource {
+    /// The document's bytes as a standard base64 string, `=` padding included.
+    ///
+    /// Stored exactly as received and never decoded on construction; its
+    /// length is the only thing read from it here, by
+    /// [`document_bytes`](MessagePart::document_bytes), which turns the
+    /// character count into a decoded-size floor.
+    pub data: String,
+}
+
+/// The format of a [`Document`](MessagePart::Document) part's bytes.
+///
+/// Serialized in `snake_case` (`"pdf"`); a value outside the vocabulary
+/// fails to deserialize, so a recording can never mislabel a format.
+/// Ask [`as_mime`](Self::as_mime) for the name a provider is told.
+///
+/// # Example
+///
+/// ```rust
+/// use loopctl::message::DocumentMediaType;
+/// assert_eq!(DocumentMediaType::Pdf.as_mime(), "application/pdf");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentMediaType {
+    /// A PDF document, `application/pdf` to a provider.
+    ///
+    /// The one format the type names; [`as_mime`](Self::as_mime)
+    /// is the MIME string for it, and on the wire the variant is `"pdf"` in
+    /// `snake_case`.
+    Pdf,
+}
+
+impl DocumentMediaType {
+    /// The MIME type of a document in this format.
+    ///
+    /// The name a provider's wire is told the bytes are; stable for the
+    /// life of the variant.
+    #[must_use]
+    pub const fn as_mime(self) -> &'static str {
+        match self {
+            Self::Pdf => "application/pdf",
+        }
+    }
+}
+
 /// A part of a Multipart [`ToolContent`].
 ///
 /// Represents a single piece of content within a multi-part tool result.
@@ -1393,5 +1603,167 @@ mod tests {
         let parsed: Role =
             serde_json::from_str("\"system\"").expect("\"system\" deserializes to a Role");
         assert_eq!(parsed, Role::System);
+    }
+
+    #[test]
+    fn test_document_part_serde_round_trips() {
+        let json =
+            r#"{"type":"document","source":{"data":"JVBERi0="},"media_type":"pdf","title":"x"}"#;
+        let part: MessagePart = serde_json::from_str(json).expect("a document part deserializes");
+        match &part {
+            MessagePart::Document {
+                source,
+                media_type,
+                title,
+            } => {
+                assert_eq!(source.data, "JVBERi0=");
+                assert_eq!(*media_type, DocumentMediaType::Pdf);
+                assert_eq!(title.as_deref(), Some("x"));
+            }
+            other => panic!("expected a document part, got {other:?}"),
+        }
+        assert_eq!(
+            serde_json::to_string(&MessagePart::document_pdf(Some("x"), "JVBERi0=")).unwrap(),
+            json,
+            "the constructor serializes to the wire shape"
+        );
+        assert_eq!(
+            serde_json::to_string(&part).unwrap(),
+            json,
+            "identical JSON back"
+        );
+
+        let untitled = MessagePart::document_pdf(None::<String>, "AAECAw==");
+        let text = serde_json::to_string(&untitled).unwrap();
+        assert_eq!(
+            text, r#"{"type":"document","source":{"data":"AAECAw=="},"media_type":"pdf"}"#,
+            "no title key when none was given"
+        );
+        let read_back: MessagePart =
+            serde_json::from_str(&text).expect("an untitled document deserializes");
+        assert!(
+            matches!(&read_back, MessagePart::Document { title: None, .. }),
+            "a JSON without the title key reads back as untitled: {read_back:?}"
+        );
+
+        assert!(
+            serde_json::from_str::<MessagePart>(
+                r#"{"type":"document","source":{"data":"AA=="},"media_type":"docx"}"#
+            )
+            .is_err(),
+            "a media type outside the vocabulary is refused, never relabelled"
+        );
+        assert!(
+            serde_json::from_str::<MessagePart>(
+                r#"{"type":"document","source":{"data":"AA==","encoding":"base64"},"media_type":"pdf"}"#
+            )
+            .is_err(),
+            "a source with a field beyond `data` is refused at the edge"
+        );
+        assert_eq!(DocumentMediaType::Pdf.as_mime(), "application/pdf");
+    }
+
+    #[test]
+    fn test_document_bytes_estimates_from_base64_length() {
+        assert_eq!(
+            MessagePart::document_pdf(None::<String>, "AAEC").document_bytes(),
+            Some(3)
+        );
+        assert_eq!(
+            MessagePart::document_pdf(None::<String>, "AAECAw==").document_bytes(),
+            Some(4),
+            "`==` padding carries no bytes and is ignored: six data characters are four bytes"
+        );
+        assert_eq!(
+            MessagePart::document_pdf(None::<String>, "AAECAw==\n").document_bytes(),
+            Some(4),
+            "a line break after the data counts nothing"
+        );
+        assert_eq!(
+            MessagePart::document_pdf(None::<String>, "AAEC Aw==").document_bytes(),
+            Some(4),
+            "nor does a space inside it"
+        );
+        assert_eq!(
+            MessagePart::document_pdf(None::<String>, "JVBERi0=").document_bytes(),
+            Some(5),
+            "a final short group counts only in whole bytes: seven characters are five bytes"
+        );
+        assert_eq!(
+            MessagePart::document_pdf(None::<String>, "").document_bytes(),
+            Some(0)
+        );
+        assert_eq!(
+            MessagePart::document_pdf(None::<String>, "A").document_bytes(),
+            Some(0)
+        );
+
+        assert_eq!(MessagePart::text("hi").document_bytes(), None);
+        assert_eq!(
+            MessagePart::tool_call("t", "n", serde_json::Value::Null).document_bytes(),
+            None
+        );
+        assert_eq!(
+            MessagePart::tool_result("t", "n", "out", false).document_bytes(),
+            None
+        );
+    }
+
+    #[test]
+    fn test_document_display_names_title_mime_and_size() {
+        let kib = format!("{}==", "A".repeat(1366));
+        let titled = Message::new(
+            Role::User,
+            vec![MessagePart::document_pdf(Some("report.pdf"), kib)],
+        );
+        assert_eq!(
+            titled.to_string(),
+            "[document report.pdf (application/pdf, 1 KiB)]"
+        );
+
+        let untitled = MessagePart::document_pdf(None::<String>, "AAECAw==");
+        let msg = Message::new(Role::User, vec![untitled]);
+        assert_eq!(
+            msg.to_string(),
+            "[document untitled (application/pdf, 4 B)]"
+        );
+
+        let alongside = Message::new(
+            Role::User,
+            vec![
+                MessagePart::text("see attached"),
+                msg.parts.into_iter().next().unwrap(),
+            ],
+        );
+        assert_eq!(
+            alongside.to_string(),
+            "see attached\n[document untitled (application/pdf, 4 B)]",
+            "a document renders on its own line beside the text"
+        );
+    }
+
+    #[test]
+    fn test_tool_call_parts_ignore_document_parts() {
+        let msg = Message::new(
+            Role::User,
+            vec![
+                MessagePart::document_pdf(Some("a.pdf"), "AAEC"),
+                MessagePart::text("text"),
+            ],
+        );
+        assert!(msg.tool_call_parts().is_empty());
+        assert_eq!(msg.text_content(), "text", "a document is not text");
+        assert_eq!(msg.parts[0].as_text(), None);
+    }
+
+    #[test]
+    fn test_format_size_picks_the_unit_and_shows_a_decimal_only_when_not_whole() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(1023), "1023 B");
+        assert_eq!(format_size(1024), "1 KiB");
+        assert_eq!(format_size(1536), "1.5 KiB");
+        assert_eq!(format_size(1024 * 1024), "1 MiB");
+        assert_eq!(format_size(1024 * 1024 + 512 * 1024), "1.5 MiB");
+        assert_eq!(format_size(3 * 1024 * 1024), "3 MiB");
     }
 }

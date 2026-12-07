@@ -1481,7 +1481,8 @@ fn converse_message(message: &crate::message::Message) -> serde_json::Value {
                     super::record_reasoning_skip();
                 }
             }
-            crate::message::MessagePart::Image { .. } => {}
+            crate::message::MessagePart::Image { .. }
+            | crate::message::MessagePart::Document { .. } => {}
         }
     }
     serde_json::json!({"role": role, "content": content})
@@ -2346,7 +2347,8 @@ impl ApiClient for BedrockClient {
                 matches!(path, BedrockPath::Converse)
                     .then(|| super::refuse_images(&request.messages, "bedrock Converse path"))
                     .and_then(Result::err)
-            });
+            })
+            .or_else(|| super::refuse_documents(&request.messages, "bedrock").err());
         if let Some(error) = refusal {
             return Box::pin(futures::stream::once(async move { Err(error) }));
         }
@@ -2447,7 +2449,8 @@ impl ApiClient for BedrockClient {
                 matches!(path, BedrockPath::Converse)
                     .then(|| super::refuse_images(&request.messages, "bedrock Converse path"))
                     .and_then(Result::err)
-            });
+            })
+            .or_else(|| super::refuse_documents(&request.messages, "bedrock").err());
         if let Some(error) = refusal {
             return Box::pin(async move { Err(error) });
         }
@@ -3285,6 +3288,72 @@ mod tests {
             matches!(&error, ApiError::Config(message) if message.contains("bedrock Converse path")),
             "got {error:?}"
         );
+    }
+
+    /// A request whose user message carries a document and nothing else.
+    fn document_request() -> StreamRequest {
+        StreamRequest {
+            messages: vec![Message::new(
+                crate::message::Role::User,
+                vec![MessagePart::document_pdf(Some("a.pdf"), "JVBERi0=")],
+            )],
+            system: None,
+            tools: None,
+        }
+    }
+
+    /// A request whose user message carries a text and a document beside it.
+    fn mixed_document_request() -> StreamRequest {
+        StreamRequest {
+            messages: vec![Message::new(
+                crate::message::Role::User,
+                vec![
+                    MessagePart::text("see attached"),
+                    MessagePart::document_pdf(Some("a.pdf"), "JVBERi0="),
+                ],
+            )],
+            system: None,
+            tools: None,
+        }
+    }
+
+    /// Neither Bedrock path carries a document, so a user document is refused
+    /// by name on both rather than dropped: the converter would send a
+    /// document-only message with no content at all, which the provider
+    /// rejects without naming the document, and a document beside a text
+    /// would vanish from the request unheard.
+    #[tokio::test]
+    async fn a_document_is_refused_by_name_on_every_path() {
+        use futures::StreamExt as _;
+
+        let alone = document_request();
+        let mixed = mixed_document_request();
+        for (path, name) in [
+            (BedrockPath::Converse, "Converse"),
+            (BedrockPath::Anthropic, "Anthropic"),
+        ] {
+            for (request, shape) in [(&alone, "alone"), (&mixed, "beside a text")] {
+                let client = bedrock_client(path);
+                let mut stream = client.stream_messages(request);
+                let error = stream
+                    .next()
+                    .await
+                    .expect("the refusal is the stream's first item")
+                    .expect_err("the stream yields the refusal");
+                assert!(
+                    matches!(&error, ApiError::Config(message) if message.contains("bedrock")),
+                    "{name}, a document {shape}: got {error:?}"
+                );
+                let error = client
+                    .create_message(request)
+                    .await
+                    .expect_err("the non-streaming path refuses it too");
+                assert!(
+                    matches!(&error, ApiError::Config(message) if message.contains("bedrock")),
+                    "{name}, a document {shape}: got {error:?}"
+                );
+            }
+        }
     }
 
     #[test]

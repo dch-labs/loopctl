@@ -303,8 +303,9 @@ impl TokenCounter for HeuristicTokenCounter {
 /// counter estimates over.
 ///
 /// Text and thinking parts count their `char`s, image parts a flat 256
-/// (the vision-token ballpark), tool calls their name plus the
-/// JSON-rendered input, tool results their text or multipart content.
+/// (the vision-token ballpark), document parts their decoded byte count
+/// as a floor, tool calls their name plus the JSON-rendered input, tool
+/// results their text or multipart content.
 /// Both [`HeuristicTokenCounter`] and [`RatioTokenCounter`] share this
 /// rendering so the counters cannot drift in *what* they count — only
 /// in how they divide it.
@@ -317,6 +318,7 @@ fn rendered_message_chars(message: &Message) -> u64 {
                 text.chars().count() as u64
             }
             MessagePart::Image { .. } => 256,
+            MessagePart::Document { .. } => p.document_bytes().unwrap_or(0),
             MessagePart::ToolCall { name, input, .. } => (name.chars().count() as u64)
                 .saturating_add(input.to_string().chars().count() as u64),
             MessagePart::ToolResult { output, .. } => match output {
@@ -1770,6 +1772,24 @@ impl fmt::Debug for ContextManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_document_part_counts_its_decoded_bytes_and_not_its_base64_length() {
+        let document = Message::new(
+            Role::User,
+            vec![MessagePart::document_pdf(None::<&str>, "AAECAw==")],
+        );
+        assert_eq!(
+            rendered_message_chars(&document),
+            4,
+            "six data characters are four decoded bytes, and the title is not counted"
+        );
+        let titled = Message::new(
+            Role::User,
+            vec![MessagePart::document_pdf(Some("r.pdf"), "AAECAw==")],
+        );
+        assert_eq!(rendered_message_chars(&titled), 4);
+    }
 
     #[test]
     fn preset_constants_are_the_documented_values() {

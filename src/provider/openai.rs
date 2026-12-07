@@ -1103,7 +1103,9 @@ impl ApiClient for OpenAiClient {
         &self,
         request: &crate::api::StreamRequest,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamEvent, ApiError>> + Send + 'static>> {
-        if let Err(error) = super::refuse_images_outside_user(&request.messages, "openai") {
+        if let Err(error) = super::refuse_images_outside_user(&request.messages, "openai")
+            .and_then(|()| super::refuse_documents(&request.messages, "openai"))
+        {
             return Box::pin(futures::stream::once(async move { Err(error) }));
         }
         let system = request.system.clone();
@@ -1187,7 +1189,9 @@ impl ApiClient for OpenAiClient {
         request: &crate::api::StreamRequest,
     ) -> Pin<Box<dyn Future<Output = Result<crate::api::NonStreamingResponse, ApiError>> + Send + '_>>
     {
-        if let Err(error) = super::refuse_images_outside_user(&request.messages, "openai") {
+        if let Err(error) = super::refuse_images_outside_user(&request.messages, "openai")
+            .and_then(|()| super::refuse_documents(&request.messages, "openai"))
+        {
             return Box::pin(async move { Err(error) });
         }
         let system = request.system.clone();
@@ -1238,7 +1242,9 @@ impl ApiClient for OpenAiClient {
         request: &crate::api::StreamRequest,
         options: crate::structured::RequestOptions,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamEvent, ApiError>> + Send + 'static>> {
-        if let Err(error) = super::refuse_images_outside_user(&request.messages, "openai") {
+        if let Err(error) = super::refuse_images_outside_user(&request.messages, "openai")
+            .and_then(|()| super::refuse_documents(&request.messages, "openai"))
+        {
             return Box::pin(futures::stream::once(async move { Err(error) }));
         }
         let system = request.system.clone();
@@ -1327,7 +1333,9 @@ impl ApiClient for OpenAiClient {
         options: crate::structured::RequestOptions,
     ) -> Pin<Box<dyn Future<Output = Result<crate::api::NonStreamingResponse, ApiError>> + Send + '_>>
     {
-        if let Err(error) = super::refuse_images_outside_user(&request.messages, "openai") {
+        if let Err(error) = super::refuse_images_outside_user(&request.messages, "openai")
+            .and_then(|()| super::refuse_documents(&request.messages, "openai"))
+        {
             return Box::pin(async move { Err(error) });
         }
         let system = request.system.clone();
@@ -2245,6 +2253,7 @@ fn convert_message(m: &Message, replay_reasoning: bool) -> Vec<Value> {
                 super::record_reasoning_skip();
             }
             MessagePart::Image { .. } => has_image = true,
+            MessagePart::Document { .. } => {}
         }
     }
 

@@ -370,6 +370,44 @@ pub(super) fn refuse_images_outside_user(
     Ok(())
 }
 
+/// Refuse every document part, on every wire.
+///
+/// No wire has a translation for a document yet. Dropping one would leave
+/// a model that never sees what the host attached — and a user message
+/// whose only part is a document would reach its provider with no content
+/// at all, which every provider rejects — so a request carrying one is
+/// refused before the wire with a configuration error naming the wire, the
+/// same shape as Bedrock's image refusal.
+///
+/// # Errors
+///
+/// [`ApiError::config_validation`] naming the wire when any message carries
+/// a document part.
+#[cfg(any(
+    feature = "openai",
+    feature = "anthropic",
+    feature = "gemini",
+    feature = "bedrock"
+))]
+pub(super) fn refuse_documents(
+    messages: &[crate::message::Message],
+    wire: &str,
+) -> Result<(), ApiError> {
+    for message in messages {
+        if message
+            .parts
+            .iter()
+            .any(|part| matches!(part, crate::message::MessagePart::Document { .. }))
+        {
+            return Err(ApiError::config_validation(format!(
+                "the {wire} carries no document parts yet; one rides a {} message",
+                message.role
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Refuse every image part on a wire that carries none yet.
 ///
 /// Bedrock's Converse path has no translation for an image, and dropping one

@@ -1420,20 +1420,22 @@ fn assistant_image_request() -> StreamRequest {
     )])
 }
 
-/// All four entry points of one wire refuse an image in an assistant
-/// message with a configuration error naming the wire, before any request
+/// Drive every entry point of one wire with `request` and expect each to
+/// refuse it with a configuration error naming the wire, before any request
 /// leaves.
 ///
 /// The base URL points at a closed port on purpose: a wire that let the
-/// image through would answer with a transport error instead, which is not
+/// part through would answer with a transport error instead, which is not
 /// the configuration error this asserts, so a regressed refusal fails here
 /// rather than passing on a different error.
-async fn assert_assistant_image_is_refused<C: ApiClient>(
+async fn assert_refused_on_every_entry_point<C: ApiClient>(
+    request: &StreamRequest,
     wire: &str,
     build_client: impl FnOnce(&str) -> C,
+    what: &str,
 ) {
     let client = build_client("http://127.0.0.1:9");
-    let mut stream = client.stream_messages(&assistant_image_request());
+    let mut stream = client.stream_messages(request);
     let first = stream
         .next()
         .await
@@ -1441,10 +1443,10 @@ async fn assert_assistant_image_is_refused<C: ApiClient>(
     let error = first.expect_err("the stream yields the refusal");
     assert!(
         matches!(&error, ApiError::Config(message) if message.contains(wire)),
-        "{wire}: an image in an assistant message is a configuration error naming the wire, got {error:?}"
+        "{wire}: {what} is a configuration error naming the wire, got {error:?}"
     );
     let error = client
-        .create_message(&assistant_image_request())
+        .create_message(request)
         .await
         .expect_err("the non-streaming path refuses it too");
     assert!(
@@ -1453,8 +1455,7 @@ async fn assert_assistant_image_is_refused<C: ApiClient>(
     );
     // The options-bearing entry points guard separately on some wires, so
     // each is driven on its own.
-    let mut stream =
-        client.stream_messages_with_options(&assistant_image_request(), RequestOptions::default());
+    let mut stream = client.stream_messages_with_options(request, RequestOptions::default());
     let error = stream
         .next()
         .await
@@ -1465,13 +1466,29 @@ async fn assert_assistant_image_is_refused<C: ApiClient>(
         "{wire}: stream_messages_with_options names the wire, got {error:?}"
     );
     let error = client
-        .create_message_with_options(&assistant_image_request(), RequestOptions::default())
+        .create_message_with_options(request, RequestOptions::default())
         .await
         .expect_err("create_message_with_options refuses it too");
     assert!(
         matches!(&error, ApiError::Config(message) if message.contains(wire)),
         "{wire}: create_message_with_options names the wire, got {error:?}"
     );
+}
+
+/// All four entry points of one wire refuse an image in an assistant
+/// message with a configuration error naming the wire, before any request
+/// leaves.
+async fn assert_assistant_image_is_refused<C: ApiClient>(
+    wire: &str,
+    build_client: impl FnOnce(&str) -> C,
+) {
+    assert_refused_on_every_entry_point(
+        &assistant_image_request(),
+        wire,
+        build_client,
+        "an image in an assistant message",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1552,6 +1569,100 @@ async fn test_assistant_image_part_is_refused() {
     .await;
     #[cfg(feature = "gemini")]
     assert_assistant_image_is_refused("gemini", |base| {
+        loopctl::provider::GeminiClient::builder()
+            .with_api_key("refusal-key")
+            .with_base_url(format!("{base}/v1beta"))
+            .with_model("refusal-model")
+            .build()
+            .expect("the gemini client builds")
+    })
+    .await;
+}
+
+/// A request whose user message carries a document and nothing else — the
+/// natural "attach a PDF" call.
+///
+/// No wire carries a document, so every wire refuses it before the body is
+/// built rather than sending the message with no content at all, which a
+/// provider rejects without naming the document.
+fn document_request() -> StreamRequest {
+    StreamRequest::new(vec![loopctl::message::Message::new(
+        loopctl::message::Role::User,
+        vec![loopctl::message::MessagePart::document_pdf(
+            Some("a.pdf"),
+            "JVBERi0=",
+        )],
+    )])
+}
+
+/// A request whose user message carries a text and a document beside it.
+fn mixed_document_request() -> StreamRequest {
+    StreamRequest::new(vec![loopctl::message::Message::new(
+        loopctl::message::Role::User,
+        vec![
+            loopctl::message::MessagePart::text("see attached"),
+            loopctl::message::MessagePart::document_pdf(Some("a.pdf"), "JVBERi0="),
+        ],
+    )])
+}
+
+/// A request whose assistant message carries a document.
+fn assistant_document_request() -> StreamRequest {
+    StreamRequest::new(vec![loopctl::message::Message::new(
+        loopctl::message::Role::Assistant,
+        vec![loopctl::message::MessagePart::document_pdf(
+            Some("a.pdf"),
+            "JVBERi0=",
+        )],
+    )])
+}
+
+/// All four entry points of one wire refuse a document with a
+/// configuration error naming the wire, before any request leaves — alone
+/// in its message, beside a text, or in an assistant message.
+async fn assert_document_is_refused<C: ApiClient>(wire: &str, build_client: impl Fn(&str) -> C) {
+    assert_refused_on_every_entry_point(&document_request(), wire, &build_client, "a document")
+        .await;
+    assert_refused_on_every_entry_point(
+        &mixed_document_request(),
+        wire,
+        &build_client,
+        "a document beside a text",
+    )
+    .await;
+    assert_refused_on_every_entry_point(
+        &assistant_document_request(),
+        wire,
+        &build_client,
+        "a document in an assistant message",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_document_part_is_refused() {
+    #[cfg(feature = "openai")]
+    assert_document_is_refused("openai", |base| {
+        loopctl::provider::OpenAiClient::builder()
+            .with_api_key("refusal-key")
+            .with_base_url(format!("{base}/v1"))
+            .with_model("refusal-model")
+            .build()
+            .expect("the openai client builds")
+    })
+    .await;
+    #[cfg(feature = "anthropic")]
+    assert_document_is_refused("anthropic", |base| {
+        loopctl::provider::AnthropicClient::builder()
+            .with_api_key("refusal-key")
+            .with_base_url(base.to_string())
+            .with_model("refusal-model")
+            .build()
+            .expect("the anthropic client builds")
+    })
+    .await;
+    #[cfg(feature = "gemini")]
+    assert_document_is_refused("gemini", |base| {
         loopctl::provider::GeminiClient::builder()
             .with_api_key("refusal-key")
             .with_base_url(format!("{base}/v1beta"))

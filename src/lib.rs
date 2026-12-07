@@ -171,6 +171,7 @@ pub mod error;
 pub mod fallback;
 #[cfg(feature = "hooks")]
 pub mod hooks;
+pub mod loaders;
 pub mod managers;
 #[cfg(feature = "manifest")]
 pub mod manifest;

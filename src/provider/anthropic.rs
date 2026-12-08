@@ -731,6 +731,7 @@ impl ApiClient for AnthropicClient {
         }
         if let Err(error) = super::refuse_images_outside_user(&request.messages, "anthropic")
             .and_then(|()| super::refuse_documents(&request.messages, "anthropic"))
+            .and_then(|()| super::refuse_provider_tools(&options))
         {
             return Box::pin(futures::stream::once(async move { Err(error) }));
         }
@@ -825,6 +826,7 @@ impl ApiClient for AnthropicClient {
         }
         if let Err(error) = super::refuse_images_outside_user(&request.messages, "anthropic")
             .and_then(|()| super::refuse_documents(&request.messages, "anthropic"))
+            .and_then(|()| super::refuse_provider_tools(&options))
         {
             return Box::pin(async move { Err(error) });
         }

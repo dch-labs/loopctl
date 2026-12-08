@@ -81,6 +81,7 @@ use crate::message::ToolContent as MessageToolContent;
 
 pub mod grant;
 pub mod permission;
+pub mod provider;
 pub mod registry;
 pub mod selector;
 

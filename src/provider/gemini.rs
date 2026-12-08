@@ -671,6 +671,7 @@ impl ApiClient for GeminiClient {
         }
         if let Err(error) = super::refuse_images_outside_user(&request.messages, "gemini")
             .and_then(|()| super::refuse_documents(&request.messages, "gemini"))
+            .and_then(|()| super::refuse_provider_tools(&options))
         {
             return Box::pin(futures::stream::once(async move { Err(error) }));
         }
@@ -758,6 +759,7 @@ impl ApiClient for GeminiClient {
         }
         if let Err(error) = super::refuse_images_outside_user(&request.messages, "gemini")
             .and_then(|()| super::refuse_documents(&request.messages, "gemini"))
+            .and_then(|()| super::refuse_provider_tools(&options))
         {
             return Box::pin(async move { Err(error) });
         }

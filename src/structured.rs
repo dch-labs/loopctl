@@ -346,6 +346,17 @@ pub struct RequestOptions {
     /// `thinking_effort` documentation states the full caveat. Set
     /// via [`with_effort`](Self::with_effort).
     pub effort: Option<ThinkingEffort>,
+
+    /// Server-side tools for this request, forwarded only by clients whose
+    /// wire supports them.
+    ///
+    /// Empty by default. A client that cannot forward them refuses the
+    /// request with a configuration error naming `provider_tools`
+    /// rather than dropping them — see
+    /// [`supports_provider_tools`](crate::api::ApiClient::supports_provider_tools)
+    /// for which clients do. Set with
+    /// [`with_provider_tools`](Self::with_provider_tools).
+    pub provider_tools: Vec<crate::tool::provider::ProviderToolDefinition>,
 }
 
 /// The thinking effort a request asks the model for.
@@ -521,6 +532,32 @@ impl RequestOptions {
     #[must_use]
     pub fn with_effort(mut self, effort: ThinkingEffort) -> Self {
         self.effort = Some(effort);
+        self
+    }
+
+    /// Ask the provider to run `tools` server-side for this request.
+    ///
+    /// The definitions ride the request's options as given; whether they
+    /// reach the wire is the client's to say — one that cannot forward
+    /// them refuses the request, so a tool the host asked for is never
+    /// silently dropped. An empty vec is the default and changes nothing.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use loopctl::structured::RequestOptions;
+    /// use loopctl::tool::provider::ProviderToolDefinition;
+    ///
+    /// let options = RequestOptions::default()
+    ///     .with_provider_tools(vec![ProviderToolDefinition::new("web_search")]);
+    /// assert_eq!(options.provider_tools.len(), 1);
+    /// ```
+    #[must_use]
+    pub fn with_provider_tools(
+        mut self,
+        tools: Vec<crate::tool::provider::ProviderToolDefinition>,
+    ) -> Self {
+        self.provider_tools = tools;
         self
     }
 
@@ -1325,6 +1362,20 @@ mod tests {
         );
         let opts = RequestOptions::default().with_model("fallback-model");
         assert_eq!(opts.model.as_deref(), Some("fallback-model"));
+    }
+
+    #[test]
+    fn with_provider_tools_replaces_the_earlier_vec() {
+        use crate::tool::provider::ProviderToolDefinition;
+
+        let opts = RequestOptions::default()
+            .with_provider_tools(vec![ProviderToolDefinition::new("web_search")])
+            .with_provider_tools(vec![ProviderToolDefinition::new("code_execution")]);
+        assert_eq!(
+            opts.provider_tools,
+            vec![ProviderToolDefinition::new("code_execution")],
+            "a second call replaces the earlier vec rather than adding to it"
+        );
     }
 
     #[test]

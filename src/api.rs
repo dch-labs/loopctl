@@ -262,6 +262,38 @@ pub trait ApiClient: Send + Sync {
         false
     }
 
+    /// Whether this client can forward provider-native tools
+    /// ([`RequestOptions::provider_tools`](crate::structured::RequestOptions::provider_tools)).
+    ///
+    /// A client that cannot refuses a request carrying them with a
+    /// configuration error naming `provider_tools`, rather than dropping
+    /// them: a tool the host asked for that never reached the model is
+    /// indistinguishable from a model that ignored it. Returns `false` by
+    /// default; no shipped provider client forwards them yet, so the
+    /// three wires that override the `*_with_options` entry points apply
+    /// the same refusal themselves, and the testing mock ties it to its
+    /// [`with_provider_tool_support`](crate::testing::MockApiClient::with_provider_tool_support)
+    /// flag.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # #[cfg(feature = "testing")]
+    /// # fn example() {
+    /// # use loopctl::api::ApiClient;
+    /// let plain = loopctl::testing::MockApiClient::new("test-model");
+    /// assert!(!plain.supports_provider_tools(), "the honest default");
+    /// assert!(plain.with_provider_tool_support().supports_provider_tools());
+    /// # }
+    /// # fn main() {
+    /// # #[cfg(feature = "testing")]
+    /// # example();
+    /// # }
+    /// ```
+    fn supports_provider_tools(&self) -> bool {
+        false
+    }
+
     /// The provider's base URL, used as the per-provider rate-limit bucket key.
     ///
     /// Provider implementations override this to return their configured
@@ -461,15 +493,19 @@ pub trait ApiClient: Send + Sync {
     /// [`ApiError::config`] error as the first stream item — a field the
     /// client cannot forward must fail loudly rather than be silently
     /// dropped: a dropped `model` override would serve a different model
-    /// than the one the fallback machinery routed and reported.
-    /// `OpenAiClient`, `AnthropicClient`, and `GeminiClient` override
-    /// this to honor all four fields.
+    /// than the one the fallback machinery routed and reported. The same
+    /// holds for `provider_tools` on a client whose
+    /// [`supports_provider_tools`](ApiClient::supports_provider_tools) is
+    /// `false`. `OpenAiClient`, `AnthropicClient`, and `GeminiClient`
+    /// override this to honor all four fields.
     fn stream_messages_with_options(
         &self,
         request: &StreamRequest,
         options: crate::structured::RequestOptions,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamEvent, ApiError>> + Send + 'static>> {
-        if let Some(err) = unsupported_options_error(&options) {
+        if let Some(err) = unsupported_options_error(&options)
+            .or_else(|| unsupported_provider_tools_error(&options, self.supports_provider_tools()))
+        {
             return Box::pin(futures::stream::once(async move { Err(err) }));
         }
         self.stream_messages(request)
@@ -493,7 +529,9 @@ pub trait ApiClient: Send + Sync {
         request: &StreamRequest,
         options: crate::structured::RequestOptions,
     ) -> Pin<Box<dyn Future<Output = Result<NonStreamingResponse, ApiError>> + Send + '_>> {
-        if let Some(err) = unsupported_options_error(&options) {
+        if let Some(err) = unsupported_options_error(&options)
+            .or_else(|| unsupported_provider_tools_error(&options, self.supports_provider_tools()))
+        {
             return Box::pin(async move { Err(err) });
         }
         self.create_message(request)
@@ -547,6 +585,27 @@ pub(crate) fn unsupported_options_error(
         ));
     }
     None
+}
+
+/// The config error for provider-native tools a client cannot forward,
+/// or `None` when the request carries none or the client supports them.
+///
+/// The one options check that depends on the client as well as the
+/// request, which is why it stands apart from
+/// [`unsupported_options_error`]: `supports` is the client's own answer
+/// from [`ApiClient::supports_provider_tools`]. Used by the trait's
+/// default `*_with_options` implementations and by the shipped wires'
+/// own overrides, none of which forwards a provider tool yet.
+pub(crate) fn unsupported_provider_tools_error(
+    options: &crate::structured::RequestOptions,
+    supports: bool,
+) -> Option<ApiError> {
+    if options.provider_tools.is_empty() || supports {
+        return None;
+    }
+    Some(ApiError::config(
+        "this client does not support provider-native tools (provider_tools)",
+    ))
 }
 
 /// The config error for the structured-output option fields a client
@@ -726,6 +785,91 @@ mod tests {
         let response = result.unwrap();
         assert!(!response.message.parts.is_empty());
         assert_eq!(response.stop_reason, StreamStopReason::EndTurn);
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn test_with_options_refuses_provider_tools_when_unsupported() {
+        use crate::structured::RequestOptions;
+        use crate::testing::MockApiClient;
+        use crate::tool::provider::ProviderToolDefinition;
+
+        let req = StreamRequest::new(vec![]);
+        let two = || {
+            RequestOptions::default().with_provider_tools(vec![
+                ProviderToolDefinition::new("web_search_20250305"),
+                ProviderToolDefinition::new("code_execution"),
+            ])
+        };
+
+        let client = MockApiClient::new("test-model");
+        let mut stream = client.stream_messages_with_options(&req, two());
+        let first = stream.next().await;
+        drop(stream);
+        let error = first
+            .expect("the refusal is the first item")
+            .expect_err("the mock, supporting nothing by default, refuses");
+        assert!(
+            matches!(&error, ApiError::Config(message) if message.contains("provider_tools")),
+            "the default mock refuses by name: {error}"
+        );
+        let error = client
+            .create_message_with_options(&req, two())
+            .await
+            .expect_err("the non-streaming entry point refuses too");
+        assert!(
+            matches!(&error, ApiError::Config(message) if message.contains("provider_tools")),
+            "{error}"
+        );
+        assert_eq!(
+            client.provider_tools_per_call(),
+            vec![2, 2],
+            "a refused call is still recorded with what it carried"
+        );
+
+        let trait_default = MockClient::new("primary-model");
+        let first = trait_default
+            .create_message_with_options(&req, two())
+            .await
+            .expect_err("the trait's own default refuses a client that says nothing");
+        assert!(
+            matches!(&first, ApiError::Config(message) if message.contains("provider_tools")),
+            "{first}"
+        );
+        let mut stream = trait_default.stream_messages_with_options(&req, two());
+        let first = stream.next().await;
+        drop(stream);
+        let error = first
+            .expect("the trait's own default refuses the stream too")
+            .expect_err("the refusal is the stream's first item");
+        assert!(
+            matches!(&error, ApiError::Config(message) if message.contains("provider_tools")),
+            "{error}"
+        );
+
+        let served = crate::testing::MockResponse {
+            text: "done".to_string(),
+            tool_call: None,
+            stop_reason: "end_turn".to_string(),
+        };
+        let empty = MockApiClient::new("test-model").with_responses(vec![served.clone()]);
+        empty
+            .create_message_with_options(
+                &req,
+                RequestOptions::default().with_provider_tools(Vec::new()),
+            )
+            .await
+            .expect("an empty vec is no request at all: nothing to refuse");
+        assert_eq!(empty.provider_tools_per_call(), vec![0]);
+
+        let supporting = MockApiClient::new("test-model")
+            .with_provider_tool_support()
+            .with_responses(vec![served]);
+        supporting
+            .create_message_with_options(&req, two())
+            .await
+            .expect("a supporting mock serves the request as scripted");
+        assert_eq!(supporting.provider_tools_per_call(), vec![2]);
     }
 
     #[tokio::test]

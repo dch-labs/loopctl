@@ -370,6 +370,26 @@ pub(super) fn refuse_images_outside_user(
     Ok(())
 }
 
+/// Refuse provider-native tools on a wire that forwards none yet.
+///
+/// No shipped wire encodes a provider tool, so a request carrying them is
+/// refused here with the same configuration error the trait's default
+/// entry points give — the three wires override those entry points to
+/// honour the structured-output fields, and an override that forgot this
+/// check would drop the tools silently. The trait's
+/// [`supports_provider_tools`](crate::api::ApiClient::supports_provider_tools)
+/// is `false` for every shipped client, which is the answer passed in.
+///
+/// # Errors
+///
+/// [`ApiError::config`] naming `provider_tools` when the options carry any.
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
+pub(super) fn refuse_provider_tools(
+    options: &crate::structured::RequestOptions,
+) -> Result<(), ApiError> {
+    crate::api::unsupported_provider_tools_error(options, false).map_or(Ok(()), Err)
+}
+
 /// Refuse every document part, on every wire.
 ///
 /// No wire has a translation for a document yet. Dropping one would leave

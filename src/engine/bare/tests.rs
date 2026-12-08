@@ -21026,3 +21026,88 @@ async fn a_metadata_lookup_timeout_wears_the_breaker_on_either_turn_path() {
         );
     }
 }
+
+#[cfg(feature = "streaming")]
+#[tokio::test(start_paused = true)]
+async fn the_deadline_race_ranks_cancellation_ahead_of_the_timer() {
+    use super::llm_turn::{RequestBudget, next_before_deadline};
+    use crate::stream::handler::{HandlerEvent, StreamHandlerError};
+
+    let budget = std::time::Duration::from_millis(200);
+    let started = tokio::time::Instant::now();
+    let anchored = RequestBudget::after_lookup(Some(started), budget);
+    tokio::time::advance(budget).await;
+    let cancel = crate::cancel::CancelSignal::new();
+    cancel.cancel();
+    let mut stream = futures::stream::pending::<Result<HandlerEvent, StreamHandlerError>>();
+
+    let result = next_before_deadline(&mut stream, anchored.deadline(), anchored, &cancel).await;
+    assert!(
+        matches!(result, Err(LoopError::Cancelled)),
+        "with the deadline passed and the run cancelled in the same instant, cancellation outranks the timer: {result:?}"
+    );
+
+    let live = crate::cancel::CancelSignal::new();
+    let result = next_before_deadline(&mut stream, anchored.deadline(), anchored, &live).await;
+    match result {
+        Err(LoopError::Api(message)) => assert!(
+            message.contains("request timed out"),
+            "an uncancelled stream still meets the deadline: {message}"
+        ),
+        other => panic!("expected the deadline's timeout, got {other:?}"),
+    }
+}
+
+#[cfg(feature = "streaming")]
+#[tokio::test(start_paused = true)]
+async fn a_request_budget_is_anchored_where_the_lookup_began() {
+    use super::llm_turn::RequestBudget;
+
+    let budget = std::time::Duration::from_millis(200);
+    let no_lookup = RequestBudget::after_lookup(None, budget);
+    assert_eq!(
+        no_lookup.remaining(),
+        budget,
+        "no lookup ran: the request keeps the whole budget"
+    );
+    assert!(!no_lookup.exhausted());
+    assert!(
+        no_lookup.deadline().is_none(),
+        "no lookup ran: the handler's own deadline stands"
+    );
+
+    let started = tokio::time::Instant::now();
+    let anchored = RequestBudget::after_lookup(Some(started), budget);
+    tokio::time::advance(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        anchored.deadline(),
+        Some(started + budget),
+        "the deadline is the lookup's start plus the budget — never a fresh interval from now"
+    );
+    assert_eq!(
+        anchored.remaining(),
+        std::time::Duration::from_millis(150),
+        "the clock's spend since the lookup began comes out of the request's share"
+    );
+    assert!(!anchored.exhausted());
+
+    tokio::time::advance(std::time::Duration::from_millis(150)).await;
+    assert!(
+        anchored.exhausted(),
+        "nothing left: a request built now is never started"
+    );
+    assert_eq!(anchored.remaining(), std::time::Duration::ZERO);
+    assert_eq!(
+        anchored.deadline(),
+        Some(started + budget),
+        "the deadline does not move as the clock runs"
+    );
+
+    let untimed = RequestBudget::after_lookup(Some(started), std::time::Duration::MAX);
+    assert!(!untimed.exhausted(), "an untimed turn never expires");
+    assert!(
+        untimed.deadline().is_none(),
+        "an untimed turn has no engine-side deadline"
+    );
+    assert_eq!(untimed.remaining(), std::time::Duration::MAX);
+}

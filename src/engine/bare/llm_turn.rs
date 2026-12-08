@@ -195,9 +195,10 @@ impl<C: ApiClient> BareLoop<C> {
     /// lookup; [`LoopError::Api`] when the lookup outlives the turn
     /// timeout.
     ///
-    /// On success, returns the wall-clock time the lookup spent, for the
-    /// caller to charge against the request's deadline — zero when the
-    /// request carries no document and no lookup ran.
+    /// On success, returns the instant the lookup began, for the caller to
+    /// anchor the request's deadline to — `None` when the request carries
+    /// no document and no lookup ran, in which case the request keeps the
+    /// handler's own timeout untouched.
     ///
     /// The turn paths book the lookup's failures like the request's own,
     /// on either path: a refusal and a cancellation are never a model
@@ -207,14 +208,14 @@ impl<C: ApiClient> BareLoop<C> {
         &self,
         transients: &[Message],
         model: &str,
-    ) -> Result<std::time::Duration, LoopError> {
+    ) -> Result<Option<tokio::time::Instant>, LoopError> {
         let carries_document = transients
             .iter()
             .chain(self.machine.history())
             .chain(self.machine.pending())
             .any(carries_document);
         if !carries_document {
-            return Ok(std::time::Duration::ZERO);
+            return Ok(None);
         }
         let timeout = self.turn_timeout();
         let started = tokio::time::Instant::now();
@@ -233,7 +234,7 @@ impl<C: ApiClient> BareLoop<C> {
                 "model {model} does not accept document input; send the document's extracted text instead, as loopctl::loaders reads it"
             )));
         }
-        Ok(started.elapsed())
+        Ok(Some(started))
     }
 
     /// Build the per-turn [`StreamRequest`] shared by both turn paths.
@@ -487,9 +488,12 @@ impl<C: ApiClient> BareLoop<C> {
             Err(error) => return Err(self.record_turn_failure(turn, error, &served)),
         };
         let request = self.build_turn_request(messages, tools);
+        let budget = RequestBudget::after_lookup(lookup, self.turn_timeout());
+        if budget.exhausted() {
+            return Err(self.record_turn_failure(turn, budget.expired(), &served));
+        }
         let cancel = std::sync::Arc::clone(&self.cancelled);
         let client = &self.client;
-        let budget = RequestBudget::after_lookup(lookup, self.turn_timeout());
         let result = tokio::select! {
             biased;
             () = cancel.notified() => Err(LoopError::Cancelled),
@@ -591,6 +595,9 @@ impl<C: ApiClient> BareLoop<C> {
         let request = self.build_turn_request(messages, tools);
         let mut stream = handler.stream_turn(&*self.client, &request, options, &self.cancelled);
         let budget = RequestBudget::after_lookup(lookup, self.turn_timeout());
+        if budget.exhausted() {
+            return Err(budget.expired());
+        }
         let deadline = budget.deadline();
 
         let mut accumulator = StreamAccumulator::new();
@@ -598,7 +605,9 @@ impl<C: ApiClient> BareLoop<C> {
         let mut attempt = 1usize;
         let mut partial_text_bytes: u64 = 0;
 
-        while let Some(result) = next_before_deadline(&mut stream, deadline, budget).await? {
+        while let Some(result) =
+            next_before_deadline(&mut stream, deadline, budget, &self.cancelled).await?
+        {
             let item = match result {
                 Ok(item) => item,
                 Err(error) => {
@@ -986,22 +995,27 @@ async fn elapse_after(timeout: std::time::Duration) {
 }
 
 /// The handler's next event, or `None` once the stream ends — unless
-/// `deadline` passes first, which ends the stream with
-/// `RequestBudget::expired`.
+/// cancellation or `deadline` lands first.
 ///
-/// A `None` deadline leaves the handler's own timing untouched: only a
-/// request whose metadata lookup spent part of the turn's budget gets an
-/// engine-side deadline, the handler's total already covering the rest.
+/// Under a deadline the race is biased, cancellation ahead of the timer,
+/// so a run cancelled as its budget runs out reports the cancellation
+/// rather than a timeout it never had — the same precedence the
+/// non-streaming race gives it. A `None` deadline leaves the handler's
+/// own timing untouched: only a request whose metadata lookup drew on
+/// the turn's budget gets an engine-side deadline, the handler's total
+/// already covering the rest.
 ///
 /// # Errors
 ///
+/// [`LoopError::Cancelled`] when `cancel` fires under a deadline;
 /// [`LoopError::Api`] naming the turn timeout when `deadline` passes
 /// before the stream yields — the request outlived its share.
 #[cfg(feature = "streaming")]
-async fn next_before_deadline<S>(
+pub(super) async fn next_before_deadline<S>(
     stream: &mut S,
     deadline: Option<tokio::time::Instant>,
     budget: RequestBudget,
+    cancel: &crate::cancel::CancelSignal,
 ) -> Result<Option<Result<HandlerEvent, StreamHandlerError>>, LoopError>
 where
     S: futures::Stream<Item = Result<HandlerEvent, StreamHandlerError>> + Unpin,
@@ -1010,6 +1024,7 @@ where
         None => stream.next().await,
         Some(deadline) => tokio::select! {
             biased;
+            () = cancel.notified() => return Err(LoopError::Cancelled),
             () = tokio::time::sleep_until(deadline) => return Err(budget.expired()),
             next = stream.next() => next,
         },
@@ -1020,12 +1035,15 @@ where
 /// The share of a turn's wall-clock budget left to the model request.
 ///
 /// The turn timeout funds one request, and the metadata lookup that may
-/// precede it (`refuse_unsupported_documents`) draws on the same sum.
-/// [`after_lookup`](Self::after_lookup) charges the lookup's spend here,
-/// so the request gets what remains rather than a fresh whole: on either
-/// turn path, lookup plus request cannot run past one turn timeout.
+/// precede it (`refuse_unsupported_documents`) draws on the same sum from
+/// the instant it began. [`after_lookup`](Self::after_lookup) anchors the
+/// budget to that instant, so the request gets what remains of one
+/// deadline — the lookup's time, the request's construction, and the
+/// request itself all come out of it — rather than a fresh whole: on
+/// either turn path, lookup plus request cannot run past one turn
+/// timeout.
 #[derive(Clone, Copy, Debug)]
-struct RequestBudget {
+pub(super) struct RequestBudget {
     /// The turn's whole budget, which a timeout reports by name.
     ///
     /// The turn timeout as configured, whatever the lookup took; the
@@ -1033,55 +1051,87 @@ struct RequestBudget {
     /// figure, so a host reads one number for the turn either way.
     budget: std::time::Duration,
 
-    /// What the metadata lookup ahead of the request spent.
+    /// When the metadata lookup ahead of the request began.
     ///
-    /// Zero when no lookup ran — the request carried no document — so
-    /// the request keeps the whole budget; the sentinel for "no deadline"
-    /// is never charged.
-    spent: std::time::Duration,
+    /// The anchor of the whole turn: everything after it is charged
+    /// against `budget`. `None` when no lookup ran — the request carried
+    /// no document — so the request keeps the whole budget and the
+    /// handler's own deadline.
+    lookup_started: Option<tokio::time::Instant>,
 }
 
 impl RequestBudget {
-    /// The request's share of a turn's `budget` once its lookup spent `spent`.
+    /// The request's share of a turn's `budget` once a lookup that began
+    /// at `lookup_started` is over — `None` when no lookup ran.
     ///
-    /// The one constructor: the lookup is charged the moment it is over,
-    /// before the request starts, and nothing adjusts the figure after.
-    fn after_lookup(spent: std::time::Duration, budget: std::time::Duration) -> Self {
-        Self { budget, spent }
+    /// The one constructor: the anchor is the instant the lookup began,
+    /// not the instant it ended, so the time spent building the request
+    /// afterwards is charged too.
+    pub(super) fn after_lookup(
+        lookup_started: Option<tokio::time::Instant>,
+        budget: std::time::Duration,
+    ) -> Self {
+        Self {
+            budget,
+            lookup_started,
+        }
     }
 
-    /// Whether the budget is the never-firing sentinel, as the passthrough
-    /// handler's is — nothing is timed, lookup included.
+    /// Whether the budget is the never-firing sentinel.
+    ///
+    /// The passthrough handler's budget is this sentinel: nothing is
+    /// timed, lookup included, and no deadline is ever derived from it.
     fn is_untimed(self) -> bool {
         self.budget == std::time::Duration::MAX
     }
 
+    /// What has been charged so far.
+    ///
+    /// Everything since the lookup began, read from the clock each time;
+    /// nothing when no lookup ran.
+    fn spent(self) -> std::time::Duration {
+        self.lookup_started
+            .map_or(std::time::Duration::ZERO, |started| started.elapsed())
+    }
+
     /// What the request itself may still spend.
     ///
-    /// The budget less the lookup's spend, saturating at zero; the whole
-    /// sentinel when the turn is untimed, since there is nothing to
-    /// divide.
-    fn remaining(self) -> std::time::Duration {
+    /// The budget less everything since the lookup began, saturating at
+    /// zero; the whole sentinel when the turn is untimed, since there is
+    /// nothing to divide.
+    pub(super) fn remaining(self) -> std::time::Duration {
         if self.is_untimed() {
             self.budget
         } else {
-            self.budget.saturating_sub(self.spent)
+            self.budget.saturating_sub(self.spent())
         }
     }
 
+    /// Whether the budget is already spent before the request can start.
+    ///
+    /// `true` only for a timed turn that ran a lookup and has nothing
+    /// left: the lookup used the whole budget, or the request's
+    /// construction finished after the deadline. The request is then
+    /// never started — it could only fail.
+    pub(super) fn exhausted(self) -> bool {
+        self.lookup_started.is_some() && !self.is_untimed() && self.remaining().is_zero()
+    }
+
     /// The instant the request must finish by, or `None` when no
-    /// engine-side deadline is needed: a request that ran no lookup keeps
+    /// engine-side deadline applies: a request that ran no lookup keeps
     /// the handler's own, and an untimed turn has none to charge.
     ///
+    /// The lookup's start plus the whole budget — never a fresh interval
+    /// from now — so a request built slowly starts with less, not anew.
     /// Only the streaming path reads it — the non-streaming path races
     /// [`remaining`](Self::remaining) directly — so it exists under the
     /// `streaming` feature alone.
     #[cfg(feature = "streaming")]
-    fn deadline(self) -> Option<tokio::time::Instant> {
-        if self.spent.is_zero() || self.is_untimed() {
+    pub(super) fn deadline(self) -> Option<tokio::time::Instant> {
+        if self.is_untimed() {
             return None;
         }
-        tokio::time::Instant::now().checked_add(self.remaining())
+        self.lookup_started?.checked_add(self.budget)
     }
 
     /// The failure of a request that outlived its share.

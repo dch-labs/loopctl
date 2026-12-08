@@ -1009,6 +1009,11 @@ impl<C: ApiClient> BareLoop<C> {
     /// for strict tool-call decoding (small-model reliability), or leave at the
     /// default ([`RequestOptions::default`]) for unconstrained behavior.
     ///
+    /// The options are replaced whole, `provider_tools` included: a vec set
+    /// with [`set_provider_tools`](BareLoop::set_provider_tools) is gone after
+    /// this call, so set the tools after the options, or carry them in the
+    /// options passed here.
+    ///
     /// Must be called before
     /// [`run`](crate::engine::core::Loop::run).
     ///
@@ -1052,6 +1057,69 @@ impl<C: ApiClient> BareLoop<C> {
     pub fn set_request_options(&mut self, options: RequestOptions) {
         self.debug_assert_idle();
         self.request_options = options;
+    }
+
+    /// Ask the provider to run `tools` server-side on every turn.
+    ///
+    /// The definitions ride each turn's request options — the same
+    /// per-turn path [`set_request_options`](BareLoop::set_request_options)
+    /// feeds — so every request the loop sends carries them, whichever
+    /// turn mode serves it. Whether they reach the wire is the client's
+    /// to say: a client whose
+    /// [`supports_provider_tools`](crate::api::ApiClient::supports_provider_tools)
+    /// is `false` — no shipped client forwards them, so that is every
+    /// shipped client — refuses the turn with a configuration error naming
+    /// `provider_tools`, so a tool the host asked for is never silently
+    /// dropped. Each call replaces the vec set before it, and an empty vec
+    /// clears it; a later [`set_request_options`](BareLoop::set_request_options)
+    /// replaces the options whole, these included, so set the tools after it
+    /// or carry them in the options passed to it.
+    ///
+    /// Like every `set_*` configurator, this asserts the loop has not
+    /// started running only in debug builds; configure before the first
+    /// `run()`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # #[cfg(feature = "testing")]
+    /// # fn example() {
+    /// # use loopctl::engine::{BareLoop, Loop};
+    /// # use std::sync::Arc;
+    /// # use loopctl::config::SessionConfig;
+    /// # use loopctl::testing::{MockApiClient, MockResponse};
+    /// # use loopctl::tool::provider::ProviderToolDefinition;
+    /// # use loopctl::tool::ToolRegistry;
+    /// let client = Arc::new(
+    ///     MockApiClient::new("test-model")
+    ///         .with_provider_tool_support()
+    ///         .with_responses(vec![MockResponse {
+    ///             text: "done".to_string(),
+    ///             tool_call: None,
+    ///             stop_reason: "end_turn".to_string(),
+    ///         }]),
+    /// );
+    /// let mut agent =
+    ///     BareLoop::new(client.clone(), ToolRegistry::new(), SessionConfig::default());
+    /// agent.set_provider_tools(vec![ProviderToolDefinition::new("web_search_20250305")]);
+    /// tokio::runtime::Runtime::new()
+    ///     .expect("a runtime")
+    ///     .block_on(async {
+    ///         agent.run("look it up", &Default::default()).await.expect("one scripted turn");
+    ///     });
+    /// assert_eq!(client.provider_tools_per_call(), vec![1]);
+    /// # }
+    /// # fn main() {
+    /// # #[cfg(feature = "testing")]
+    /// # example();
+    /// # }
+    /// ```
+    pub fn set_provider_tools(
+        &mut self,
+        tools: Vec<crate::tool::provider::ProviderToolDefinition>,
+    ) {
+        self.debug_assert_idle();
+        self.request_options.provider_tools = tools;
     }
 
     /// Return the active [`TurnMode`].
@@ -1229,11 +1297,68 @@ impl<C: ApiClient> BareLoop<C> {
         self
     }
 
-    /// Set the per-turn request options, consuming `self`. Fluent mirror of
-    /// [`set_request_options`](BareLoop::set_request_options).
+    /// Set the per-turn request options, consuming `self`.
+    ///
+    /// Fluent mirror of [`set_request_options`](BareLoop::set_request_options),
+    /// and like it a replacement of the whole options, `provider_tools`
+    /// included: set provider tools after it with
+    /// [`with_provider_tools`](BareLoop::with_provider_tools), or carry them
+    /// in the options.
     #[must_use]
     pub fn with_request_options(mut self, options: RequestOptions) -> Self {
         self.set_request_options(options);
+        self
+    }
+
+    /// Ask the provider to run `tools` server-side on every turn,
+    /// consuming `self`.
+    ///
+    /// Fluent mirror of [`set_provider_tools`](BareLoop::set_provider_tools).
+    /// Each call replaces the vec set before it; a later
+    /// [`with_request_options`](BareLoop::with_request_options) replaces the
+    /// options whole, these included.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # #[cfg(feature = "testing")]
+    /// # fn example() {
+    /// # use loopctl::engine::{BareLoop, Loop};
+    /// # use std::sync::Arc;
+    /// # use loopctl::config::SessionConfig;
+    /// # use loopctl::testing::{MockApiClient, MockResponse};
+    /// # use loopctl::tool::provider::ProviderToolDefinition;
+    /// # use loopctl::tool::ToolRegistry;
+    /// let client = Arc::new(
+    ///     MockApiClient::new("test-model")
+    ///         .with_provider_tool_support()
+    ///         .with_responses(vec![MockResponse {
+    ///             text: "done".to_string(),
+    ///             tool_call: None,
+    ///             stop_reason: "end_turn".to_string(),
+    ///         }]),
+    /// );
+    /// let mut agent =
+    ///     BareLoop::new(client.clone(), ToolRegistry::new(), SessionConfig::default())
+    ///         .with_provider_tools(vec![ProviderToolDefinition::new("web_search_20250305")]);
+    /// tokio::runtime::Runtime::new()
+    ///     .expect("a runtime")
+    ///     .block_on(async {
+    ///         agent.run("look it up", &Default::default()).await.expect("one scripted turn");
+    ///     });
+    /// assert_eq!(client.provider_tools_per_call(), vec![1]);
+    /// # }
+    /// # fn main() {
+    /// # #[cfg(feature = "testing")]
+    /// # example();
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_provider_tools(
+        mut self,
+        tools: Vec<crate::tool::provider::ProviderToolDefinition>,
+    ) -> Self {
+        self.set_provider_tools(tools);
         self
     }
 }

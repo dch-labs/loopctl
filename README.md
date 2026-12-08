@@ -73,7 +73,7 @@ with a serializable, resumable run state, no panics anywhere in non-test code
 | [`managers`](https://docs.rs/loopctl/latest/loopctl/managers/index.html) | `LoopManagers` — the default infrastructure bundle |
 | [`stream`](https://docs.rs/loopctl/latest/loopctl/stream/index.html) | Streaming event types, accumulator, stop reasons, usage tracking; `stream::repetition` is the repetition guard — an armed-by-default detector that aborts a degenerate generation loop (one byte window repeated verbatim, four consecutive times by default; a run of one character — a box-drawing border, a rule of dashes — is a line, not a loop, and aborts only as a runaway at a 4 KiB line) with a typed error instead of decoding it to the provider's output cap, on streaming and non-streaming turns alike; configurable and disarmable through `StreamHandler::with_repetition_guard` or `LoopManagers::with_repetition_guard` |
 | [`structured`](https://docs.rs/loopctl/latest/loopctl/structured/index.html) | Structured output: `request_structured` (native `response_format`), `request_structured_prompted` (schema-in-prompt fallback), `StructuredOutput` trait, `ToolConstraint` |
-| [`tool`](https://docs.rs/loopctl/latest/loopctl/tool/index.html) | `Tool` trait, `ToolRegistry`, `ToolSchema`, `ToolOutput`, `FnTool` adapter |
+| [`tool`](https://docs.rs/loopctl/latest/loopctl/tool/index.html) | `Tool` trait, `ToolRegistry`, `ToolSchema`, `ToolOutput`, `FnTool` adapter; `tool::provider::ProviderToolDefinition` names a provider-native tool |
 | [`tracing_spans`](https://docs.rs/loopctl/latest/loopctl/tracing_spans/index.html) | Engine span hierarchy — `agent.run` / `agent.turn` / `agent.tool` emitted as DEBUG spans on target `loopctl::engine`, wire-facing fields carrying their final OTel GenAI names from emission, so one run renders as a trace tree in any `tracing` collector or OTLP backend |
 | [`transport`](https://docs.rs/loopctl/latest/loopctl/transport/index.html) | The HTTP transport seam — `HttpTransport`, the trait every provider client sends through whatever carries the bytes (object-safe, so a client holds it as `Arc<dyn HttpTransport>`), and the data it exchanges: `TransportRequest` (`post_json` serializes the body once and applies `content-type: application/json`; `get` carries no body; `deadline` is a per-request total timeout the carrier enforces on top of its own settings), `TransportResponse` (status, headers, and a `BodyStream` of byte chunks), and `Header` — string-typed, with `Header::sensitive` marking a credential whose value never prints through `Debug` |
 | [`hooks`](https://docs.rs/loopctl/latest/loopctl/hooks/index.html) | Bidirectional lifecycle control (allow/block/ask before tool use). *Requires `hooks` feature.* |
@@ -131,6 +131,33 @@ impl Tool for EchoTool {
     }
 }
 ```
+
+### Provider-native tools
+
+Every tool above is client-side: the model asks, the loop runs it, the result goes back.
+A *provider-native* tool is the other arrangement — the provider's own web search or code
+execution, run on its infrastructure inside one request, which is how a small model that
+cannot hold a multi-step tool loop still gets a lookup done. Name one in the provider's
+own vocabulary and hand it to the request:
+
+```rust,no_run
+use loopctl::structured::RequestOptions;
+use loopctl::tool::provider::ProviderToolDefinition;
+
+let search = ProviderToolDefinition::new("web_search_20250305")
+    .with_config(serde_json::json!({ "max_uses": 3 }));
+let options = RequestOptions::default().with_provider_tools(vec![search]);
+```
+
+The definitions ride every turn's request options (`RequestOptions::provider_tools`,
+`with_provider_tools`); `BareLoop::set_provider_tools` / `with_provider_tools` set them
+once for every turn. **The honesty rule:** whether they reach the wire is the client's
+to say — `ApiClient::supports_provider_tools()` — and a client that cannot forward them
+refuses the turn with a configuration error naming `provider_tools` rather than dropping
+them, because a tool the host asked for that never reached the model is indistinguishable
+from a model that ignored it. No shipped client forwards them yet; the three wires that
+honour the other request options apply the same refusal, and the testing mock opts in with
+`MockApiClient::with_provider_tool_support`.
 
 ### Run an Agent Loop
 

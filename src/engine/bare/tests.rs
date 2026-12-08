@@ -21144,3 +21144,180 @@ fn an_exhausted_budget_reports_the_cancellation_when_the_run_was_cancelled() {
         "a run cancelled as its budget ran out reports the cancellation, which the booking bypass takes"
     );
 }
+
+#[cfg(all(feature = "streaming", feature = "testing"))]
+#[tokio::test]
+async fn test_bare_loop_injects_provider_tools_into_every_turn() {
+    use crate::testing::{MockApiClient, MockResponse, MockToolCall};
+    use crate::tool::provider::ProviderToolDefinition;
+
+    for mode in [TurnMode::Streaming, TurnMode::NonStreaming] {
+        let client = MockApiClient::new("test-model")
+            .with_provider_tool_support()
+            .with_responses(vec![
+                MockResponse {
+                    text: String::new(),
+                    tool_call: Some(MockToolCall {
+                        id: "call-1".to_string(),
+                        name: "echo".to_string(),
+                        input: serde_json::json!({ "message": "ping" }),
+                    }),
+                    stop_reason: "tool_use".to_string(),
+                },
+                MockResponse {
+                    text: "done".to_string(),
+                    tool_call: None,
+                    stop_reason: "end_turn".to_string(),
+                },
+            ]);
+        let mut agent = BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config())
+            .with_provider_tools(vec![
+                ProviderToolDefinition::new("web_search_20250305"),
+                ProviderToolDefinition::new("code_execution"),
+            ]);
+        agent.tool_registry().register(EchoTool);
+        agent.set_turn_mode(mode);
+
+        agent
+            .run("look it up, then answer", &RunConfig::default())
+            .await
+            .expect("two scripted turns over a supporting mock");
+        assert_eq!(
+            agent.client.provider_tools_per_call(),
+            vec![2, 2],
+            "{mode:?}: every turn's request options carry the definitions"
+        );
+    }
+}
+
+#[cfg(feature = "testing")]
+fn supporting_mock_with_one_turn() -> crate::testing::MockApiClient {
+    use crate::testing::{MockApiClient, MockResponse};
+
+    MockApiClient::new("test-model")
+        .with_provider_tool_support()
+        .with_responses(vec![MockResponse {
+            text: "done".to_string(),
+            tool_call: None,
+            stop_reason: "end_turn".to_string(),
+        }])
+}
+
+#[cfg(feature = "testing")]
+async fn provider_tools_served_by_one_turn(
+    mut agent: BareLoop<crate::testing::MockApiClient>,
+) -> Vec<usize> {
+    agent
+        .run("look it up", &RunConfig::default())
+        .await
+        .expect("one scripted turn over a supporting mock");
+    agent.client.provider_tools_per_call()
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_bare_loop_set_provider_tools_replaces_the_earlier_vec() {
+    use crate::tool::provider::ProviderToolDefinition;
+
+    let mut replaced = BareLoop::new(
+        Arc::new(supporting_mock_with_one_turn()),
+        ToolRegistry::new(),
+        make_config(),
+    );
+    replaced.set_provider_tools(vec![
+        ProviderToolDefinition::new("web_search_20250305"),
+        ProviderToolDefinition::new("code_execution"),
+    ]);
+    replaced.set_provider_tools(vec![ProviderToolDefinition::new("web_search_20250305")]);
+    assert_eq!(
+        provider_tools_served_by_one_turn(replaced).await,
+        vec![1],
+        "a second call replaces the earlier vec rather than adding to it"
+    );
+
+    let mut cleared = BareLoop::new(
+        Arc::new(supporting_mock_with_one_turn()),
+        ToolRegistry::new(),
+        make_config(),
+    );
+    cleared.set_provider_tools(vec![ProviderToolDefinition::new("web_search_20250305")]);
+    cleared.set_provider_tools(Vec::new());
+    assert_eq!(
+        provider_tools_served_by_one_turn(cleared).await,
+        vec![0],
+        "an empty vec clears the earlier setting"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_bare_loop_request_options_set_after_provider_tools_replace_them() {
+    use crate::structured::RequestOptions;
+    use crate::tool::provider::ProviderToolDefinition;
+
+    let tools = || vec![ProviderToolDefinition::new("web_search_20250305")];
+
+    let tools_then_options = BareLoop::new(
+        Arc::new(supporting_mock_with_one_turn()),
+        ToolRegistry::new(),
+        make_config(),
+    )
+    .with_provider_tools(tools())
+    .with_request_options(RequestOptions::default());
+    assert_eq!(
+        provider_tools_served_by_one_turn(tools_then_options).await,
+        vec![0],
+        "the request options replace the whole options, provider tools included"
+    );
+
+    let options_then_tools = BareLoop::new(
+        Arc::new(supporting_mock_with_one_turn()),
+        ToolRegistry::new(),
+        make_config(),
+    )
+    .with_request_options(RequestOptions::default())
+    .with_provider_tools(tools());
+    assert_eq!(
+        provider_tools_served_by_one_turn(options_then_tools).await,
+        vec![1],
+        "provider tools set after the request options are carried"
+    );
+
+    let carried_by_the_options = BareLoop::new(
+        Arc::new(supporting_mock_with_one_turn()),
+        ToolRegistry::new(),
+        make_config(),
+    )
+    .with_request_options(RequestOptions::default().with_provider_tools(tools()));
+    assert_eq!(
+        provider_tools_served_by_one_turn(carried_by_the_options).await,
+        vec![1],
+        "and so are provider tools the request options themselves carry"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_bare_loop_refuses_provider_tools_on_an_unsupported_client() {
+    use crate::testing::{MockApiClient, MockResponse};
+    use crate::tool::provider::ProviderToolDefinition;
+
+    let client = MockApiClient::new("test-model").with_responses(vec![MockResponse {
+        text: "never served".to_string(),
+        tool_call: None,
+        stop_reason: "end_turn".to_string(),
+    }]);
+    let mut agent = BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config())
+        .with_provider_tools(vec![ProviderToolDefinition::new("web_search_20250305")]);
+
+    let error = agent
+        .run("look it up", &RunConfig::default())
+        .await
+        .expect_err("a client that forwards nothing refuses the turn");
+    let text = error.to_string();
+    assert!(text.contains("provider_tools"), "names the field: {text}");
+    assert!(
+        !text.contains("unknown tool"),
+        "the refusal is the client's, not a tool-loop failure: {text}"
+    );
+}

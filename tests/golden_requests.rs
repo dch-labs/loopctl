@@ -1672,3 +1672,88 @@ async fn test_document_part_is_refused() {
     })
     .await;
 }
+
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
+#[tokio::test]
+async fn test_provider_tools_are_refused_on_every_wire() {
+    use loopctl::structured::RequestOptions;
+    use loopctl::tool::provider::ProviderToolDefinition;
+
+    let options = RequestOptions::default()
+        .with_provider_tools(vec![ProviderToolDefinition::new("web_search")]);
+    #[cfg(feature = "openai")]
+    assert_refuses_provider_tools_on_every_wire(
+        "openai",
+        |base| {
+            loopctl::provider::OpenAiClient::builder()
+                .with_api_key("refusal-key")
+                .with_base_url(format!("{base}/v1"))
+                .with_model("refusal-model")
+                .build()
+                .expect("the openai client builds")
+        },
+        &options,
+    )
+    .await;
+    #[cfg(feature = "anthropic")]
+    assert_refuses_provider_tools_on_every_wire(
+        "anthropic",
+        |base| {
+            loopctl::provider::AnthropicClient::builder()
+                .with_api_key("refusal-key")
+                .with_base_url(base.to_string())
+                .with_model("refusal-model")
+                .build()
+                .expect("the anthropic client builds")
+        },
+        &options,
+    )
+    .await;
+    #[cfg(feature = "gemini")]
+    assert_refuses_provider_tools_on_every_wire(
+        "gemini",
+        |base| {
+            loopctl::provider::GeminiClient::builder()
+                .with_api_key("refusal-key")
+                .with_base_url(format!("{base}/v1beta"))
+                .with_model("refusal-model")
+                .build()
+                .expect("the gemini client builds")
+        },
+        &options,
+    )
+    .await;
+}
+
+/// Both `*_with_options` entry points of one wire refuse `options` with a
+/// configuration error naming `provider_tools`, before any request leaves.
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
+async fn assert_refuses_provider_tools_on_every_wire<C: ApiClient>(
+    wire: &str,
+    build_client: impl FnOnce(&str) -> C,
+    options: &loopctl::structured::RequestOptions,
+) {
+    // Port 9 is closed on purpose: a wire that let the tools through would
+    // answer with a transport error, which is not the configuration error
+    // asserted here.
+    let client = build_client("http://127.0.0.1:9");
+    let request = StreamRequest::new(vec![loopctl::message::Message::user("search for it")]);
+    let mut stream = client.stream_messages_with_options(&request, options.clone());
+    let error = stream
+        .next()
+        .await
+        .expect("the refusal is the stream's first item")
+        .expect_err("the stream yields the refusal");
+    assert!(
+        matches!(&error, ApiError::Config(message) if message.contains("provider_tools")),
+        "{wire}: provider tools are refused by name, got {error:?}"
+    );
+    let error = client
+        .create_message_with_options(&request, options.clone())
+        .await
+        .expect_err("the non-streaming entry point refuses too");
+    assert!(
+        matches!(&error, ApiError::Config(message) if message.contains("provider_tools")),
+        "{wire}: the non-streaming entry point names the field too, got {error:?}"
+    );
+}

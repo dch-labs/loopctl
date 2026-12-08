@@ -293,6 +293,22 @@ pub struct MockApiClient {
     /// constraint rides the options and the scripted response is served
     /// unchanged.
     accept_tool_constraints: Arc<std::sync::atomic::AtomicBool>,
+
+    /// Whether the mock forwards provider-native tools, off by default.
+    ///
+    /// No shipped client does, so a default-built mock refuses them with
+    /// the same configuration error the real clients give. Turn it on
+    /// with
+    /// [`with_provider_tool_support`](MockApiClient::with_provider_tool_support)
+    /// to drive the engine's plumbing through the mock and read back what
+    /// each call carried.
+    accept_provider_tools: Arc<std::sync::atomic::AtomicBool>,
+
+    /// How many provider tools each `*_with_options` call carried, in
+    /// call order — the record [`provider_tools_per_call`](MockApiClient::provider_tools_per_call)
+    /// hands back, so an engine test can prove the loop injected the
+    /// definitions into every turn.
+    provider_tools_per_call: Arc<Mutex<Vec<usize>>>,
 }
 
 /// A single canned response produced by [`MockApiClient`].
@@ -462,6 +478,8 @@ impl MockApiClient {
             create_message_calls: Arc::new(Mutex::new(0)),
             with_options_calls: Arc::new(Mutex::new(0)),
             accept_tool_constraints: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            accept_provider_tools: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            provider_tools_per_call: Arc::new(Mutex::new(Vec::new())),
             reports_usage: true,
             custom_usage: None,
             models: Arc::new(Mutex::new(None)),
@@ -899,6 +917,76 @@ impl MockApiClient {
         *crate::error::recover_guard(self.with_options_calls.lock())
     }
 
+    /// Forward provider-native tools, so requests carrying them are served
+    /// instead of refused.
+    ///
+    /// The stand-in for a client whose wire supports them: the definitions
+    /// ride the options, the scripted response is served unchanged, and
+    /// each call's count is recorded for
+    /// [`provider_tools_per_call`](MockApiClient::provider_tools_per_call).
+    /// Off by default, which is the honest answer every shipped client
+    /// gives: none forwards them yet.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # #[cfg(feature = "testing")]
+    /// # fn example() {
+    /// # use loopctl::api::{ApiClient, StreamRequest};
+    /// # use loopctl::structured::RequestOptions;
+    /// # use loopctl::tool::provider::ProviderToolDefinition;
+    /// let client = loopctl::testing::MockApiClient::new("test-model").with_provider_tool_support();
+    /// let _future = client.create_message_with_options(
+    ///     &StreamRequest::new(vec![]),
+    ///     RequestOptions::default().with_provider_tools(vec![ProviderToolDefinition::new("web_search")]),
+    /// );
+    /// assert_eq!(client.provider_tools_per_call(), vec![1]);
+    /// # }
+    /// # fn main() {
+    /// # #[cfg(feature = "testing")]
+    /// # example();
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_provider_tool_support(self) -> Self {
+        self.accept_provider_tools
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self
+    }
+
+    /// How many provider tools each `*_with_options` call carried, in
+    /// call order.
+    ///
+    /// One entry per call that reached the mock — refused calls included,
+    /// recorded as what they carried — so a two-turn loop over a
+    /// supporting mock reads `[n, n]` for `n` definitions, and a default
+    /// mock's refusal reads the same count beside its error.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # #[cfg(feature = "testing")]
+    /// # fn example() {
+    /// # use loopctl::api::{ApiClient, StreamRequest};
+    /// # use loopctl::structured::RequestOptions;
+    /// # use loopctl::tool::provider::ProviderToolDefinition;
+    /// let client = loopctl::testing::MockApiClient::new("test-model");
+    /// let _future = client.create_message_with_options(
+    ///     &StreamRequest::new(vec![]),
+    ///     RequestOptions::default().with_provider_tools(vec![ProviderToolDefinition::new("web_search")]),
+    /// );
+    /// assert_eq!(client.provider_tools_per_call(), vec![1], "a refused call is recorded too");
+    /// # }
+    /// # fn main() {
+    /// # #[cfg(feature = "testing")]
+    /// # example();
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn provider_tools_per_call(&self) -> Vec<usize> {
+        crate::error::recover_guard(self.provider_tools_per_call.lock()).clone()
+    }
+
     /// Build one scripted response's stream events under the given model.
     ///
     /// The shared body of [`stream_messages`](ApiClient::stream_messages)
@@ -1134,6 +1222,11 @@ impl ApiClient for MockApiClient {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    fn supports_provider_tools(&self) -> bool {
+        self.accept_provider_tools
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Serve the scripted listing, or the trait default's loud refusal.
     ///
     /// Unscripted, the message matches the trait default verbatim: the
@@ -1250,7 +1343,16 @@ impl ApiClient for MockApiClient {
             let mut calls = crate::error::recover_guard(self.with_options_calls.lock());
             *calls = calls.saturating_add(1);
         }
-        if let Some(err) = unsupported_mock_option(&options, &self.accept_tool_constraints) {
+        crate::error::recover_guard(self.provider_tools_per_call.lock())
+            .push(options.provider_tools.len());
+        if let Some(err) =
+            unsupported_mock_option(&options, &self.accept_tool_constraints).or_else(|| {
+                crate::api::unsupported_provider_tools_error(
+                    &options,
+                    self.supports_provider_tools(),
+                )
+            })
+        {
             return Box::pin(futures::stream::once(async move { Err(err) }));
         }
         crate::error::recover_guard(self.stream_requests.lock()).push(request.clone());
@@ -1327,7 +1429,16 @@ impl ApiClient for MockApiClient {
             let mut calls = crate::error::recover_guard(self.with_options_calls.lock());
             *calls = calls.saturating_add(1);
         }
-        if let Some(err) = unsupported_mock_option(&options, &self.accept_tool_constraints) {
+        crate::error::recover_guard(self.provider_tools_per_call.lock())
+            .push(options.provider_tools.len());
+        if let Some(err) =
+            unsupported_mock_option(&options, &self.accept_tool_constraints).or_else(|| {
+                crate::api::unsupported_provider_tools_error(
+                    &options,
+                    self.supports_provider_tools(),
+                )
+            })
+        {
             return Box::pin(async move { Err(err) });
         }
         crate::error::recover_guard(self.requests.lock()).push(request.clone());

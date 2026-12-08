@@ -133,7 +133,10 @@ fn kind_precedence(kind: AttachmentKind) -> u8 {
 ///   document alternating roles, while a ride carrying a document is no
 ///   longer all-text and stays its own message beside the prompt — the
 ///   request builder does not coalesce it.
-/// - Implementations must not mutate during `render` (it takes `&self`).
+/// - [`render`](Attachment::render) must return the same part for the
+///   same state and change nothing an outside reader can see; it takes
+///   `&self`, so the only state it may touch is interior — a
+///   `OnceLock` memoizing a pure encoding, say — never the fields.
 pub trait Attachment: Send + Sync {
     /// Stable unique identifier for deduplication in the store.
     ///
@@ -289,11 +292,14 @@ pub struct DocumentAttachment {
     /// from the constructors, the file that was refused.
     pub path: String,
 
-    /// The document's bytes, verbatim.
+    /// The document's bytes, verbatim, behind [`bytes`](Self::bytes).
     ///
-    /// Shared rather than copied on clone; the pinned set is read at
-    /// every request build.
-    pub bytes: Arc<[u8]>,
+    /// Private because the rendered base64 is cached on first render: a
+    /// host able to swap the bytes afterwards would keep rendering the
+    /// old ones. To pin different bytes, construct a new attachment — the
+    /// store replaces it in place under the same
+    /// [`id`](Attachment::id). Shared rather than copied on clone.
+    bytes: Arc<[u8]>,
 
     /// The title the rendered part carries: the path's file name.
     ///
@@ -393,6 +399,26 @@ impl DocumentAttachment {
             &document.path,
         )?;
         Ok(document)
+    }
+
+    /// The pinned bytes, verbatim.
+    ///
+    /// Read-only: the rendered base64 is cached, so the bytes a host
+    /// reads here are exactly the ones every render encodes. Shared
+    /// across clones, so the read copies nothing.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use loopctl::attachment::DocumentAttachment;
+    ///
+    /// let document = DocumentAttachment::new("spec.pdf", b"%PDF-1.5".to_vec(), 100)
+    ///     .expect("within the cap");
+    /// assert_eq!(document.bytes(), b"%PDF-1.5");
+    /// ```
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
 
     /// The rendered base64 of the bytes, encoded on first use.
@@ -1098,6 +1124,11 @@ mod tests {
             }
             other => panic!("a document attachment renders a document part, got {other:?}"),
         }
+        assert_eq!(
+            document.bytes(),
+            b"%PDF-1.5",
+            "the accessor hands back what was pinned"
+        );
         let twin = DocumentAttachment::new("docs/report.pdf", b"%PDF-1.5".to_vec(), 1024)
             .expect("within the cap");
         assert_eq!(
@@ -1270,7 +1301,11 @@ mod tests {
         let document = DocumentAttachment::from_bytes("specs/one.pdf", pdf.clone(), pdf.len())
             .expect("a readable one-page PDF within the cap");
         assert_eq!(document.title, "one.pdf");
-        assert_eq!(document.bytes.as_ref(), pdf.as_slice());
+        assert_eq!(
+            document.bytes(),
+            pdf.as_slice(),
+            "the accessor reads the pinned bytes back"
+        );
         match document.render() {
             MessagePart::Document { source, .. } => assert_eq!(
                 base64::engine::general_purpose::STANDARD

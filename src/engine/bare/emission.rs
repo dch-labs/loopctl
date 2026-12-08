@@ -694,16 +694,23 @@ impl<C: ApiClient> BareLoop<C> {
     /// Record an LLM-turn failure and return the error to propagate.
     ///
     /// A [`LoopError::Cancelled`] short-circuits without touching the breaker
-    /// or firing `on_stream_failure`. A rate-limit escalation trips the breaker
-    /// as a rate-limit failure; anything else is a transient failure. When the
+    /// or firing `on_stream_failure`, and so does an
+    /// [`InvalidInput`](LoopError::InvalidInput): a configuration refusal — a
+    /// document pinned for a model that cannot read one — is the host's to
+    /// fix, not the model's failure, so it never wears the breaker nor fires
+    /// stream-failure observers, whichever turn path raised it. A rate-limit
+    /// escalation trips the breaker as a rate-limit failure; anything else is
+    /// a transient failure. When the
     /// breaker trips and a fallback model is configured, fires
     /// [`on_fallback`](crate::observer::LoopObserver::on_fallback). Always fires
     /// [`on_stream_failure`](crate::observer::LoopObserver::on_stream_failure)
-    /// (except for the cancel short-circuit) and returns the original error.
+    /// (except for the cancelled and invalid-input short-circuits) and
+    /// returns the original error.
     /// The failure events name `served` — the model the failed request
     /// actually carried — rather than a fresh routing resolution, which
     /// can disagree with the request a host override names. The breaker's
     /// own bookkeeping keeps its fallback-routing resolution.
+    ///
     /// # Errors
     ///
     /// Returns [`LockPoisoned`](crate::error::LoopError::LockPoisoned) when the fallback state lock is poisoned.
@@ -713,7 +720,7 @@ impl<C: ApiClient> BareLoop<C> {
         e: LoopError,
         served: &str,
     ) -> LoopError {
-        if matches!(e, LoopError::Cancelled) {
+        if matches!(e, LoopError::Cancelled | LoopError::InvalidInput(_)) {
             return e;
         }
         self.record_turn_failure_inner(turn, e, served)

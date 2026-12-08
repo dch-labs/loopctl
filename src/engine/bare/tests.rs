@@ -20391,3 +20391,756 @@ async fn an_aborting_pre_compact_hook_declines_the_manual_pass() {
         "a vetoed pass never reaches the post-compact hook"
     );
 }
+
+/// A mock whose model states the given input modalities, counting how
+/// often it is asked and recording every request it is asked to serve.
+struct ModalityClient {
+    /// The scripted responses, served in order.
+    inner: MockClient,
+
+    /// What the model states about its input, or `None` to state nothing.
+    modalities: Option<Vec<crate::api::probe::Modality>>,
+
+    /// Every request that reached the client.
+    seen: Arc<Mutex<Vec<crate::api::StreamRequest>>>,
+
+    /// How many times the engine asked for the model's metadata.
+    metadata_calls: Arc<AtomicUsize>,
+}
+
+impl ApiClient for ModalityClient {
+    fn model(&self) -> String {
+        self.inner.model()
+    }
+    fn set_model(&self, model: &str) -> bool {
+        self.inner.set_model(model)
+    }
+    fn model_metadata(
+        &self,
+        _model: &str,
+    ) -> Pin<Box<dyn Future<Output = crate::api::probe::ModelMetadata> + Send + '_>> {
+        self.metadata_calls.fetch_add(1, Ordering::SeqCst);
+        let metadata = match &self.modalities {
+            Some(modalities) => crate::api::probe::ModelMetadata::unreported()
+                .with_input_modalities(modalities.clone()),
+            None => crate::api::probe::ModelMetadata::unreported(),
+        };
+        Box::pin(async move { metadata })
+    }
+    fn stream_messages(
+        &self,
+        request: &crate::api::StreamRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = Result<StreamEvent, ApiError>> + Send + 'static>> {
+        self.seen.lock().unwrap().push(request.clone());
+        self.inner.stream_messages(request)
+    }
+    fn create_message(
+        &self,
+        request: &crate::api::StreamRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<crate::api::NonStreamingResponse, ApiError>> + Send + '_>>
+    {
+        self.seen.lock().unwrap().push(request.clone());
+        self.inner.create_message(request)
+    }
+}
+
+fn modality_client(
+    model: &str,
+    modalities: Option<Vec<crate::api::probe::Modality>>,
+) -> (
+    ModalityClient,
+    Arc<Mutex<Vec<crate::api::StreamRequest>>>,
+    Arc<AtomicUsize>,
+) {
+    let inner = MockClient::new(model);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let metadata_calls = Arc::new(AtomicUsize::new(0));
+    (
+        ModalityClient {
+            inner,
+            modalities,
+            seen: Arc::clone(&seen),
+            metadata_calls: Arc::clone(&metadata_calls),
+        },
+        seen,
+        metadata_calls,
+    )
+}
+
+fn document_pinned_agent(
+    model: &str,
+    modalities: Option<Vec<crate::api::probe::Modality>>,
+) -> (
+    BareLoop<ModalityClient>,
+    Arc<Mutex<Vec<crate::api::StreamRequest>>>,
+    Arc<AtomicUsize>,
+) {
+    let (client, seen, metadata_calls) = modality_client(model, modalities);
+    client.inner.add_text_response("read it");
+    let document =
+        crate::attachment::DocumentAttachment::new("spec.pdf", b"%PDF-1.5".to_vec(), 100)
+            .expect("within the cap");
+    (
+        BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config())
+            .with_attachment(Arc::new(document)),
+        seen,
+        metadata_calls,
+    )
+}
+
+/// A tool that offers a document to the run's steering slot while its
+/// call is in flight, so the turn after it would carry the document.
+struct SteeringDocumentTool {
+    /// The run's slot.
+    steering: Arc<Steering>,
+    /// Whether the push was taken, recorded for the test to read.
+    accepted: Arc<Mutex<Vec<bool>>>,
+}
+
+impl Tool for SteeringDocumentTool {
+    fn name(&self) -> &'static str {
+        "steer_document"
+    }
+
+    fn description(&self) -> &'static str {
+        "Offer a document to this run's steering slot mid-dispatch"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            tool: "steer_document".into(),
+            description: self.description().into(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    fn call(
+        &self,
+        _input: Value,
+        _ctx: &ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send + '_>> {
+        let took = self.steering.push(Message::new(
+            Role::User,
+            vec![MessagePart::document_pdf(Some("steered.pdf"), "JVBERi0=")],
+        ));
+        self.accepted.lock().unwrap().push(took);
+        Box::pin(async { Ok(ToolOutput::text("steered a document")) })
+    }
+}
+
+#[tokio::test]
+async fn test_engine_refuses_a_document_for_a_model_without_the_modality() {
+    use crate::api::probe::Modality;
+
+    let (mut agent, seen, asked) =
+        document_pinned_agent("text-only-model", Some(vec![Modality::Text]));
+    let error = agent
+        .run("what does the spec say?", &RunConfig::default())
+        .await
+        .expect_err("a text-only model is refused the document before any request leaves");
+    let text = error.to_string();
+    assert!(
+        matches!(error, LoopError::InvalidInput(_)),
+        "typed: {error}"
+    );
+    assert!(text.contains("text-only-model"), "names the model: {text}");
+    assert!(text.contains("extracted text"), "names the way out: {text}");
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "no request reached the wire"
+    );
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        1,
+        "the engine asked the client for the metadata once"
+    );
+
+    let (mut agent, seen, asked) = document_pinned_agent(
+        "document-model",
+        Some(vec![Modality::Text, Modality::Document]),
+    );
+    agent
+        .run("what does the spec say?", &RunConfig::default())
+        .await
+        .expect("the engine hands the request to the client");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let carries_document = {
+        let requests = seen.lock().unwrap();
+        requests.iter().any(|request| {
+            request.messages.iter().any(|message| {
+                message
+                    .parts
+                    .iter()
+                    .any(|part| matches!(part, MessagePart::Document { .. }))
+            })
+        })
+    };
+    assert!(carries_document, "the request carries the document part");
+
+    let (mut agent, seen, _) = document_pinned_agent("mystery-model", None);
+    agent
+        .run("what does the spec say?", &RunConfig::default())
+        .await
+        .expect("unreported modalities are not a refusal; the wire refuses the part by name");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "the request reached the wire"
+    );
+
+    let (client, _, asked) = modality_client("text-only-model", Some(vec![Modality::Text]));
+    client.inner.add_text_response("plain text");
+    let mut agent = BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config());
+    agent
+        .run("no document here", &RunConfig::default())
+        .await
+        .expect("a request without a document is served");
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        0,
+        "the engine never asks for metadata when no document rides the request"
+    );
+
+    let seeded = vec![Message::new(
+        Role::User,
+        vec![MessagePart::document_pdf(Some("old.pdf"), "JVBERi0=")],
+    )];
+    let (client, _, _) = modality_client("text-only-model", Some(vec![Modality::Text]));
+    client.inner.add_text_response("never served");
+    let mut agent = BareLoop::from_machine_with_managers(
+        crate::engine::core::LoopMachine::from_history(seeded),
+        make_config(),
+        Arc::new(client),
+        ToolRegistry::new(),
+        crate::managers::LoopManagers::new(),
+    );
+    let error = agent
+        .run("and this one?", &RunConfig::default())
+        .await
+        .expect_err("a document in the stored history is refused like a pinned one");
+    assert!(
+        error.to_string().contains("text-only-model"),
+        "names the model: {error}"
+    );
+
+    let (client, seen, _) = modality_client("text-only-model", Some(vec![Modality::Text]));
+    client
+        .inner
+        .add_tool_only_response("c0", "steer_document", &json!({}));
+    let mut agent = BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config());
+    let steering = agent.steering();
+    let accepted = Arc::new(Mutex::new(Vec::new()));
+    agent.tool_registry().register(SteeringDocumentTool {
+        steering,
+        accepted: Arc::clone(&accepted),
+    });
+    let error = agent
+        .run("inspect things", &RunConfig::default())
+        .await
+        .expect_err("a document steered into the run is refused at the turn that would carry it");
+    assert_eq!(
+        *accepted.lock().unwrap(),
+        vec![true],
+        "the push landed while the run was in flight"
+    );
+    assert!(
+        error.to_string().contains("text-only-model"),
+        "names the model: {error}"
+    );
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "the first turn's request alone left; the turn that would carry the document never reached the wire"
+    );
+
+    let (mut agent, seen, _) = document_pinned_agent("text-only-model", Some(vec![Modality::Text]));
+    agent.set_turn_mode(TurnMode::NonStreaming);
+    let error = agent
+        .run("what does the spec say?", &RunConfig::default())
+        .await
+        .expect_err("the non-streaming turn path refuses the document too");
+    assert!(error.to_string().contains("text-only-model"), "{error}");
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "no request reached the wire"
+    );
+}
+
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn a_document_refusal_never_wears_the_breaker_on_either_turn_path() {
+    use crate::api::probe::Modality;
+
+    for mode in [TurnMode::Streaming, TurnMode::NonStreaming] {
+        let on_stream_failure_fired = Arc::new(AtomicBool::new(false));
+        let managers = LoopManagers::new()
+            .with_fallback(FallbackManager::default())
+            .with_observer(Arc::new(FailureRecorder {
+                on_stream_failure_fired: Arc::clone(&on_stream_failure_fired),
+            }));
+        let (client, seen, _) = modality_client("text-only-model", Some(vec![Modality::Text]));
+        let document =
+            crate::attachment::DocumentAttachment::new("spec.pdf", b"%PDF-1.5".to_vec(), 100)
+                .expect("within the cap");
+        let mut agent = BareLoop::new_with_managers(
+            Arc::new(client),
+            ToolRegistry::new(),
+            make_config(),
+            managers,
+        )
+        .with_attachment(Arc::new(document));
+        agent.set_turn_mode(mode);
+
+        let error = agent
+            .run("what does the spec say?", &RunConfig::default())
+            .await
+            .expect_err("the refusal is the run's error");
+        assert!(
+            matches!(error, LoopError::InvalidInput(_)),
+            "{mode:?}: {error:?}"
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "{mode:?}: no request reached the wire"
+        );
+        assert_eq!(
+            agent
+                .managers
+                .fallback()
+                .consecutive_failures()
+                .expect("breaker readable"),
+            0,
+            "{mode:?}: a configuration refusal is not a model failure"
+        );
+        assert_eq!(
+            agent.managers.fallback().state().expect("breaker readable"),
+            crate::fallback::FallbackState::Primary,
+            "{mode:?}: the breaker never moves"
+        );
+        assert!(
+            !on_stream_failure_fired.load(Ordering::SeqCst),
+            "{mode:?}: no stream-failure observer fires for a request that never left"
+        );
+    }
+}
+
+/// A mock whose model metadata never arrives, so a turn that waits on
+/// it hangs until something else ends it.
+struct HangingMetadataClient {
+    /// The scripted responses, never reached.
+    inner: MockClient,
+
+    /// Set once the engine has asked for the metadata.
+    entered: Arc<AtomicBool>,
+}
+
+impl ApiClient for HangingMetadataClient {
+    fn model(&self) -> String {
+        self.inner.model()
+    }
+    fn set_model(&self, model: &str) -> bool {
+        self.inner.set_model(model)
+    }
+    fn model_metadata(
+        &self,
+        _model: &str,
+    ) -> Pin<Box<dyn Future<Output = crate::api::probe::ModelMetadata> + Send + '_>> {
+        self.entered.store(true, Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    }
+    fn stream_messages(
+        &self,
+        request: &crate::api::StreamRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = Result<StreamEvent, ApiError>> + Send + 'static>> {
+        self.inner.stream_messages(request)
+    }
+    fn create_message(
+        &self,
+        request: &crate::api::StreamRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<crate::api::NonStreamingResponse, ApiError>> + Send + '_>>
+    {
+        self.inner.create_message(request)
+    }
+}
+
+fn document_pinned_on_a_hanging_lookup(
+    managers: LoopManagers,
+) -> (BareLoop<HangingMetadataClient>, Arc<AtomicBool>) {
+    let entered = Arc::new(AtomicBool::new(false));
+    let client = HangingMetadataClient {
+        inner: MockClient::new("text-only-model"),
+        entered: Arc::clone(&entered),
+    };
+    let document =
+        crate::attachment::DocumentAttachment::new("spec.pdf", b"%PDF-1.5".to_vec(), 100)
+            .expect("within the cap");
+    (
+        BareLoop::new_with_managers(
+            Arc::new(client),
+            ToolRegistry::new(),
+            make_config(),
+            managers,
+        )
+        .with_attachment(Arc::new(document)),
+        entered,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_during_the_metadata_lookup_ends_the_turn() {
+    let (mut agent, entered) = document_pinned_on_a_hanging_lookup(LoopManagers::new());
+    let cancel_signal = Arc::clone(&agent.cancel_signal());
+    let run_handle = tokio::spawn(async move { agent.run("Hi", &RunConfig::default()).await });
+
+    let mut waits = 0u32;
+    while !entered.load(Ordering::SeqCst) {
+        waits += 1;
+        assert!(
+            waits <= 1000,
+            "the engine never asked for the metadata — test setup is broken"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    cancel_signal.cancel();
+    let run_result = tokio::time::timeout(std::time::Duration::from_secs(2), run_handle)
+        .await
+        .expect("a cancel during the metadata lookup ends the turn promptly")
+        .expect("the run task joins");
+    assert!(
+        matches!(run_result, Err(LoopError::Cancelled)),
+        "the run returns the cancellation, not a hung lookup: {run_result:?}"
+    );
+}
+
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn the_metadata_lookup_is_bounded_by_the_turn_timeout() {
+    use crate::stream::handler::{StreamHandler, StreamTimeoutConfig};
+
+    for mode in [TurnMode::Streaming, TurnMode::NonStreaming] {
+        let handler = StreamHandler::new().with_timeout_config(StreamTimeoutConfig {
+            initial_event_timeout: std::time::Duration::from_millis(10),
+            per_event_timeout: std::time::Duration::from_millis(10),
+            total_stream_timeout: std::time::Duration::from_millis(50),
+            ..Default::default()
+        });
+        let (mut agent, entered) =
+            document_pinned_on_a_hanging_lookup(LoopManagers::new().with_stream_handler(handler));
+        agent.set_turn_mode(mode);
+        let run_result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            agent.run("Hi", &RunConfig::default()),
+        )
+        .await
+        .expect("the lookup is bounded by the turn timeout, so the turn ends");
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "{mode:?}: the lookup was entered"
+        );
+        match run_result {
+            Err(LoopError::Api(message)) => assert!(
+                message.contains("timed out"),
+                "{mode:?}: the timeout names itself: {message}"
+            ),
+            other => panic!("{mode:?}: expected the turn timeout, got {other:?}"),
+        }
+    }
+}
+
+/// A mock whose model metadata arrives only after `lookup_takes`, and
+/// whose requests then never answer — the two halves of a turn's budget,
+/// with nothing else to end the turn.
+#[cfg(feature = "streaming")]
+struct SlowMetadataClient {
+    /// The scripted responses, never reached.
+    inner: MockClient,
+
+    /// How long the model takes to state its input — nothing, as far as
+    /// this mock is concerned, which permits the document.
+    lookup_takes: std::time::Duration,
+
+    /// Set once a request reached the client — the lookup is behind it.
+    request_entered: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "streaming")]
+impl ApiClient for SlowMetadataClient {
+    fn model(&self) -> String {
+        self.inner.model()
+    }
+    fn set_model(&self, model: &str) -> bool {
+        self.inner.set_model(model)
+    }
+    fn model_metadata(
+        &self,
+        _model: &str,
+    ) -> Pin<Box<dyn Future<Output = crate::api::probe::ModelMetadata> + Send + '_>> {
+        let lookup_takes = self.lookup_takes;
+        Box::pin(async move {
+            tokio::time::sleep(lookup_takes).await;
+            crate::api::probe::ModelMetadata::unreported()
+        })
+    }
+    fn stream_messages(
+        &self,
+        _request: &crate::api::StreamRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = Result<StreamEvent, ApiError>> + Send + 'static>> {
+        self.request_entered.store(true, Ordering::SeqCst);
+        Box::pin(futures::stream::pending())
+    }
+    fn create_message(
+        &self,
+        _request: &crate::api::StreamRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<crate::api::NonStreamingResponse, ApiError>> + Send + '_>>
+    {
+        self.request_entered.store(true, Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    }
+}
+
+/// A loop with a document pinned to a model whose metadata takes
+/// `lookup_takes` to arrive and whose request then never answers.
+#[cfg(feature = "streaming")]
+fn document_pinned_on_a_slow_lookup(
+    managers: LoopManagers,
+    lookup_takes: std::time::Duration,
+) -> (BareLoop<SlowMetadataClient>, Arc<AtomicBool>) {
+    let request_entered = Arc::new(AtomicBool::new(false));
+    let client = SlowMetadataClient {
+        inner: MockClient::new("document-model"),
+        lookup_takes,
+        request_entered: Arc::clone(&request_entered),
+    };
+    let document =
+        crate::attachment::DocumentAttachment::new("spec.pdf", b"%PDF-1.5".to_vec(), 100)
+            .expect("within the cap");
+    (
+        BareLoop::new_with_managers(
+            Arc::new(client),
+            ToolRegistry::new(),
+            make_config(),
+            managers,
+        )
+        .with_attachment(Arc::new(document)),
+        request_entered,
+    )
+}
+
+#[cfg(feature = "streaming")]
+#[tokio::test(start_paused = true)]
+async fn the_metadata_lookup_is_charged_against_the_requests_deadline() {
+    use crate::stream::handler::{StreamHandler, StreamTimeoutConfig};
+
+    let budget = std::time::Duration::from_millis(200);
+    let lookup_takes = std::time::Duration::from_millis(150);
+    for mode in [TurnMode::Streaming, TurnMode::NonStreaming] {
+        // The handler's own inactivity bounds sit past the charged
+        // deadline: uncharged, the lookup would push the stream's first
+        // event timeout to 250 ms and the request's to 350 ms.
+        let handler = StreamHandler::new().with_timeout_config(StreamTimeoutConfig {
+            initial_event_timeout: std::time::Duration::from_millis(100),
+            per_event_timeout: std::time::Duration::from_millis(100),
+            total_stream_timeout: budget,
+            ..Default::default()
+        });
+        let (mut agent, request_entered) = document_pinned_on_a_slow_lookup(
+            LoopManagers::new().with_stream_handler(handler),
+            lookup_takes,
+        );
+        agent.set_turn_mode(mode);
+
+        // The paused clock moves only to the next timer, so the elapsed
+        // measured here is the instant the turn ended, free of scheduler
+        // noise.
+        let started = tokio::time::Instant::now();
+        let run_result = tokio::time::timeout(budget * 4, agent.run("Hi", &RunConfig::default()))
+            .await
+            .expect("the request is bounded, so the turn ends");
+        assert!(
+            request_entered.load(Ordering::SeqCst),
+            "{mode:?}: the lookup answered and the request left"
+        );
+        let elapsed = started.elapsed();
+        // tokio's timer wheel keeps deadlines to the millisecond.
+        assert!(
+            elapsed <= budget + std::time::Duration::from_millis(1),
+            "{mode:?}: the lookup's time comes out of the request's budget, not on top of it — the turn ran {elapsed:?}"
+        );
+        match run_result {
+            Err(LoopError::Api(message)) => assert!(
+                message.contains("request timed out"),
+                "{mode:?}: the timeout is the request's: {message}"
+            ),
+            other => panic!("{mode:?}: expected the request's timeout, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn a_metadata_lookup_timeout_wears_the_breaker_on_either_turn_path() {
+    use crate::stream::handler::{StreamHandler, StreamTimeoutConfig};
+
+    for mode in [TurnMode::Streaming, TurnMode::NonStreaming] {
+        let handler = StreamHandler::new().with_timeout_config(StreamTimeoutConfig {
+            initial_event_timeout: std::time::Duration::from_millis(10),
+            per_event_timeout: std::time::Duration::from_millis(10),
+            total_stream_timeout: std::time::Duration::from_millis(50),
+            ..Default::default()
+        });
+        let on_stream_failure_fired = Arc::new(AtomicBool::new(false));
+        let managers = LoopManagers::new()
+            .with_fallback(FallbackManager::default())
+            .with_observer(Arc::new(FailureRecorder {
+                on_stream_failure_fired: Arc::clone(&on_stream_failure_fired),
+            }))
+            .with_stream_handler(handler);
+        let (mut agent, _) = document_pinned_on_a_hanging_lookup(managers);
+        agent.set_turn_mode(mode);
+
+        let run_result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            agent.run("what does the spec say?", &RunConfig::default()),
+        )
+        .await
+        .expect("the lookup is bounded by the turn timeout, so the turn ends");
+        match &run_result {
+            Err(LoopError::Api(message)) => assert!(
+                message.contains("timed out"),
+                "{mode:?}: the timeout names itself: {message}"
+            ),
+            other => panic!("{mode:?}: expected the lookup's timeout, got {other:?}"),
+        }
+        assert_eq!(
+            agent
+                .managers
+                .fallback()
+                .consecutive_failures()
+                .expect("breaker readable"),
+            1,
+            "{mode:?}: a lookup that outlives the turn timeout is booked like a request that does"
+        );
+        assert!(
+            on_stream_failure_fired.load(Ordering::SeqCst),
+            "{mode:?}: the stream-failure observer fires for it too"
+        );
+    }
+}
+
+#[cfg(feature = "streaming")]
+#[tokio::test(start_paused = true)]
+async fn the_deadline_race_ranks_cancellation_ahead_of_the_timer() {
+    use super::llm_turn::{RequestBudget, next_before_deadline};
+    use crate::stream::handler::{HandlerEvent, StreamHandlerError};
+
+    let budget = std::time::Duration::from_millis(200);
+    let started = tokio::time::Instant::now();
+    let anchored = RequestBudget::after_lookup(Some(started), budget);
+    tokio::time::advance(budget).await;
+    let cancel = crate::cancel::CancelSignal::new();
+    cancel.cancel();
+    let mut stream = futures::stream::pending::<Result<HandlerEvent, StreamHandlerError>>();
+
+    let result = next_before_deadline(&mut stream, anchored.deadline(), anchored, &cancel).await;
+    assert!(
+        matches!(result, Err(LoopError::Cancelled)),
+        "with the deadline passed and the run cancelled in the same instant, cancellation outranks the timer: {result:?}"
+    );
+
+    let live = crate::cancel::CancelSignal::new();
+    let result = next_before_deadline(&mut stream, anchored.deadline(), anchored, &live).await;
+    match result {
+        Err(LoopError::Api(message)) => assert!(
+            message.contains("request timed out"),
+            "an uncancelled stream still meets the deadline: {message}"
+        ),
+        other => panic!("expected the deadline's timeout, got {other:?}"),
+    }
+}
+
+#[cfg(feature = "streaming")]
+#[tokio::test(start_paused = true)]
+async fn a_request_budget_is_anchored_where_the_lookup_began() {
+    use super::llm_turn::RequestBudget;
+
+    let budget = std::time::Duration::from_millis(200);
+    let no_lookup = RequestBudget::after_lookup(None, budget);
+    assert_eq!(
+        no_lookup.remaining(),
+        budget,
+        "no lookup ran: the request keeps the whole budget"
+    );
+    assert!(!no_lookup.exhausted());
+    assert!(
+        no_lookup.deadline().is_none(),
+        "no lookup ran: the handler's own deadline stands"
+    );
+
+    let started = tokio::time::Instant::now();
+    let anchored = RequestBudget::after_lookup(Some(started), budget);
+    tokio::time::advance(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        anchored.deadline(),
+        Some(started + budget),
+        "the deadline is the lookup's start plus the budget — never a fresh interval from now"
+    );
+    assert_eq!(
+        anchored.remaining(),
+        std::time::Duration::from_millis(150),
+        "the clock's spend since the lookup began comes out of the request's share"
+    );
+    assert!(!anchored.exhausted());
+
+    tokio::time::advance(std::time::Duration::from_millis(150)).await;
+    assert!(
+        anchored.exhausted(),
+        "nothing left: a request built now is never started"
+    );
+    assert_eq!(anchored.remaining(), std::time::Duration::ZERO);
+    assert_eq!(
+        anchored.deadline(),
+        Some(started + budget),
+        "the deadline does not move as the clock runs"
+    );
+
+    let untimed = RequestBudget::after_lookup(Some(started), std::time::Duration::MAX);
+    assert!(!untimed.exhausted(), "an untimed turn never expires");
+    assert!(
+        untimed.deadline().is_none(),
+        "an untimed turn has no engine-side deadline"
+    );
+    assert_eq!(untimed.remaining(), std::time::Duration::MAX);
+}
+
+#[cfg(feature = "streaming")]
+#[test]
+fn an_exhausted_budget_reports_the_cancellation_when_the_run_was_cancelled() {
+    use super::llm_turn::RequestBudget;
+    use crate::cancel::CancelSignal;
+
+    let started = tokio::time::Instant::now();
+    let budget = RequestBudget::after_lookup(Some(started), std::time::Duration::ZERO);
+    assert!(
+        budget.exhausted(),
+        "a zero budget is spent the moment the lookup begins"
+    );
+
+    let live = CancelSignal::new();
+    match budget.expired_unless_cancelled(&live) {
+        LoopError::Api(message) => assert!(
+            message.contains("request timed out"),
+            "an exhausted turn nobody cancelled keeps the timeout: {message}"
+        ),
+        other => panic!("expected the timeout, got {other:?}"),
+    }
+
+    let cancelled = CancelSignal::new();
+    cancelled.cancel();
+    assert!(
+        matches!(
+            budget.expired_unless_cancelled(&cancelled),
+            LoopError::Cancelled
+        ),
+        "a run cancelled as its budget ran out reports the cancellation, which the booking bypass takes"
+    );
+}

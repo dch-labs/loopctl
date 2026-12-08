@@ -939,6 +939,18 @@ impl LoopMachine {
         &self.history
     }
 
+    /// The current run's pending messages, in the order they were added.
+    ///
+    /// What steering injected and what the run has added since its last
+    /// commit; [`history`](Self::history) leaves them out and
+    /// [`full_history`](Self::full_history) merges them. Borrowed, so a
+    /// check that runs every turn reads them without the clone
+    /// `full_history` takes.
+    #[must_use]
+    pub fn pending(&self) -> &[Message] {
+        &self.pending
+    }
+
     /// The full conversation: committed history plus the current run's pending messages.
     ///
     /// Allocates a merged `Vec` each call — use when sending the outbound

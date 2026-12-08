@@ -49,7 +49,7 @@ with a serializable, resumable run state, no panics anywhere in non-test code
 | [`api`](https://docs.rs/loopctl/latest/loopctl/api/index.html) | `ApiClient` trait for LLM provider communication (streaming + non-streaming) |
 | [`api::error`](https://docs.rs/loopctl/latest/loopctl/api/error/index.html) | API error types with retry classification |
 | [`ask`](https://docs.rs/loopctl/latest/loopctl/ask/index.html) | External approval for `ask` decisions — the parked-ask channel: an `AskResolver` receives each `PendingAsk` and answers `Approve` or `Deny`; `ApprovalChannel` and `SyncAskResolver` ship |
-| [`attachment`](https://docs.rs/loopctl/latest/loopctl/attachment/index.html) | Compaction-immune attachments — data the agent pins so what it renders survives any compactor: `AttachmentStore` renders `FileAttachment`, `MemoryAttachment`, and `TodoAttachment` into one consolidated user message that rides every outbound request as per-turn transient context; `FileAttachment::inline` truncates contents past 8 KiB by default, and its `truncate` flag turns that off |
+| [`attachment`](https://docs.rs/loopctl/latest/loopctl/attachment/index.html) | Compaction-immune attachments — data the agent pins so what it renders survives any compactor: `AttachmentStore` renders `FileAttachment`, `MemoryAttachment`, `DocumentAttachment`, and `TodoAttachment` into one consolidated user message that rides every outbound request as per-turn transient context; `FileAttachment::inline` truncates contents past 8 KiB by default, and its `truncate` flag turns that off; a `DocumentAttachment` rides as a `MessagePart::Document` under a 20 MiB cap |
 | [`budget`](https://docs.rs/loopctl/latest/loopctl/budget/index.html) | The budget gate — spend accumulation with soft and hard lines: `BudgetGate` counts the turn-serving usage a run reports along four `BudgetDimension`s (tokens, turns, wall-clock, US dollars) — compaction-pass model calls add no tokens or dollars, but their elapsed time counts toward the wall-clock lines and can refuse the next turn's model request — warns once per soft crossing, and refuses the next turn's model request at a hard one |
 | [`cancel`](https://docs.rs/loopctl/latest/loopctl/cancel/index.html) | Cooperative cancellation via `CancelSignal` — a one-shot `tokio_util::sync::CancellationToken` wrapper (re-armed with `reset()`; avoids the `AtomicBool` + `Notify` TOCTOU race) |
 | [`capabilities`](https://docs.rs/loopctl/latest/loopctl/capabilities/index.html) | Capability traits (`Observable`, `Detectable`, `Compactable`, etc.) |
@@ -333,6 +333,19 @@ let document = TextLoader.load(bytes, "notes.md").expect("UTF-8 text loads");
 require_text(&document).expect("a text file has text");
 let parts = document.into_message_parts();
 ```
+
+For a model that reads documents natively, `attachment::DocumentAttachment` pins the
+bytes themselves: `new(path, bytes, max_bytes)` enforces a byte cap
+(`MAX_DOCUMENT_BYTES`, 20 MiB) and renders a `MessagePart::Document` that rides every
+request; under the `pdf` feature, `from_bytes` reads the bytes first and refuses a file
+that is not a readable, unlocked PDF. `Modality::Document` in a model's stated input
+modalities says it reads documents — the curated table lists it for the Claude and
+Gemini families — and the engine refuses a request that carries a document for a model
+whose stated modalities leave it out, naming the model and pointing at the text path
+above; a model with unreported modalities is not refused, and the wire refuses the part
+by name. No client in this crate carries a document part yet: a pinned document that
+passes the engine's check is refused at the wire with a configuration error naming the
+wire — send the extracted text meanwhile.
 
 ## Architecture
 

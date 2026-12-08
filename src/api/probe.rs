@@ -70,6 +70,19 @@ pub enum Modality {
     /// an embedding model a chat request fails with an unhelpful 4xx on
     /// every provider that ships both kinds.
     Embedding,
+
+    /// Documents as input: a PDF's bytes, carried in a
+    /// [`Document`](crate::message::MessagePart::Document) part.
+    ///
+    /// The Claude and Gemini families document it, and the curated table
+    /// lists it for them alone; OpenAI's chat models take files through a
+    /// separate file API rather than chat input, so their rows leave it
+    /// out. A statement about the model, not about this crate's wires —
+    /// no client in the crate carries a document part, so a pinned
+    /// document is refused at the wire by name. A model without the
+    /// modality can still read a document's *text*, sent through
+    /// `loopctl::loaders`.
+    Document,
 }
 
 impl Modality {
@@ -86,6 +99,7 @@ impl Modality {
     /// use loopctl::api::probe::Modality;
     /// assert_eq!(Modality::from_wire_token("TEXT"), Some(Modality::Text));
     /// assert_eq!(Modality::from_wire_token(" image "), Some(Modality::Image));
+    /// assert_eq!(Modality::from_wire_token("pdf"), Some(Modality::Document));
     /// assert_eq!(Modality::from_wire_token("smell"), None);
     /// ```
     #[must_use]
@@ -96,6 +110,7 @@ impl Modality {
             "audio" => Some(Self::Audio),
             "video" => Some(Self::Video),
             "embedding" | "embeddings" | "embeddingvector" => Some(Self::Embedding),
+            "document" | "pdf" => Some(Self::Document),
             _ => None,
         }
     }
@@ -378,6 +393,32 @@ impl ModelMetadata {
             self.source = MetadataSource::Disclosed;
         }
         self
+    }
+
+    /// Whether the stated input modalities include
+    /// [`Document`](Modality::Document).
+    ///
+    /// `false` when the modalities were never stated, as when they were
+    /// stated without it: a caller deciding whether to send a document
+    /// part reads `input_modalities` itself to tell "not stated" (the
+    /// wire refuses the part by name) from "stated without" (refuse
+    /// before the wire, naming the model).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use loopctl::api::probe::{Modality, ModelMetadata};
+    ///
+    /// let reads_documents = ModelMetadata::unreported()
+    ///     .with_input_modalities(vec![Modality::Text, Modality::Document]);
+    /// assert!(reads_documents.accepts_documents());
+    /// assert!(!ModelMetadata::unreported().accepts_documents());
+    /// ```
+    #[must_use]
+    pub fn accepts_documents(&self) -> bool {
+        self.input_modalities
+            .as_ref()
+            .is_some_and(|modalities| modalities.contains(&Modality::Document))
     }
 
     /// Attach capability claims, returning the modified value.
@@ -999,17 +1040,25 @@ const TEXT_IN: &[Modality] = &[Modality::Text];
 /// maximal set.
 const TEXT_IMAGE_IN: &[Modality] = &[Modality::Text, Modality::Image];
 
+/// Text, image, and document input.
+///
+/// The Claude families' disclosure: still images plus PDF documents as
+/// native input. Kept apart from [`TEXT_IMAGE_IN`] because OpenAI's
+/// chat rows share that list and do not take documents through chat.
+const TEXT_IMAGE_DOCUMENT_IN: &[Modality] = &[Modality::Text, Modality::Image, Modality::Document];
+
 /// The full multimodal input set the Gemini family documents.
 ///
-/// Text, image, audio, and video — the one list in the table that
-/// reaches four modalities, matching Gemini's published listing rather
-/// than any broader claim; the wire remains the authority when it says
-/// more.
+/// Text, image, audio, video, and PDF documents — the one list in the
+/// table that reaches five modalities, matching Gemini's published
+/// listing rather than any broader claim; the wire remains the
+/// authority when it says more.
 const MULTIMODAL_IN: &[Modality] = &[
     Modality::Text,
     Modality::Image,
     Modality::Audio,
     Modality::Video,
+    Modality::Document,
 ];
 
 /// Text output; every model in the table today emits text.
@@ -1067,7 +1116,7 @@ const CURATED: &[CuratedRow] = &[
         context_window: Some(200_000),
         structured_output: Some(false),
         tool_calling: Some(true),
-        input_modalities: Some(TEXT_IMAGE_IN),
+        input_modalities: Some(TEXT_IMAGE_DOCUMENT_IN),
         output_modalities: Some(TEXT_OUT),
     },
     CuratedRow {
@@ -1075,7 +1124,7 @@ const CURATED: &[CuratedRow] = &[
         context_window: Some(200_000),
         structured_output: Some(false),
         tool_calling: Some(true),
-        input_modalities: Some(TEXT_IMAGE_IN),
+        input_modalities: Some(TEXT_IMAGE_DOCUMENT_IN),
         output_modalities: Some(TEXT_OUT),
     },
     CuratedRow {
@@ -1083,7 +1132,7 @@ const CURATED: &[CuratedRow] = &[
         context_window: Some(200_000),
         structured_output: Some(false),
         tool_calling: Some(true),
-        input_modalities: Some(TEXT_IMAGE_IN),
+        input_modalities: Some(TEXT_IMAGE_DOCUMENT_IN),
         output_modalities: Some(TEXT_OUT),
     },
     CuratedRow {
@@ -1091,7 +1140,7 @@ const CURATED: &[CuratedRow] = &[
         context_window: Some(200_000),
         structured_output: Some(false),
         tool_calling: Some(true),
-        input_modalities: Some(TEXT_IMAGE_IN),
+        input_modalities: Some(TEXT_IMAGE_DOCUMENT_IN),
         output_modalities: Some(TEXT_OUT),
     },
     CuratedRow {
@@ -1651,6 +1700,68 @@ mod tests {
             round_tripped.source,
             MetadataSource::Unreported,
             "the crate always writes the marker, so its own documents need no promotion"
+        );
+    }
+
+    #[test]
+    fn test_modality_document_round_trips() {
+        assert_eq!(
+            Modality::from_wire_token("document"),
+            Some(Modality::Document)
+        );
+        assert_eq!(Modality::from_wire_token(" PDF "), Some(Modality::Document));
+        assert_eq!(
+            Modality::from_wire_token("docx"),
+            None,
+            "only the PDF document spelling is known"
+        );
+        let json = serde_json::to_string(&Modality::Document).expect("serializes");
+        assert_eq!(
+            json, r#""Document""#,
+            "the serde spelling is the variant name, like every modality"
+        );
+        assert_eq!(
+            serde_json::from_str::<Modality>(r#""Document""#).expect("deserializes"),
+            Modality::Document
+        );
+    }
+
+    #[test]
+    fn test_curated_claude_and_gemini_rows_declare_documents() {
+        for model in [
+            "claude-3-5-sonnet-20241022",
+            "claude-opus-4-20250514",
+            "claude-sonnet-4-20250514",
+            "claude-3-haiku-20240307",
+        ] {
+            let metadata = curated_model_metadata(model).expect("a curated Claude row");
+            let modalities = metadata.input_modalities.as_ref().expect("stated");
+            assert!(
+                modalities.contains(&Modality::Document),
+                "{model}: {modalities:?}"
+            );
+            assert!(
+                modalities.contains(&Modality::Image),
+                "{model}: still images stay"
+            );
+            assert!(metadata.accepts_documents(), "{model}");
+        }
+        for model in ["gemini-1.5-pro", "gemini-2.0-flash", "gemini-2.5-pro"] {
+            let metadata = curated_model_metadata(model).expect("a curated Gemini row");
+            assert!(metadata.accepts_documents(), "{model}");
+        }
+        for model in ["gpt-4o", "gpt-4.1", "o3", "o4-mini"] {
+            let metadata = curated_model_metadata(model).expect("a curated OpenAI row");
+            let modalities = metadata.input_modalities.as_ref().expect("stated");
+            assert!(
+                !modalities.contains(&Modality::Document),
+                "{model}: files go through the file API, not chat input"
+            );
+            assert!(!metadata.accepts_documents(), "{model}");
+        }
+        assert!(
+            !ModelMetadata::unreported().accepts_documents(),
+            "unreported modalities claim nothing"
         );
     }
 }

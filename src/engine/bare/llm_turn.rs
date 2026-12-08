@@ -9,7 +9,10 @@
 //! in the `emission` submodule).
 //!
 //! Both paths share [`build_turn_request`](BareLoop::build_turn_request) so the
-//! request shape is defined exactly once.
+//! request shape is defined exactly once, and both charge the document
+//! check's metadata lookup against the request's wall-clock budget
+//! (`RequestBudget`): the lookup's time comes out of the request's share,
+//! never on top of it, so the two cannot run for twice the turn timeout.
 //!
 //! [`LoopMachine`]: crate::engine::core::LoopMachine
 
@@ -163,6 +166,75 @@ impl<C: ApiClient> BareLoop<C> {
             conversation,
             prompt,
         }
+    }
+
+    /// Refuse a request that carries a document for a model whose stated
+    /// input modalities leave documents out.
+    ///
+    /// A pinned document rides every turn through the consolidated
+    /// attachment message, so the check runs on each build; it costs a
+    /// scan of the request's parts — the transients, the committed
+    /// history, and the pending messages steering injected — and asks
+    /// the client for metadata only when a document is actually there.
+    /// That lookup observes cancellation and is bounded by the turn
+    /// timeout it shares with the request it guards: the time it spent
+    /// is handed back to the caller, and the request it gates runs on
+    /// what remains (`RequestBudget`), so a client that probes the wire
+    /// for metadata cannot hold a turn for twice the timeout. Modalities the
+    /// model never stated permit the request — unreported is not "text
+    /// only" — and the wire then refuses a document part by name, as
+    /// every client in this crate does.
+    ///
+    /// # Errors
+    ///
+    /// [`LoopError::InvalidInput`](crate::error::LoopError::InvalidInput)
+    /// naming the model when the request carries a
+    /// [`Document`](crate::message::MessagePart::Document) part and the
+    /// model's metadata states input modalities without documents;
+    /// [`LoopError::Cancelled`] when cancellation lands during the
+    /// lookup; [`LoopError::Api`] when the lookup outlives the turn
+    /// timeout.
+    ///
+    /// On success, returns the instant the lookup began, for the caller to
+    /// anchor the request's deadline to — `None` when the request carries
+    /// no document and no lookup ran, in which case the request keeps the
+    /// handler's own timeout untouched.
+    ///
+    /// The turn paths book the lookup's failures like the request's own,
+    /// on either path: a refusal and a cancellation are never a model
+    /// failure, while a lookup that outlives the turn timeout is booked
+    /// as one, exactly as a request that hangs is.
+    pub(super) async fn refuse_unsupported_documents(
+        &self,
+        transients: &[Message],
+        model: &str,
+    ) -> Result<Option<tokio::time::Instant>, LoopError> {
+        let carries_document = transients
+            .iter()
+            .chain(self.machine.history())
+            .chain(self.machine.pending())
+            .any(carries_document);
+        if !carries_document {
+            return Ok(None);
+        }
+        let timeout = self.turn_timeout();
+        let started = tokio::time::Instant::now();
+        let metadata = tokio::select! {
+            biased;
+            () = self.cancelled.notified() => return Err(LoopError::Cancelled),
+            () = elapse_after(timeout) => {
+                return Err(LoopError::Api(format!(
+                    "model metadata for {model} timed out after {timeout:?}"
+                )))
+            }
+            metadata = self.client.model_metadata(model) => metadata,
+        };
+        if metadata.input_modalities.is_some() && !metadata.accepts_documents() {
+            return Err(LoopError::InvalidInput(format!(
+                "model {model} does not accept document input; send the document's extracted text instead, as loopctl::loaders reads it"
+            )));
+        }
+        Ok(Some(started))
     }
 
     /// Build the per-turn [`StreamRequest`] shared by both turn paths.
@@ -389,10 +461,13 @@ impl<C: ApiClient> BareLoop<C> {
     /// Builds the request via [`build_turn_request`](Self::build_turn_request),
     /// then calls [`ApiClient::create_message_with_options`] and races it
     /// against both [`CancelSignal::notified`](crate::cancel::CancelSignal::notified)
-    /// and the configured total-stream timeout. The timeout reuses
+    /// and the configured total-stream timeout, less whatever the metadata
+    /// lookup ahead of the request spent of it. The timeout reuses
     /// [`StreamTimeoutConfig::total_stream_timeout`] so both turn paths share one
-    /// wall-clock budget; the streaming path enforces it inside `StreamHandler`,
-    /// this path enforces it here. Records success/failure via the shared
+    /// wall-clock budget; the streaming path enforces it inside `StreamHandler`
+    /// (and, when a lookup spent part of it, at the engine too — see
+    /// [`stream_turn`](Self::stream_turn)), this path enforces it here.
+    /// Records success/failure via the shared
     /// `record_*` helpers.
     ///
     /// # Errors
@@ -407,21 +482,23 @@ impl<C: ApiClient> BareLoop<C> {
         tools: Option<Vec<crate::tool::ToolSchema>>,
         options: crate::structured::RequestOptions,
     ) -> Result<TurnServing, LoopError> {
+        let served = options.model.clone().unwrap_or_else(|| self.client.model());
+        let lookup = match self.refuse_unsupported_documents(&messages, &served).await {
+            Ok(lookup) => lookup,
+            Err(error) => return Err(self.record_turn_failure(turn, error, &served)),
+        };
         let request = self.build_turn_request(messages, tools);
+        let budget = RequestBudget::after_lookup(lookup, self.turn_timeout());
+        if budget.exhausted() {
+            let error = budget.expired_unless_cancelled(&self.cancelled);
+            return Err(self.record_turn_failure(turn, error, &served));
+        }
         let cancel = std::sync::Arc::clone(&self.cancelled);
         let client = &self.client;
-        let served = options.model.clone().unwrap_or_else(|| self.client.model());
-        let timeout = self.turn_timeout();
         let result = tokio::select! {
             biased;
             () = cancel.notified() => Err(LoopError::Cancelled),
-            () = async {
-                if timeout == std::time::Duration::MAX {
-                    std::future::pending::<()>().await;
-                } else {
-                    tokio::time::sleep(timeout).await;
-                }
-            } => Err(LoopError::Api(format!("request timed out after {timeout:?}"))),
+            () = elapse_after(budget.remaining()) => Err(budget.expired()),
             res = client.create_message_with_options(&request, options) => {
                 res.map_err(|e| LoopError::Api(e.to_string()))
             }
@@ -492,10 +569,18 @@ impl<C: ApiClient> BareLoop<C> {
     /// fallback handler serves, carrying the bundle's repetition-guard
     /// knobs (no retries, no timeouts, no transport fallback).
     ///
+    /// The handler bounds the stream by its own `total_stream_timeout`,
+    /// which starts when the stream does. A metadata lookup that spent
+    /// part of the turn's budget first is charged here instead: the stream
+    /// is then also raced against the deadline the lookup left
+    /// (`RequestBudget`), so both turn paths spend one budget per turn.
+    ///
     /// # Errors
     ///
-    /// Returns [`LoopError::Api`] if any stream event is an error, or
-    /// [`LoopError::Cancelled`] if the handler's cancel-aware path fires.
+    /// Returns [`LoopError::Api`] when any stream event is an error or the
+    /// turn's budget — the metadata lookup's spend included — runs out
+    /// before the stream does, and [`LoopError::Cancelled`] when the
+    /// handler's cancel-aware path fires.
     #[cfg(feature = "streaming")]
     pub(super) async fn stream_turn(
         &self,
@@ -504,15 +589,26 @@ impl<C: ApiClient> BareLoop<C> {
         options: crate::structured::RequestOptions,
     ) -> Result<TurnServing, LoopError> {
         let handler = self.managers.stream_handler();
+        let served = options.model.clone().unwrap_or_else(|| self.client.model());
+        let lookup = self
+            .refuse_unsupported_documents(&messages, &served)
+            .await?;
         let request = self.build_turn_request(messages, tools);
         let mut stream = handler.stream_turn(&*self.client, &request, options, &self.cancelled);
+        let budget = RequestBudget::after_lookup(lookup, self.turn_timeout());
+        if budget.exhausted() {
+            return Err(budget.expired_unless_cancelled(&self.cancelled));
+        }
+        let deadline = budget.deadline();
 
         let mut accumulator = StreamAccumulator::new();
         let mut stop_reason = StreamStopReason::EndTurn;
         let mut attempt = 1usize;
         let mut partial_text_bytes: u64 = 0;
 
-        while let Some(result) = stream.next().await {
+        while let Some(result) =
+            next_before_deadline(&mut stream, deadline, budget, &self.cancelled).await?
+        {
             let item = match result {
                 Ok(item) => item,
                 Err(error) => {
@@ -883,6 +979,202 @@ fn coalesce_adjacent_user_text(messages: Vec<Message>) -> Vec<Message> {
         }
     }
     coalesced
+}
+
+/// Resolve when `timeout` has elapsed — or never, when `timeout` is the
+/// sentinel for "no deadline".
+///
+/// One spelling of the turn-timeout idiom for every race that observes
+/// it, so a request and the metadata lookup before it read the same
+/// clock the same way.
+async fn elapse_after(timeout: std::time::Duration) {
+    if timeout == std::time::Duration::MAX {
+        std::future::pending::<()>().await;
+    } else {
+        tokio::time::sleep(timeout).await;
+    }
+}
+
+/// The handler's next event, or `None` once the stream ends — unless
+/// cancellation or `deadline` lands first.
+///
+/// Under a deadline the race is biased, cancellation ahead of the timer,
+/// so a run cancelled as its budget runs out reports the cancellation
+/// rather than a timeout it never had — the same precedence the
+/// non-streaming race gives it. A `None` deadline leaves the handler's
+/// own timing untouched: only a request whose metadata lookup drew on
+/// the turn's budget gets an engine-side deadline, the handler's total
+/// already covering the rest.
+///
+/// # Errors
+///
+/// [`LoopError::Cancelled`] when `cancel` fires under a deadline;
+/// [`LoopError::Api`] naming the turn timeout when `deadline` passes
+/// before the stream yields — the request outlived its share.
+#[cfg(feature = "streaming")]
+pub(super) async fn next_before_deadline<S>(
+    stream: &mut S,
+    deadline: Option<tokio::time::Instant>,
+    budget: RequestBudget,
+    cancel: &crate::cancel::CancelSignal,
+) -> Result<Option<Result<HandlerEvent, StreamHandlerError>>, LoopError>
+where
+    S: futures::Stream<Item = Result<HandlerEvent, StreamHandlerError>> + Unpin,
+{
+    let next = match deadline {
+        None => stream.next().await,
+        Some(deadline) => tokio::select! {
+            biased;
+            () = cancel.notified() => return Err(LoopError::Cancelled),
+            () = tokio::time::sleep_until(deadline) => return Err(budget.expired()),
+            next = stream.next() => next,
+        },
+    };
+    Ok(next)
+}
+
+/// The share of a turn's wall-clock budget left to the model request.
+///
+/// The turn timeout funds one request, and the metadata lookup that may
+/// precede it (`refuse_unsupported_documents`) draws on the same sum from
+/// the instant it began. [`after_lookup`](Self::after_lookup) anchors the
+/// budget to that instant, so the request gets what remains of one
+/// deadline — the lookup's time, the request's construction, and the
+/// request itself all come out of it — rather than a fresh whole: on
+/// either turn path, lookup plus request cannot run past one turn
+/// timeout.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RequestBudget {
+    /// The turn's whole budget, which a timeout reports by name.
+    ///
+    /// The turn timeout as configured, whatever the lookup took; the
+    /// message a request that outlives its share carries names this
+    /// figure, so a host reads one number for the turn either way.
+    budget: std::time::Duration,
+
+    /// When the metadata lookup ahead of the request began.
+    ///
+    /// The anchor of the whole turn: everything after it is charged
+    /// against `budget`. `None` when no lookup ran — the request carried
+    /// no document — so the request keeps the whole budget and the
+    /// handler's own deadline.
+    lookup_started: Option<tokio::time::Instant>,
+}
+
+impl RequestBudget {
+    /// The request's share of a turn's `budget` once a lookup that began
+    /// at `lookup_started` is over — `None` when no lookup ran.
+    ///
+    /// The one constructor: the anchor is the instant the lookup began,
+    /// not the instant it ended, so the time spent building the request
+    /// afterwards is charged too.
+    pub(super) fn after_lookup(
+        lookup_started: Option<tokio::time::Instant>,
+        budget: std::time::Duration,
+    ) -> Self {
+        Self {
+            budget,
+            lookup_started,
+        }
+    }
+
+    /// Whether the budget is the never-firing sentinel.
+    ///
+    /// The passthrough handler's budget is this sentinel: nothing is
+    /// timed, lookup included, and no deadline is ever derived from it.
+    fn is_untimed(self) -> bool {
+        self.budget == std::time::Duration::MAX
+    }
+
+    /// What has been charged so far.
+    ///
+    /// Everything since the lookup began, read from the clock each time;
+    /// nothing when no lookup ran.
+    fn spent(self) -> std::time::Duration {
+        self.lookup_started
+            .map_or(std::time::Duration::ZERO, |started| started.elapsed())
+    }
+
+    /// What the request itself may still spend.
+    ///
+    /// The budget less everything since the lookup began, saturating at
+    /// zero; the whole sentinel when the turn is untimed, since there is
+    /// nothing to divide.
+    pub(super) fn remaining(self) -> std::time::Duration {
+        if self.is_untimed() {
+            self.budget
+        } else {
+            self.budget.saturating_sub(self.spent())
+        }
+    }
+
+    /// Whether the budget is already spent before the request can start.
+    ///
+    /// `true` only for a timed turn that ran a lookup and has nothing
+    /// left: the lookup used the whole budget, or the request's
+    /// construction finished after the deadline. The request is then
+    /// never started — it could only fail.
+    pub(super) fn exhausted(self) -> bool {
+        self.lookup_started.is_some() && !self.is_untimed() && self.remaining().is_zero()
+    }
+
+    /// The failure of an exhausted turn: the cancellation when the run
+    /// was cancelled as its budget ran out, the timeout otherwise.
+    ///
+    /// The exhaustion guards run before any cancellation-first race, so
+    /// they read the signal themselves — a turn cancelled in the window
+    /// between the lookup and the request reports the cancellation and
+    /// takes the booking bypass, exactly as a cancelled request would,
+    /// while an exhausted turn nobody cancelled keeps the timeout.
+    pub(super) fn expired_unless_cancelled(
+        self,
+        cancel: &crate::cancel::CancelSignal,
+    ) -> LoopError {
+        if cancel.is_cancelled() {
+            LoopError::Cancelled
+        } else {
+            self.expired()
+        }
+    }
+
+    /// The instant the request must finish by, or `None` when no
+    /// engine-side deadline applies: a request that ran no lookup keeps
+    /// the handler's own, and an untimed turn has none to charge.
+    ///
+    /// The lookup's start plus the whole budget — never a fresh interval
+    /// from now — so a request built slowly starts with less, not anew.
+    /// Only the streaming path reads it — the non-streaming path races
+    /// [`remaining`](Self::remaining) directly — so it exists under the
+    /// `streaming` feature alone.
+    #[cfg(feature = "streaming")]
+    pub(super) fn deadline(self) -> Option<tokio::time::Instant> {
+        if self.is_untimed() {
+            return None;
+        }
+        self.lookup_started?.checked_add(self.budget)
+    }
+
+    /// The failure of a request that outlived its share.
+    ///
+    /// The same `Api` error and the same wording a request that outlived
+    /// an unshared budget gets, so a host cannot tell the two apart from
+    /// the message — by design, since the turn cost the same either way.
+    fn expired(self) -> LoopError {
+        LoopError::Api(format!("request timed out after {:?}", self.budget))
+    }
+}
+
+/// Whether a message carries a [`Document`](MessagePart::Document) part.
+///
+/// Read over the transients, the committed history, and the pending
+/// messages alike, since a host may place a document in any of the
+/// three: the consolidated attachment ride lands among the transients,
+/// and a steering push lands in the pending set.
+fn carries_document(message: &Message) -> bool {
+    message
+        .parts
+        .iter()
+        .any(|part| matches!(part, MessagePart::Document { .. }))
 }
 
 /// Check whether a message is a user message of nothing but text.

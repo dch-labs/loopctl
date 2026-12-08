@@ -29,7 +29,10 @@
 //! cheap alternative to re-reading history — reason about the budget
 //! with the render forms below).
 
-use crate::message::{Message, MessagePart, Role};
+use std::sync::{Arc, OnceLock};
+
+use crate::error::LoopError;
+use crate::message::{DocumentMediaType, DocumentSource, Message, MessagePart, Role};
 
 /// The ceiling on a [`FileAttachment`]'s inline contents in its rendered
 /// form, in bytes.
@@ -39,6 +42,15 @@ use crate::message::{Message, MessagePart, Role};
 /// file cannot silently pin the whole window. The ceiling is the default
 /// — `truncate = false` renders verbatim at the caller's risk.
 pub const FILE_CONTENTS_LIMIT_BYTES: usize = 8 * 1024;
+
+/// The ceiling on a [`DocumentAttachment`]'s bytes, in bytes.
+///
+/// The largest PDF a host may pin into context through
+/// [`DocumentAttachment::new`] without naming a larger cap of its own —
+/// the order of the largest document the providers that read documents
+/// accept, so a file past it is refused by name on its length alone,
+/// before its bytes are copied into every request turn after turn.
+pub const MAX_DOCUMENT_BYTES: usize = 20 * 1024 * 1024;
 
 /// What kind of attachment this is.
 ///
@@ -61,6 +73,17 @@ pub enum AttachmentKind {
     /// reads first.
     Memory,
 
+    /// A document's bytes, pinned for a model that reads documents.
+    ///
+    /// Durable the way a host's pinned file is durable, and steadier
+    /// than the agent's file focus: it rides after the memories and
+    /// ahead of the files, so the heavier part follows the facts it
+    /// elaborates and the volatile paths still trail it. No client in
+    /// this crate carries a document part: a pinned document that passes
+    /// the engine's modality check is refused at the wire by name, and
+    /// `loopctl::loaders` is the path that reaches a model as text.
+    Document,
+
     /// The live task list.
     ///
     /// Trails the consolidated message — the most volatile kind
@@ -68,16 +91,17 @@ pub enum AttachmentKind {
     Todo,
 }
 
-/// The re-injection precedence of a kind: memories lead, files follow,
-/// the live todo list trails.
+/// The re-injection precedence of a kind: memories lead, documents
+/// follow, then files, and the live todo list trails.
 ///
 /// [`render_all`](AttachmentStore::render_all) sorts by this rank with
 /// a stable sort, so pins made earlier keep their lead within a kind.
 fn kind_precedence(kind: AttachmentKind) -> u8 {
     match kind {
         AttachmentKind::Memory => 0,
-        AttachmentKind::File => 1,
-        AttachmentKind::Todo => 2,
+        AttachmentKind::Document => 1,
+        AttachmentKind::File => 2,
+        AttachmentKind::Todo => 3,
     }
 }
 
@@ -100,13 +124,19 @@ fn kind_precedence(kind: AttachmentKind) -> u8 {
 ///   place, which is the update path for a mutable attachment such as
 ///   the todo list.
 /// - [`render`](Attachment::render) must return a
-///   [`Text`](crate::message::MessagePart::Text) part. The
-///   consolidated ride packs every part into one all-text user message
-///   ahead of the prompt — the exact shape the request builder's
-///   adjacent-user-text coalescing folds for providers that document
-///   alternating roles — so a non-text part would ship as a separate
-///   adjacent user message instead.
-/// - Implementations must not mutate during `render` (it takes `&self`).
+///   [`Text`](crate::message::MessagePart::Text) part — or, for a
+///   [`DocumentAttachment`], a
+///   [`Document`](crate::message::MessagePart::Document) part. The
+///   consolidated ride packs every part into one user message ahead of
+///   the prompt; a text-only ride is the exact shape the request
+///   builder's adjacent-user-text coalescing folds for providers that
+///   document alternating roles, while a ride carrying a document is no
+///   longer all-text and stays its own message beside the prompt — the
+///   request builder does not coalesce it.
+/// - [`render`](Attachment::render) must return the same part for the
+///   same state and change nothing an outside reader can see; it takes
+///   `&self`, so the only state it may touch is interior — a
+///   `OnceLock` memoizing a pure encoding, say — never the fields.
 pub trait Attachment: Send + Sync {
     /// Stable unique identifier for deduplication in the store.
     ///
@@ -225,6 +255,249 @@ fn truncated_contents(contents: &str) -> String {
         &contents[..contents.floor_char_boundary(FILE_CONTENTS_LIMIT_BYTES)],
         contents.len()
     )
+}
+
+/// A document's bytes pinned into context as a
+/// [`Document`](MessagePart::Document) part, for a model that reads
+/// documents.
+///
+/// The bytes ride every request as standard base64 under the document's
+/// title, for a model that reads documents rather than a text rendering
+/// of them. No client in this crate carries a document part: a pinned
+/// document that passes the engine's modality check is refused at the
+/// wire with a configuration error naming the wire, and the text path,
+/// `loopctl::loaders`, is the one that reaches a model. Pinned through
+/// [`new`](Self::new), which enforces a byte cap so a host cannot pin a
+/// file the wire would reject turn after turn, or through
+/// [`from_bytes`](Self::from_bytes) under the `pdf` feature, which also
+/// checks that the bytes are a readable, unlocked PDF first. The
+/// rendered form is computed once and reused, so the ride stays
+/// byte-stable for provider-side prompt caching.
+///
+/// # Example
+///
+/// ```
+/// use loopctl::attachment::{Attachment, AttachmentKind, DocumentAttachment, MAX_DOCUMENT_BYTES};
+///
+/// let document = DocumentAttachment::new("docs/report.pdf", b"%PDF-1.5".to_vec(), MAX_DOCUMENT_BYTES)
+///     .expect("within the cap");
+/// assert_eq!(document.kind(), AttachmentKind::Document);
+/// assert_eq!(document.title, "report.pdf");
+/// ```
+#[derive(Debug, Clone)]
+pub struct DocumentAttachment {
+    /// The path the host named the bytes by; need not exist on disk.
+    ///
+    /// Names the attachment's [`id`](Attachment::id) and, in an error
+    /// from the constructors, the file that was refused.
+    pub path: String,
+
+    /// The document's bytes, verbatim, behind [`bytes`](Self::bytes).
+    ///
+    /// Private because the rendered base64 is cached on first render: a
+    /// host able to swap the bytes afterwards would keep rendering the
+    /// old ones. To pin different bytes, construct a new attachment — the
+    /// store replaces it in place under the same
+    /// [`id`](Attachment::id). Shared rather than copied on clone.
+    bytes: Arc<[u8]>,
+
+    /// The title the rendered part carries: the path's file name.
+    ///
+    /// What a document-reading model is told the document is called:
+    /// the part after the last `/` or `\`, read the same way on every
+    /// platform since a host may name a document by a path written
+    /// elsewhere; the whole path when it has no separator.
+    pub title: String,
+
+    /// The rendered base64 of [`bytes`](Self::bytes), encoded on first
+    /// render.
+    ///
+    /// Held beside the raw bytes so the ride is encoded once rather than
+    /// at every turn; the encoding is a pure function of the bytes, so
+    /// the cached value never disagrees with them.
+    data: OnceLock<String>,
+}
+
+impl DocumentAttachment {
+    /// Pin `bytes` as a document named by `path`, under a byte cap.
+    ///
+    /// The cap is the host's: [`MAX_DOCUMENT_BYTES`] unless it names a
+    /// tighter or looser one. A document at or under the cap is pinned
+    /// whether or not it is a readable PDF — this constructor is
+    /// feature-less; [`from_bytes`](Self::from_bytes) under the `pdf`
+    /// feature is the one that reads the bytes first.
+    ///
+    /// # Errors
+    ///
+    /// [`LoopError::InvalidInput`] naming the path, the byte count, and
+    /// the cap when `bytes` is over `max_bytes`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use loopctl::attachment::{DocumentAttachment, MAX_DOCUMENT_BYTES};
+    ///
+    /// let document = DocumentAttachment::new("spec.pdf", b"%PDF-1.5".to_vec(), MAX_DOCUMENT_BYTES)
+    ///     .expect("within the cap");
+    /// assert_eq!(document.title, "spec.pdf");
+    /// assert!(DocumentAttachment::new("big.pdf", vec![0; 9], 8).is_err(), "over the cap");
+    /// ```
+    pub fn new(
+        path: impl Into<String>,
+        bytes: Vec<u8>,
+        max_bytes: usize,
+    ) -> Result<Self, LoopError> {
+        let path = path.into();
+        require_within_cap(&path, bytes.len(), max_bytes)?;
+        let title = path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(path.as_str())
+            .to_string();
+        Ok(Self {
+            path,
+            bytes: Arc::from(bytes),
+            title,
+            data: OnceLock::new(),
+        })
+    }
+
+    /// Pin `bytes` as a document after reading them as a PDF.
+    ///
+    /// The same cap as [`new`](Self::new), checked first, and then the
+    /// bytes go through `PdfLoader`: a file that is not a readable,
+    /// unlocked PDF with at most a hundred pages is refused by name, so
+    /// a pinned document is one a document-reading model can open.
+    ///
+    /// # Errors
+    ///
+    /// [`LoopError::InvalidInput`] naming the path and the fault: over
+    /// the cap, not a readable PDF, locked behind a password, or
+    /// without a page.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use loopctl::attachment::{DocumentAttachment, MAX_DOCUMENT_BYTES};
+    ///
+    /// let error = DocumentAttachment::from_bytes("notes.pdf", b"not a pdf".to_vec(), MAX_DOCUMENT_BYTES)
+    ///     .expect_err("read first, pin second");
+    /// assert!(error.to_string().contains("not a readable PDF"));
+    /// ```
+    #[cfg(feature = "pdf")]
+    pub fn from_bytes(
+        path: impl Into<String>,
+        bytes: Vec<u8>,
+        max_bytes: usize,
+    ) -> Result<Self, LoopError> {
+        let path = path.into();
+        require_within_cap(&path, bytes.len(), max_bytes)?;
+        let document = Self::new(path, bytes.clone(), max_bytes)?;
+        crate::loaders::Loader::load(
+            &crate::loaders::pdf::PdfLoader::default(),
+            bytes,
+            &document.path,
+        )?;
+        Ok(document)
+    }
+
+    /// The pinned bytes, verbatim.
+    ///
+    /// Read-only: the rendered base64 is cached, so the bytes a host
+    /// reads here are exactly the ones every render encodes. Shared
+    /// across clones, so the read copies nothing.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use loopctl::attachment::DocumentAttachment;
+    ///
+    /// let document = DocumentAttachment::new("spec.pdf", b"%PDF-1.5".to_vec(), 100)
+    ///     .expect("within the cap");
+    /// assert_eq!(document.bytes(), b"%PDF-1.5");
+    /// ```
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The rendered base64 of the bytes, encoded on first use.
+    ///
+    /// Every render reads the same cached string, which is what keeps a
+    /// pinned document's part byte-stable across turns.
+    fn data(&self) -> &str {
+        self.data.get_or_init(|| standard_base64(&self.bytes))
+    }
+}
+
+/// Refuse a byte count over the cap, naming the path it belongs to.
+///
+/// Spelled once so every constructor checks the cap before it copies
+/// the bytes: an over-cap file is refused on its length alone, never
+/// after an allocation sized to it.
+///
+/// # Errors
+///
+/// [`LoopError::InvalidInput`] naming the path, the byte count, and the
+/// cap when `len` is over `max_bytes`.
+fn require_within_cap(path: &str, len: usize, max_bytes: usize) -> Result<(), LoopError> {
+    if len > max_bytes {
+        return Err(LoopError::InvalidInput(format!(
+            "{path}: {len} bytes, over the document cap of {max_bytes} bytes"
+        )));
+    }
+    Ok(())
+}
+
+impl Attachment for DocumentAttachment {
+    fn id(&self) -> String {
+        format!("document:{}", self.path)
+    }
+
+    fn kind(&self) -> AttachmentKind {
+        AttachmentKind::Document
+    }
+
+    fn render(&self) -> MessagePart {
+        MessagePart::Document {
+            source: DocumentSource {
+                data: self.data().to_string(),
+            },
+            media_type: DocumentMediaType::Pdf,
+            title: Some(self.title.clone()),
+        }
+    }
+}
+
+/// `bytes` in standard base64 with padding, as the `base64` crate's
+/// standard engine spells it.
+///
+/// Spelled here so a document attachment renders without the `base64`
+/// crate, which is optional: the pin is feature-less, and only the
+/// loader that validates one needs the dependency. Pinned against the
+/// crate's own encoding under the `pdf` feature.
+fn standard_base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
+    for chunk in bytes.chunks(3) {
+        let [b0, b1, b2] = [chunk.first(), chunk.get(1), chunk.get(2)]
+            .map(|byte| byte.map_or(0, |byte| u32::from(*byte)));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        let digits = [
+            ALPHABET.get((triple >> 18) as usize),
+            ALPHABET.get(((triple >> 12) & 0x3f) as usize),
+            ALPHABET.get(((triple >> 6) & 0x3f) as usize),
+            ALPHABET.get((triple & 0x3f) as usize),
+        ];
+        for (index, digit) in digits.into_iter().enumerate() {
+            let carried = index < chunk.len().saturating_add(1);
+            match digit {
+                Some(letter) if carried => out.push(char::from(*letter)),
+                _ => out.push('='),
+            }
+        }
+    }
+    out
 }
 
 /// A memory-derived fact that must remain visible across compaction.
@@ -445,7 +718,8 @@ impl AttachmentStore {
     /// kind first.
     ///
     /// Ordering is kind precedence — [`Memory`](AttachmentKind::Memory),
-    /// then [`File`](AttachmentKind::File), then
+    /// then [`Document`](AttachmentKind::Document), then
+    /// [`File`](AttachmentKind::File), then
     /// [`Todo`](AttachmentKind::Todo) — with insertion order preserved
     /// within a kind, so the pinned context the model reads first is
     /// the least volatile.
@@ -493,6 +767,7 @@ impl AttachmentStore {
     pub fn record_pinned_telemetry(&self) {
         for (kind, kind_label) in [
             (AttachmentKind::Memory, "memory"),
+            (AttachmentKind::Document, "document"),
             (AttachmentKind::File, "file"),
             (AttachmentKind::Todo, "todo"),
         ] {
@@ -720,6 +995,13 @@ mod tests {
             "todo:session",
             "one live todo list per session"
         );
+        assert_eq!(
+            DocumentAttachment::new("spec.pdf", Vec::new(), 1)
+                .expect("within the cap")
+                .id(),
+            "document:spec.pdf",
+            "the document id names its path"
+        );
         assert_ne!(
             FileAttachment::path_only("a.rs").id(),
             FileAttachment::path_only("b.rs").id(),
@@ -808,7 +1090,7 @@ mod tests {
     }
 
     #[test]
-    fn every_builtin_renders_a_text_part() {
+    fn every_text_builtin_renders_a_text_part() {
         let parts = [
             FileAttachment::path_only("contract.rs").render(),
             MemoryAttachment::new("contract", "keep").render(),
@@ -818,8 +1100,261 @@ mod tests {
             parts
                 .iter()
                 .all(|part| matches!(part, MessagePart::Text { .. })),
-            "the consolidated ride is one all-text user message — the render contract"
+            "every text kind renders text; a document part comes from a document attachment alone"
         );
+    }
+
+    #[test]
+    fn test_document_attachment_renders_a_document_part_with_title() {
+        let document = DocumentAttachment::new("docs/report.pdf", b"%PDF-1.5".to_vec(), 1024)
+            .expect("within the cap");
+        assert_eq!(
+            document.title, "report.pdf",
+            "the title is the path's file name"
+        );
+        match document.render() {
+            MessagePart::Document {
+                source,
+                media_type,
+                title,
+            } => {
+                assert_eq!(media_type, DocumentMediaType::Pdf);
+                assert_eq!(title.as_deref(), Some("report.pdf"));
+                assert_eq!(source.data, "JVBERi0xLjU=", "standard base64 of the bytes");
+            }
+            other => panic!("a document attachment renders a document part, got {other:?}"),
+        }
+        assert_eq!(
+            document.bytes(),
+            b"%PDF-1.5",
+            "the accessor hands back what was pinned"
+        );
+        let twin = DocumentAttachment::new("docs/report.pdf", b"%PDF-1.5".to_vec(), 1024)
+            .expect("within the cap");
+        assert_eq!(
+            serde_json::to_string(&document.render()).expect("serializes"),
+            serde_json::to_string(&twin.render()).expect("serializes"),
+            "two constructions of one state render the same part — the prefix-cache invariant"
+        );
+        assert_eq!(
+            DocumentAttachment::new("C:\\specs\\plan.pdf", Vec::new(), 10)
+                .expect("within the cap")
+                .title,
+            "plan.pdf",
+            "a Windows path yields its file name too"
+        );
+        assert_eq!(
+            DocumentAttachment::new("no-extension", Vec::new(), 10)
+                .expect("within the cap")
+                .title,
+            "no-extension",
+            "a path without a separator is its own title"
+        );
+        for path in ["specs/", ""] {
+            assert_eq!(
+                DocumentAttachment::new(path, Vec::new(), 10)
+                    .expect("within the cap")
+                    .title,
+                "",
+                "{path:?}: nothing follows the last separator, so the title is empty"
+            );
+        }
+    }
+
+    #[test]
+    fn test_document_attachment_refuses_bytes_over_the_cap() {
+        let error = DocumentAttachment::new("big.pdf", vec![0; 5], 4).expect_err("over the cap");
+        let text = error.to_string();
+        assert!(
+            matches!(error, LoopError::InvalidInput(_)),
+            "typed: {error}"
+        );
+        assert!(text.contains("big.pdf"), "names the path: {text}");
+        assert!(
+            text.contains("5 bytes, over the document cap of 4 bytes"),
+            "names the count and the cap: {text}"
+        );
+        assert!(
+            DocumentAttachment::new("exact.pdf", vec![0; 4], 4).is_ok(),
+            "a document exactly at the cap is within it"
+        );
+        assert_eq!(MAX_DOCUMENT_BYTES, 20 * 1024 * 1024, "twenty MiB");
+        assert!(
+            DocumentAttachment::new(
+                "big.pdf",
+                vec![0; MAX_DOCUMENT_BYTES],
+                MAX_DOCUMENT_BYTES - 1
+            )
+            .is_err(),
+            "the default cap is enforced like any other"
+        );
+    }
+
+    #[test]
+    fn test_document_kind_orders_stably() {
+        let mut store = AttachmentStore::new();
+        store.insert(Arc::new(TodoAttachment::new(Vec::new())));
+        store.insert(Arc::new(FileAttachment::path_only("b.rs")));
+        store.insert(Arc::new(
+            DocumentAttachment::new("spec.pdf", b"%PDF".to_vec(), 100).expect("within the cap"),
+        ));
+        store.insert(Arc::new(MemoryAttachment::new("fact", "keep")));
+        store.insert(Arc::new(FileAttachment::path_only("a.rs")));
+        let parts = store.render_all();
+        let shapes = parts
+            .iter()
+            .map(|part| match part {
+                MessagePart::Text { text } => text.lines().next().unwrap_or_default().to_string(),
+                MessagePart::Document { title, .. } => {
+                    format!("[document {}]", title.as_deref().unwrap_or(""))
+                }
+                other => format!("{other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shapes,
+            vec![
+                "[Pinned memory: fact]",
+                "[document spec.pdf]",
+                "[Attached file: b.rs]",
+                "[Attached file: a.rs]",
+                "[Todo list]",
+            ],
+            "memory leads, the document follows, files trail in pin order, the todo list last"
+        );
+        let message = store
+            .consolidated_message()
+            .expect("a pinned set builds a message");
+        assert_eq!(
+            message.role,
+            Role::User,
+            "one user message carries every part"
+        );
+        assert_eq!(message.parts.len(), 5);
+        assert_eq!(document_at(&message.parts, 1), "spec.pdf");
+        assert_eq!(
+            kind_precedence(AttachmentKind::Document),
+            1,
+            "documents sit between memories and files"
+        );
+    }
+
+    fn document_at(parts: &[MessagePart], index: usize) -> String {
+        match parts.get(index) {
+            Some(MessagePart::Document { title, .. }) => title.clone().unwrap_or_default(),
+            other => panic!("expected a document part at {index}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_document_id_names_its_path() {
+        assert_eq!(
+            DocumentAttachment::new("docs/spec.pdf", Vec::new(), 1)
+                .expect("within the cap")
+                .id(),
+            "document:docs/spec.pdf",
+            "the kind colon slug convention"
+        );
+    }
+
+    #[test]
+    fn standard_base64_matches_the_rfc_4648_vectors() {
+        for (bytes, expected) in [
+            (&b""[..], ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(standard_base64(bytes), expected, "{bytes:?}");
+        }
+        assert_eq!(
+            standard_base64(&[0xFF, 0xFF, 0xFF]),
+            "////",
+            "the full alphabet is reached"
+        );
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn standard_base64_agrees_with_the_crate_under_every_length_class() {
+        use base64::Engine as _;
+        let bytes: Vec<u8> = (0..=255u8).cycle().take(1_000).collect();
+        for len in 0..=bytes.len() {
+            let slice = &bytes[..len];
+            assert_eq!(
+                standard_base64(slice),
+                base64::engine::general_purpose::STANDARD.encode(slice),
+                "{len} bytes"
+            );
+        }
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn test_from_bytes_pins_a_readable_pdf_and_refuses_the_rest() {
+        use base64::Engine as _;
+
+        let pdf = one_page_pdf();
+        let document = DocumentAttachment::from_bytes("specs/one.pdf", pdf.clone(), pdf.len())
+            .expect("a readable one-page PDF within the cap");
+        assert_eq!(document.title, "one.pdf");
+        assert_eq!(
+            document.bytes(),
+            pdf.as_slice(),
+            "the accessor reads the pinned bytes back"
+        );
+        match document.render() {
+            MessagePart::Document { source, .. } => assert_eq!(
+                base64::engine::general_purpose::STANDARD
+                    .decode(source.data)
+                    .expect("decodes"),
+                pdf,
+                "the rendered bytes round-trip through the crate's engine"
+            ),
+            other => panic!("expected a document part, got {other:?}"),
+        }
+
+        let error =
+            DocumentAttachment::from_bytes("specs/broken.pdf", b"not a pdf".to_vec(), 1_000)
+                .expect_err("bytes that are not a PDF are refused before they are pinned");
+        assert!(
+            error
+                .to_string()
+                .contains("specs/broken.pdf: not a readable PDF"),
+            "{error}"
+        );
+        let error = DocumentAttachment::from_bytes("specs/over.pdf", vec![0; 6], 5)
+            .expect_err("the cap is checked before the read");
+        assert!(
+            error
+                .to_string()
+                .contains("over the document cap of 5 bytes"),
+            "{error}"
+        );
+    }
+
+    #[cfg(feature = "pdf")]
+    fn one_page_pdf() -> Vec<u8> {
+        use lopdf::{Document, Object, dictionary};
+        let mut doc = Document::with_version("1.5");
+        let tree_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! { "Type" => "Page", "Parent" => tree_id });
+        doc.objects.insert(
+            tree_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree_id });
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("the fixture saves");
+        bytes
     }
 
     #[test]

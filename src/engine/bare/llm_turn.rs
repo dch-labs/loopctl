@@ -490,7 +490,8 @@ impl<C: ApiClient> BareLoop<C> {
         let request = self.build_turn_request(messages, tools);
         let budget = RequestBudget::after_lookup(lookup, self.turn_timeout());
         if budget.exhausted() {
-            return Err(self.record_turn_failure(turn, budget.expired(), &served));
+            let error = budget.expired_unless_cancelled(&self.cancelled);
+            return Err(self.record_turn_failure(turn, error, &served));
         }
         let cancel = std::sync::Arc::clone(&self.cancelled);
         let client = &self.client;
@@ -596,7 +597,7 @@ impl<C: ApiClient> BareLoop<C> {
         let mut stream = handler.stream_turn(&*self.client, &request, options, &self.cancelled);
         let budget = RequestBudget::after_lookup(lookup, self.turn_timeout());
         if budget.exhausted() {
-            return Err(budget.expired());
+            return Err(budget.expired_unless_cancelled(&self.cancelled));
         }
         let deadline = budget.deadline();
 
@@ -1115,6 +1116,25 @@ impl RequestBudget {
     /// never started — it could only fail.
     pub(super) fn exhausted(self) -> bool {
         self.lookup_started.is_some() && !self.is_untimed() && self.remaining().is_zero()
+    }
+
+    /// The failure of an exhausted turn: the cancellation when the run
+    /// was cancelled as its budget ran out, the timeout otherwise.
+    ///
+    /// The exhaustion guards run before any cancellation-first race, so
+    /// they read the signal themselves — a turn cancelled in the window
+    /// between the lookup and the request reports the cancellation and
+    /// takes the booking bypass, exactly as a cancelled request would,
+    /// while an exhausted turn nobody cancelled keeps the timeout.
+    pub(super) fn expired_unless_cancelled(
+        self,
+        cancel: &crate::cancel::CancelSignal,
+    ) -> LoopError {
+        if cancel.is_cancelled() {
+            LoopError::Cancelled
+        } else {
+            self.expired()
+        }
     }
 
     /// The instant the request must finish by, or `None` when no

@@ -21111,3 +21111,36 @@ async fn a_request_budget_is_anchored_where_the_lookup_began() {
     );
     assert_eq!(untimed.remaining(), std::time::Duration::MAX);
 }
+
+#[cfg(feature = "streaming")]
+#[test]
+fn an_exhausted_budget_reports_the_cancellation_when_the_run_was_cancelled() {
+    use super::llm_turn::RequestBudget;
+    use crate::cancel::CancelSignal;
+
+    let started = tokio::time::Instant::now();
+    let budget = RequestBudget::after_lookup(Some(started), std::time::Duration::ZERO);
+    assert!(
+        budget.exhausted(),
+        "a zero budget is spent the moment the lookup begins"
+    );
+
+    let live = CancelSignal::new();
+    match budget.expired_unless_cancelled(&live) {
+        LoopError::Api(message) => assert!(
+            message.contains("request timed out"),
+            "an exhausted turn nobody cancelled keeps the timeout: {message}"
+        ),
+        other => panic!("expected the timeout, got {other:?}"),
+    }
+
+    let cancelled = CancelSignal::new();
+    cancelled.cancel();
+    assert!(
+        matches!(
+            budget.expired_unless_cancelled(&cancelled),
+            LoopError::Cancelled
+        ),
+        "a run cancelled as its budget ran out reports the cancellation, which the booking bypass takes"
+    );
+}

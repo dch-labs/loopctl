@@ -306,16 +306,17 @@ The step in flight finishes before the pause lands; a model call in progress is 
 cancellation cuts it — its partial deltas are never committed — and the machine parks with the
 step the pause pre-empted (`MachineState::Paused`). `checkpoint()` hands back everything a fresh
 construction would zero — the machine and its history, the run record, the usage anchor and
-estimate calibration, the budget gate's tallies, steering not yet drained — and is `None` while a run is
-in flight or after the run ended. `resume` un-parks the machine to that step and restores all of
-it; the run you start on the resumed loop is a new run over the committed history, so the model's
-first resumed call sees what the pre-empted one would have, plus the new input — and tool calls the
-pause left owed are dispatched and answered before that input is taken. The checkpoint carries the
-gate's tallies, never the gate or its policy: attach a gate again with `with_budget_gate(..)` before
-the first `run()`, and the tallies are counted into it the moment it is attached — without one the
-resumed run is unbudgeted. The loop takes configuration until that first run. A default
-managers bundle gets the default profile (the goal reminder and middleware), one you configured
-keeps its shape. Hooks see `RunEndReason::Paused` and observers get `RunEndContext::paused_at`;
+estimate calibration, the budget gate's tallies, steering not yet drained — and is `None` while a
+run is in flight, once the machine has reached a terminal state, or before the first run. `resume`
+un-parks the machine to that step and restores all of it; the run you start on the resumed loop is
+a new run over the committed history, so the model's first resumed call sees what the pre-empted
+one would have, plus the new input — and tool calls the pause left owed are dispatched and answered
+before that input is taken. The checkpoint carries the gate's tallies, never the gate or its
+policy: attach a gate again with `with_budget_gate(..)` before the first `run()`, and the tallies
+are counted into it the moment it is attached — without one the resumed run is unbudgeted. The
+wall-clock line is the exception: measured from each run's own start, it begins afresh. The loop
+takes configuration until that first run. A default managers bundle gets the default profile (the
+goal reminder and middleware), one you configured keeps its shape. Hooks see `RunEndReason::Paused` and observers get `RunEndContext::paused_at`;
 a paused run is not offered a follow-up turn, and `run()` on a parked loop is refused
 (`LoopError::InvalidInput`) — resume it from a checkpoint.
 

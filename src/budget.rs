@@ -325,7 +325,10 @@ pub struct BudgetWarn {
 /// and turns ended — with the one refusal latch the `usd` line can raise,
 /// read by [`BudgetGate::tallies`] and put back by
 /// [`BudgetGate::restore_tallies`], so a run resumed from a checkpoint is
-/// budgeted, and refused, where the paused one left off.
+/// budgeted, and refused, where the paused one left off. Time is not
+/// carried: the wall-clock line is measured from each run's own `begin`
+/// instant ([`BudgetLimits::duration`](BudgetLimits::duration)), so a
+/// resumed run starts that line afresh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct BudgetTallies {
     /// Input plus output tokens the gate has counted.

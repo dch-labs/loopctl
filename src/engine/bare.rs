@@ -319,6 +319,16 @@ pub struct BareLoop<C: ApiClient> {
     /// it on.
     deferred_steering: Vec<Message>,
 
+    /// Whether this loop was resumed from a checkpoint and has not yet
+    /// attempted what the pause left.
+    ///
+    /// Set by [`resume`](Self::resume) for every checkpoint it accepts,
+    /// whatever the run record carries, and cleared once the first run has
+    /// attempted the restored step — so the configuration guard and the
+    /// settle read one fact instead of inferring it from the machine or the
+    /// run. A run abandoned before that point leaves it set.
+    resumed_from_checkpoint: bool,
+
     /// Whether a constructor is wiring the default profile right now.
     ///
     /// The setters run then over a machine that may be past `Start`, and
@@ -1432,6 +1442,7 @@ impl<C: ApiClient> BareLoop<C> {
             pause: Arc::new(crate::cancel::PauseSignal::new()),
             deferred_tallies: None,
             deferred_steering: Vec::new(),
+            resumed_from_checkpoint: false,
             constructing: false,
             paused_mid_turn: std::sync::atomic::AtomicBool::new(false),
             steering: Arc::new(Steering::new()),
@@ -2048,6 +2059,7 @@ impl<C: ApiClient> BareLoop<C> {
             pause: Arc::new(crate::cancel::PauseSignal::new()),
             deferred_tallies: None,
             deferred_steering: Vec::new(),
+            resumed_from_checkpoint: false,
             constructing: false,
             paused_mid_turn: std::sync::atomic::AtomicBool::new(false),
             steering: Arc::new(Steering::new()),
@@ -2184,6 +2196,7 @@ impl<C: ApiClient> BareLoop<C> {
             pause: Arc::new(crate::cancel::PauseSignal::new()),
             deferred_tallies: None,
             deferred_steering: Vec::new(),
+            resumed_from_checkpoint: false,
             constructing: false,
             paused_mid_turn: std::sync::atomic::AtomicBool::new(false),
             steering: Arc::new(Steering::new()),
@@ -2517,9 +2530,10 @@ impl<C: ApiClient> BareLoop<C> {
     /// to resume it later with [`resume`](Self::resume).
     ///
     /// `None` while a run is in flight — the machine is mid-step, and a
-    /// checkpoint of a half-finished step would resume into it — and
-    /// `None` once the run has terminated, since there is nothing left to
-    /// resume. Otherwise it carries the machine (parked, after
+    /// checkpoint of a half-finished step would resume into it — `None`
+    /// once the machine has reached a terminal state, since there is
+    /// nothing left to resume, and `None` before the first run, which has
+    /// no run record to carry. Otherwise it carries the machine (parked, after
     /// [`pause`](Self::pause), with the step the pause pre-empted), the
     /// run record, the session id, the usage anchor and estimate
     /// calibration, the budget gate's tallies, and steering not yet
@@ -2612,7 +2626,9 @@ impl<C: ApiClient> BareLoop<C> {
     /// sent), the estimate calibration, the budget gate's tallies —
     /// counted into a gate whenever one is attached, and again after the
     /// first run's `begin` resets it, so the resumed run is budgeted from
-    /// where the paused one left off — and any steering the paused run had
+    /// where the paused one left off on every line but the wall-clock, which
+    /// is measured from each run's own `begin` and starts afresh — and any
+    /// steering the paused run had
     /// not drained, delivered through the first resumed turn's boundary so
     /// it rides that request exactly once. The pause signal is fresh, so
     /// no pause is pending. A default managers bundle gets the default
@@ -2709,6 +2725,7 @@ impl<C: ApiClient> BareLoop<C> {
         agent.deferred_tallies = checkpoint.budget_tallies;
         agent.apply_deferred_tallies();
         agent.deferred_steering = checkpoint.steering_leftovers;
+        agent.resumed_from_checkpoint = true;
         Ok(agent)
     }
 
@@ -2794,14 +2811,12 @@ impl<C: ApiClient> BareLoop<C> {
     ///
     /// The phase between [`resume`](Self::resume) and the first
     /// [`run()`](crate::engine::core::Loop::run): the machine stands on the
-    /// step the pause pre-empted, and the session's current run is still
-    /// the paused one. Read off that run record, so it needs no flag of
-    /// its own — the first run pushes a record of its own and the phase
-    /// is over, however that run ends.
+    /// step the pause pre-empted. Recorded by `resume` itself — every
+    /// checkpoint it accepts is resumed, whatever its run record carries —
+    /// and cleared once the first run has attempted the restored step,
+    /// however that attempt ends.
     fn resumed_before_first_run(&self) -> bool {
-        self.session
-            .current_run()
-            .is_some_and(|run| run.paused_at.is_some())
+        self.resumed_from_checkpoint
     }
 
     /// Begin a model switch operation.
@@ -3655,22 +3670,15 @@ impl<C: ApiClient> BareLoop<C> {
         let mut tool_calls: Vec<ToolCall> = Vec::with_capacity(calls.len());
         let mut slots: Vec<Option<MessagePart>> = vec![None; calls.len()];
         let mut dispatch_calls: Vec<ToolCall> = Vec::new();
-        let usage = self
-            .session
-            .current_run()
-            .and_then(|r| r.turns.iter().rev().find(|t| t.index == turn))
-            .map_or_else(TurnUsage::zeros, |t| TurnUsage {
-                input_tokens: t.input_tokens,
-                output_tokens: t.output_tokens,
-                cached_input_tokens: t.cached_input_tokens,
-                cache_write_tokens: t.cache_write_tokens,
-                reasoning_tokens: t.reasoning_tokens,
-            });
-        let turn_stop = self
-            .session
-            .current_run()
-            .and_then(|r| r.turns.iter().rev().find(|t| t.index == turn))
-            .map_or(StreamStopReason::EndTurn, |t| t.stop_reason);
+        let served = self.served_turn(turn);
+        let usage = served.map_or_else(TurnUsage::zeros, |t| TurnUsage {
+            input_tokens: t.input_tokens,
+            output_tokens: t.output_tokens,
+            cached_input_tokens: t.cached_input_tokens,
+            cache_write_tokens: t.cache_write_tokens,
+            reasoning_tokens: t.reasoning_tokens,
+        });
+        let turn_stop = served.map_or(StreamStopReason::EndTurn, |t| t.stop_reason);
         let accounting = TurnAccounting {
             start: turn_start,
             input_tokens: usage.input_tokens,
@@ -3749,6 +3757,21 @@ impl<C: ApiClient> BareLoop<C> {
             history: Arc::new(self.machine.full_history()),
         });
         Ok(())
+    }
+
+    /// The record of turn `turn` as the run that served it left it.
+    ///
+    /// Searched newest run first: an ordinary run finds its own turn, and a
+    /// loop resumed from a checkpoint finds the turn in the paused run's
+    /// record — the run that asked for the tools being settled — since the
+    /// new run has served none yet. Its figures and stop reason are what
+    /// the settled turn's completion reports.
+    fn served_turn(&self, turn: usize) -> Option<&crate::engine::core::Turn> {
+        self.session
+            .runs
+            .iter()
+            .rev()
+            .find_map(|run| run.turns.iter().rev().find(|t| t.index == turn))
     }
 
     /// Store the deferral figure for a threshold pass that errored.
@@ -3981,10 +4004,14 @@ impl<C: ApiClient> crate::engine::core::Loop for BareLoop<C> {
                 }
                 self.steering.open_run();
                 let _slot_guard = steering::SteeringCloseGuard::new(Arc::clone(&self.steering));
-                if resumed && let Err(e) = self.settle_restored_tool_step().await {
-                    self.set_error_state(&e);
-                    self.finalize(Some(&e)).await?;
-                    return Err(e);
+                if resumed {
+                    let settled = self.settle_restored_tool_step().await;
+                    self.resumed_from_checkpoint = false;
+                    if let Err(e) = settled {
+                        self.set_error_state(&e);
+                        self.finalize(Some(&e)).await?;
+                        return Err(e);
+                    }
                 }
                 self.machine.accept_input(input);
                 crate::error::recover_guard(self.first_calls.lock()).begin_run();

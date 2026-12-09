@@ -22343,10 +22343,34 @@ impl Tool for CountingEchoTool {
     }
 }
 
+/// Records each turn-end's index, token figures and stop reason.
+#[cfg(feature = "testing")]
+struct TurnEndRecorder {
+    /// One entry per turn-end, in order.
+    seen: Mutex<Vec<(usize, u64, u64, crate::stream::StreamStopReason)>>,
+}
+
+#[cfg(feature = "testing")]
+impl LoopObserver for TurnEndRecorder {
+    fn name(&self) -> &'static str {
+        "turn-end-recorder"
+    }
+
+    fn on_turn_end(&self, ctx: &crate::observer::TurnEndContext) {
+        crate::error::recover_guard(self.seen.lock()).push((
+            ctx.turn,
+            ctx.input_tokens,
+            ctx.output_tokens,
+            ctx.stop_reason,
+        ));
+    }
+}
+
 /// A checkpoint of a run paused between a tool-call response and its
 /// dispatch — the state a pause lands in when it arrives in that window:
 /// the `echo` call owed, the assistant's request committed the way the
-/// paused run's finalize commits it, and `steering` still undrained.
+/// paused run's finalize commits it, the paused run's record of the turn as
+/// the served turn left it, and `steering` still undrained.
 #[cfg(feature = "testing")]
 fn checkpoint_paused_before_the_tool_phase(
     steering: Vec<Message>,
@@ -22384,6 +22408,23 @@ fn checkpoint_paused_before_the_tool_phase(
         session_id: uuid::Uuid::new_v4(),
         run: Run {
             paused_at: Some(1),
+            turns: vec![crate::engine::core::Turn {
+                index: 0,
+                input: "work, then stop cleanly".to_string(),
+                output: String::new(),
+                tool_calls: vec![crate::engine::core::ToolCall {
+                    id: "call-1".to_string(),
+                    tool: "echo".to_string(),
+                    input: json!({}),
+                }],
+                input_tokens: 5,
+                output_tokens: 5,
+                cached_input_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                stop_reason: crate::stream::StreamStopReason::ToolCall,
+                transport_fallback: false,
+            }],
             ..Run::new("work, then stop cleanly", &RunConfig::default())
         },
         budget_tallies: None,
@@ -22599,12 +22640,15 @@ async fn test_a_resumed_run_settles_the_tool_calls_a_pause_left_owed() {
         steering: None,
         words: "never offered",
     });
+    let recorder = Arc::new(TurnEndRecorder {
+        seen: Mutex::new(Vec::new()),
+    });
     let mut resumed = BareLoop::resume(
         checkpoint,
         make_config(),
         Arc::new(client),
         tools,
-        LoopManagers::new(),
+        LoopManagers::new().with_observer(Arc::clone(&recorder) as _),
     )
     .expect("resumes");
     resumed
@@ -22615,6 +22659,15 @@ async fn test_a_resumed_run_settles_the_tool_calls_a_pause_left_owed() {
         calls.load(Ordering::SeqCst),
         1,
         "the resumed run dispatched the owed call exactly once"
+    );
+    let settled = crate::error::recover_guard(recorder.seen.lock())
+        .first()
+        .copied()
+        .expect("the settled turn reported its completion");
+    assert_eq!(
+        settled,
+        (0, 5, 5, crate::stream::StreamStopReason::ToolCall),
+        "read from the paused run's record of the turn, not from the new run's"
     );
 
     let messages = first_request_of(&resumed);
@@ -22694,5 +22747,44 @@ async fn test_checkpoint_steering_is_delivered_ahead_of_steering_offered_after_t
     assert!(
         carried_at < fresh_at,
         "the guidance the paused run never heard reaches the model first: {transcript}"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_every_accepted_checkpoint_is_resumed_whatever_its_run_record_carries() {
+    use crate::testing::{MockApiClient, MockResponse};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut checkpoint = checkpoint_paused_before_the_tool_phase(Vec::new());
+    checkpoint.run.paused_at = None;
+    let client = MockApiClient::new("test-model").with_responses(vec![MockResponse {
+        text: "resumed answer".to_string(),
+        tool_call: None,
+        stop_reason: "end_turn".to_string(),
+    }]);
+    let tools = ToolRegistry::new();
+    tools.register(CountingEchoTool {
+        calls: Arc::clone(&calls),
+        steering: None,
+        words: "never offered",
+    });
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(client),
+        tools,
+        LoopManagers::new(),
+    )
+    .expect("resumes");
+    resumed.set_turn_mode(TurnMode::NonStreaming);
+    resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect("the resumed run completes");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "every checkpoint resume accepts is resumed: configured before the first run, its owed step settled"
     );
 }

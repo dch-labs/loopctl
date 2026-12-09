@@ -313,7 +313,10 @@ pub struct BareLoop<C: ApiClient> {
     /// Held here rather than injected at once because a run's start
     /// clears the machine's pending buffer; the first turn's boundary
     /// takes it through the same drain the slot uses, so it rides that
-    /// request exactly once.
+    /// request exactly once — ahead of whatever the slot collected since,
+    /// so guidance the paused run never heard reaches the model before
+    /// anything newer. A checkpoint taken before that boundary carries
+    /// it on.
     deferred_steering: Vec<Message>,
 
     /// Whether a constructor is wiring the default profile right now.
@@ -2523,7 +2526,10 @@ impl<C: ApiClient> BareLoop<C> {
     /// drained — which it drains, so a resumed run receives it exactly
     /// once: a new run's start clears the machine's pending buffer, so the
     /// leftovers are held on the loop and delivered at the first resumed
-    /// turn's boundary, where the slot's own drain lands. An ask is never
+    /// turn's boundary, where the slot's own drain lands. Steering an
+    /// earlier checkpoint carried that this loop has not delivered yet
+    /// rides along ahead of the slot's, so a loop paused again before its
+    /// first resumed turn hands it on undelivered. An ask is never
     /// pending at a step boundary, so `pending_ask` is always `None`.
     ///
     /// # Example
@@ -2582,7 +2588,12 @@ impl<C: ApiClient> BareLoop<C> {
                 .as_ref()
                 .map(crate::budget::BudgetGate::tallies),
             pending_ask: None,
-            steering_leftovers: self.steering.drain_waiting(),
+            steering_leftovers: self
+                .deferred_steering
+                .iter()
+                .cloned()
+                .chain(self.steering.drain_waiting())
+                .collect(),
             anchor: self.anchor.clone(),
             calibration: self.calibration.clone(),
             last_advertised_surface: self.last_advertised_surface.clone(),
@@ -2613,7 +2624,10 @@ impl<C: ApiClient> BareLoop<C> {
     /// when it parked, the host's input is appended as the next user
     /// message, and the turn counter restarts — so the first resumed model
     /// call sees exactly what the pre-empted one would have, plus that
-    /// input.
+    /// input. A pause that landed between a tool-call response and its
+    /// dispatch leaves those calls owed: the first run dispatches them and
+    /// commits their results before it takes the prompt, so the model's
+    /// next request answers its own tool call.
     ///
     /// # Errors
     ///
@@ -2713,16 +2727,49 @@ impl<C: ApiClient> BareLoop<C> {
         Arc::clone(&self.steering)
     }
 
+    /// Run the tool calls a restored `AwaitingTools` step still owes, so
+    /// the new prompt lands after their results.
+    ///
+    /// A pause that landed between a tool-call response and its dispatch
+    /// leaves the machine on that step, the calls outstanding and the
+    /// assistant's request already committed; a new run's
+    /// [`accept_input`](LoopMachine::accept_input) would clear the calls
+    /// and ask the model over a history ending in an unanswered tool call,
+    /// which providers refuse. The step is settled the way the paused run
+    /// would have settled it — dispatch, results, commit — before the run
+    /// takes the host's prompt; any other restored step owes nothing. Only
+    /// a loop resumed from a checkpoint settles: a machine handed to a
+    /// constructor mid-phase keeps its own contract, where the new run's
+    /// boundary drops the pending work.
+    ///
+    /// # Errors
+    ///
+    /// The dispatch's [`LoopError`] verbatim.
+    async fn settle_restored_tool_step(&mut self) -> Result<(), LoopError> {
+        let MachineState::AwaitingTools { turn, .. } = self.machine.state() else {
+            return Ok(());
+        };
+        let MachineStep::CallTools { calls, .. } = self.machine.next_step(self.machine_policy())
+        else {
+            return Ok(());
+        };
+        self.handle_call_tools(turn, &calls).await?;
+        self.machine.commit_pending();
+        Ok(())
+    }
+
     /// Assert that the loop has not started running yet.
     ///
     /// Configuration setters must be called before [`run()`](crate::engine::core::Loop::run).
     /// Calling them during a running session is a logic bug — the new value
     /// takes effect immediately but parts of the session may have already
     /// been initialised with the old value, leading to subtle inconsistencies.
-    /// A parked machine is idle too — no run is in flight, and a loop being
-    /// resumed from a checkpoint is configured before its first run like
-    /// any other — and a constructor wiring the default profile over a
-    /// machine past `Start` is exempt: that is construction, not a
+    /// A parked machine is idle too — no run is in flight — and so is a loop
+    /// resumed from a checkpoint before its first run: it stands on the step
+    /// the pause pre-empted rather than on `Start`, which
+    /// [`resumed_before_first_run`](Self::resumed_before_first_run) tells
+    /// apart from a run in flight. A constructor wiring the default profile
+    /// over a machine past `Start` is exempt: that is construction, not a
     /// running session.
     ///
     /// This check is only active in debug builds (`debug_assertions`).
@@ -2734,13 +2781,27 @@ impl<C: ApiClient> BareLoop<C> {
         let idle = matches!(
             self.machine.state(),
             MachineState::Start | MachineState::Paused { .. }
-        );
+        ) || self.resumed_before_first_run();
         debug_assert!(
             idle,
             "BareLoop configuration setters must be called before run() — \
              machine is {:?}, expected Start or Paused",
             self.machine.state()
         );
+    }
+
+    /// Whether this loop was resumed from a checkpoint and has not run since.
+    ///
+    /// The phase between [`resume`](Self::resume) and the first
+    /// [`run()`](crate::engine::core::Loop::run): the machine stands on the
+    /// step the pause pre-empted, and the session's current run is still
+    /// the paused one. Read off that run record, so it needs no flag of
+    /// its own — the first run pushes a record of its own and the phase
+    /// is over, however that run ends.
+    fn resumed_before_first_run(&self) -> bool {
+        self.session
+            .current_run()
+            .is_some_and(|run| run.paused_at.is_some())
     }
 
     /// Begin a model switch operation.
@@ -3160,16 +3221,8 @@ impl<C: ApiClient> BareLoop<C> {
         }
         self.reset_foreign_model_estimates()?;
 
-        // The steering drain: guidance accepted since the last
-        // boundary joins the pending set ahead of this turn's
-        // assembly — after the tool results that opened the boundary,
-        // before the request. An assembled turn no longer matches the
-        // history it was built from, so the stash and the usage
-        // anchor go exactly as a rewind takes them; the pre-request
-        // estimate below re-measures over the machine's full history
-        // (injections included) and re-feeds the machine.
-        let mut steered = self.steering.drain_waiting();
-        steered.extend(std::mem::take(&mut self.deferred_steering));
+        let mut steered = std::mem::take(&mut self.deferred_steering);
+        steered.extend(self.steering.drain_waiting());
         if !steered.is_empty() {
             crate::tracing_spans::event_steering_drain(steered.len());
             for message in steered {
@@ -3892,6 +3945,7 @@ impl<C: ApiClient> crate::engine::core::Loop for BareLoop<C> {
                             .to_string(),
                     ));
                 }
+                let resumed = self.resumed_before_first_run();
                 let session_is_new = self.session.session_start.is_none();
 
                 if session_is_new {
@@ -3927,6 +3981,11 @@ impl<C: ApiClient> crate::engine::core::Loop for BareLoop<C> {
                 }
                 self.steering.open_run();
                 let _slot_guard = steering::SteeringCloseGuard::new(Arc::clone(&self.steering));
+                if resumed && let Err(e) = self.settle_restored_tool_step().await {
+                    self.set_error_state(&e);
+                    self.finalize(Some(&e)).await?;
+                    return Err(e);
+                }
                 self.machine.accept_input(input);
                 crate::error::recover_guard(self.first_calls.lock()).begin_run();
                 self.deferred_transient_tokens = 0;

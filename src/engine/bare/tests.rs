@@ -21696,7 +21696,7 @@ async fn test_resume_restores_budget_tallies_and_calibration() {
     );
 }
 
-#[cfg(feature = "hooks")]
+#[cfg(all(feature = "hooks", feature = "testing"))]
 #[tokio::test]
 async fn test_hooks_and_observers_see_run_end_reason_paused() {
     use crate::engine::core::MachineState;
@@ -22287,5 +22287,412 @@ async fn a_checkpoint_carries_the_anchor_through_serde() {
         ),
         (50, 80, 1, "test-model"),
         "every figure of the anchor survives the round trip"
+    );
+}
+
+/// An echo that counts its calls and, when armed, offers the run one
+/// steering message — so a test can tell which run dispatched it, and put
+/// a live message in the slot while an owed call is being settled.
+#[cfg(feature = "testing")]
+struct CountingEchoTool {
+    /// Calls served so far.
+    calls: Arc<AtomicUsize>,
+
+    /// The run's steering handle, when the call should offer guidance.
+    steering: Option<Arc<Steering>>,
+
+    /// The message to offer, when `steering` is set.
+    words: &'static str,
+}
+
+#[cfg(feature = "testing")]
+impl Tool for CountingEchoTool {
+    fn name(&self) -> &'static str {
+        "echo"
+    }
+
+    fn description(&self) -> &'static str {
+        "Echo back, counting the call"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            tool: "echo".into(),
+            description: self.description().into(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    fn call(
+        &self,
+        _input: Value,
+        _ctx: &ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send + '_>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let steering = self.steering.clone();
+        let words = self.words;
+        Box::pin(async move {
+            if let Some(steering) = steering {
+                assert!(
+                    steering.push(Message::user(words)),
+                    "the run is in flight, so the slot takes the message"
+                );
+            }
+            Ok(ToolOutput::text("pong"))
+        })
+    }
+}
+
+/// A checkpoint of a run paused between a tool-call response and its
+/// dispatch — the state a pause lands in when it arrives in that window:
+/// the `echo` call owed, the assistant's request committed the way the
+/// paused run's finalize commits it, and `steering` still undrained.
+#[cfg(feature = "testing")]
+fn checkpoint_paused_before_the_tool_phase(
+    steering: Vec<Message>,
+) -> crate::engine::core::Checkpoint {
+    use crate::engine::core::{MachinePolicy, MachineState, ModelResponse, StopReason};
+    let mut machine = LoopMachine::from_history(Vec::new());
+    machine.accept_input("work, then stop cleanly");
+    let _ = machine.next_step(MachinePolicy {
+        max_turns: 5,
+        context_window: 1_000,
+        compact_threshold: 200,
+        auto_compact: false,
+    });
+    machine.model_response(
+        ModelResponse {
+            message: Message::new(
+                crate::message::Role::Assistant,
+                vec![MessagePart::tool_call("call-1", "echo", json!({}))],
+            ),
+            input_tokens: 5,
+            output_tokens: 5,
+            stop_reason: StopReason::ToolCall,
+            available_tools: vec!["echo".to_string()],
+        },
+        0,
+    );
+    assert!(
+        matches!(machine.state(), MachineState::AwaitingTools { .. }),
+        "the response asked for a tool whose phase has not run"
+    );
+    machine.commit_pending();
+    assert!(machine.park(), "a machine between steps parks");
+    crate::engine::core::Checkpoint {
+        machine,
+        session_id: uuid::Uuid::new_v4(),
+        run: Run {
+            paused_at: Some(1),
+            ..Run::new("work, then stop cleanly", &RunConfig::default())
+        },
+        budget_tallies: None,
+        pending_ask: None,
+        steering_leftovers: steering,
+        anchor: None,
+        calibration: crate::engine::bare::EstimateCalibration::identity(),
+        last_advertised_surface: None,
+    }
+}
+
+/// A checkpoint of a run paused by its `steer_then_pause` tool, carrying
+/// "the file is generated" as undrained steering.
+#[cfg(feature = "testing")]
+async fn checkpoint_with_leftover_steering() -> crate::engine::core::Checkpoint {
+    use crate::testing::{MockApiClient, MockResponse, MockToolCall};
+    let client = MockApiClient::new("test-model").with_responses(vec![MockResponse {
+        text: String::new(),
+        tool_call: Some(MockToolCall {
+            id: "call-1".to_string(),
+            name: "steer_then_pause".to_string(),
+            input: json!({}),
+        }),
+        stop_reason: "tool_use".to_string(),
+    }]);
+    let mut agent = BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config());
+    let steering = agent.steering();
+    let pause = agent.pause_signal();
+    agent.tool_registry().register(SteerThenPauseTool {
+        steering,
+        pause,
+        words: "the file is generated",
+    });
+    agent
+        .run("work, then stop cleanly", &RunConfig::default())
+        .await
+        .expect("paused after the tool phase");
+    agent.checkpoint().expect("parked")
+}
+
+/// A loop resumed from `checkpoint` over a mock that answers `responses`.
+#[cfg(feature = "testing")]
+fn resumed_over(
+    checkpoint: crate::engine::core::Checkpoint,
+    responses: Vec<crate::testing::MockResponse>,
+) -> BareLoop<crate::testing::MockApiClient> {
+    let client = crate::testing::MockApiClient::new("test-model").with_responses(responses);
+    BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(client),
+        ToolRegistry::new(),
+        LoopManagers::new(),
+    )
+    .expect("resumes")
+}
+
+/// The first request a mock-backed loop sent, whichever turn mode served it.
+#[cfg(feature = "testing")]
+fn first_request_of(agent: &BareLoop<crate::testing::MockApiClient>) -> Vec<Message> {
+    agent
+        .client
+        .captured_requests()
+        .iter()
+        .chain(agent.client.captured_stream_requests().iter())
+        .next()
+        .expect("the loop sent a request")
+        .messages
+        .clone()
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_a_resumed_loop_takes_configuration_before_its_first_run() {
+    use crate::structured::RequestOptions;
+    use crate::testing::{MockApiClient, MockResponse};
+    let checkpoint = checkpoint_paused_before_the_tool_phase(Vec::new());
+
+    let client = MockApiClient::new("test-model").with_responses(vec![MockResponse {
+        text: "resumed answer".to_string(),
+        tool_call: None,
+        stop_reason: "end_turn".to_string(),
+    }]);
+    let tools = ToolRegistry::new();
+    tools.register(EchoTool);
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(client),
+        tools,
+        LoopManagers::new(),
+    )
+    .expect("resumes");
+    resumed.set_turn_mode(TurnMode::NonStreaming);
+    let mut resumed = resumed.with_request_options(RequestOptions::default());
+    assert_eq!(
+        resumed.turn_mode(),
+        TurnMode::NonStreaming,
+        "configured on the resumed loop before its first run, although its machine \
+         stands on the tool step the pause pre-empted rather than on Start"
+    );
+    resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect("the resumed run completes");
+    assert_eq!(
+        resumed.client.captured_requests().len(),
+        1,
+        "and the first run served the turn mode it was configured with"
+    );
+    assert!(resumed.client.captured_stream_requests().is_empty());
+}
+
+#[cfg(all(feature = "testing", debug_assertions))]
+#[tokio::test]
+#[should_panic(expected = "BareLoop configuration setters must be called before run()")]
+async fn test_a_resumed_loop_refuses_configuration_once_its_first_run_ended() {
+    use crate::testing::{MockApiClient, MockResponse};
+    let checkpoint = checkpoint_paused_before_the_tool_phase(Vec::new());
+
+    let client = MockApiClient::new("test-model").with_responses(vec![MockResponse {
+        text: "resumed answer".to_string(),
+        tool_call: None,
+        stop_reason: "end_turn".to_string(),
+    }]);
+    let tools = ToolRegistry::new();
+    tools.register(EchoTool);
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(client),
+        tools,
+        LoopManagers::new(),
+    )
+    .expect("resumes");
+    resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect("the resumed run completes");
+    resumed.set_turn_mode(TurnMode::NonStreaming);
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_a_second_pause_hands_on_undelivered_checkpoint_steering() {
+    use crate::testing::MockResponse;
+    let checkpoint = checkpoint_with_leftover_steering().await;
+
+    let mut paused_again = resumed_over(checkpoint, Vec::new());
+    paused_again.pause();
+    let run = paused_again
+        .run("continue", &RunConfig::default())
+        .await
+        .expect("parks at the first step boundary");
+    assert_eq!(
+        run.paused_at,
+        Some(0),
+        "no turn ran, so the leftover is still undelivered"
+    );
+    let second = paused_again.checkpoint().expect("parked again");
+    assert_eq!(
+        second
+            .steering_leftovers
+            .iter()
+            .map(Message::text_content)
+            .collect::<Vec<_>>(),
+        vec!["the file is generated".to_string()],
+        "the second checkpoint hands the undelivered guidance on"
+    );
+
+    let mut resumed = resumed_over(
+        second,
+        vec![MockResponse {
+            text: "resumed answer".to_string(),
+            tool_call: None,
+            stop_reason: "end_turn".to_string(),
+        }],
+    );
+    resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect("the run resumed from the second checkpoint completes");
+    let carried = resumed
+        .client
+        .captured_requests()
+        .iter()
+        .chain(resumed.client.captured_stream_requests().iter())
+        .flat_map(|request| request.messages.iter())
+        .filter(|message| message.text_content().contains("the file is generated"))
+        .count();
+    assert_eq!(
+        carried, 1,
+        "and that run receives the guidance exactly once"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_a_resumed_run_settles_the_tool_calls_a_pause_left_owed() {
+    use crate::message::{MessagePart, Role};
+    use crate::testing::{MockApiClient, MockResponse};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let checkpoint = checkpoint_paused_before_the_tool_phase(Vec::new());
+    let client = MockApiClient::new("test-model").with_responses(vec![MockResponse {
+        text: "resumed answer".to_string(),
+        tool_call: None,
+        stop_reason: "end_turn".to_string(),
+    }]);
+    let tools = ToolRegistry::new();
+    tools.register(CountingEchoTool {
+        calls: Arc::clone(&calls),
+        steering: None,
+        words: "never offered",
+    });
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(client),
+        tools,
+        LoopManagers::new(),
+    )
+    .expect("resumes");
+    resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect("the resumed run completes");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the resumed run dispatched the owed call exactly once"
+    );
+
+    let messages = first_request_of(&resumed);
+    let call_at = messages
+        .iter()
+        .position(|message| {
+            message.role == Role::Assistant && !message.tool_call_parts().is_empty()
+        })
+        .expect("the model's tool call is in the request");
+    assert!(
+        matches!(
+            messages
+                .get(call_at + 1)
+                .map(|message| message.parts.first()),
+            Some(Some(MessagePart::ToolResult { .. }))
+        ),
+        "the tool result answers the call directly: {messages:?}"
+    );
+    let prompt_at = messages
+        .iter()
+        .position(|message| message.role == Role::User && message.text_content() == "continue")
+        .expect("the new prompt is in the request");
+    assert!(
+        prompt_at > call_at + 1,
+        "and the new prompt follows the results"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_checkpoint_steering_is_delivered_ahead_of_steering_offered_after_the_resume() {
+    use crate::testing::{MockApiClient, MockResponse};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let checkpoint =
+        checkpoint_paused_before_the_tool_phase(vec![Message::user("the file is generated")]);
+    let client = MockApiClient::new("test-model").with_responses(vec![MockResponse {
+        text: "resumed answer".to_string(),
+        tool_call: None,
+        stop_reason: "end_turn".to_string(),
+    }]);
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(client),
+        ToolRegistry::new(),
+        LoopManagers::new(),
+    )
+    .expect("resumes");
+    let steering = resumed.steering();
+    resumed.tool_registry().register(CountingEchoTool {
+        calls: Arc::clone(&calls),
+        steering: Some(steering),
+        words: "and the file is indexed",
+    });
+    resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect("the resumed run completes");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the owed call ran in the resumed run, offering the newer guidance on the way"
+    );
+
+    let transcript = first_request_of(&resumed)
+        .iter()
+        .map(Message::text_content)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let carried_at = transcript
+        .find("the file is generated")
+        .expect("the checkpoint's steering rides the request");
+    let fresh_at = transcript
+        .find("and the file is indexed")
+        .expect("the steering offered after the resume rides it too");
+    assert!(
+        carried_at < fresh_at,
+        "the guidance the paused run never heard reaches the model first: {transcript}"
     );
 }

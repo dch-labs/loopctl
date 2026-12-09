@@ -68,6 +68,8 @@ pub struct Checkpoint {
     /// [`checkpoint`](crate::engine::BareLoop::checkpoint) so a resumed
     /// run receives each message exactly once: at its first turn
     /// boundary, where the slot's own drain would have landed them.
+    /// Steering an earlier checkpoint carried and still undelivered comes
+    /// first, so a loop paused again before that boundary hands it on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steering_leftovers: Vec<crate::message::Message>,
 
@@ -180,6 +182,7 @@ mod tests {
                 spent_tokens: 120,
                 spent_usd_micro: 3,
                 turns: 1,
+                unpriced_usd: true,
             }),
             pending_ask: None,
             steering_leftovers: vec![Message::user("the file is generated")],
@@ -191,6 +194,11 @@ mod tests {
         let back: Checkpoint = serde_json::from_str(&json).expect("deserializes");
         assert_eq!(back.run.input, "look it up");
         assert_eq!(back.budget_tallies.map(|t| t.spent_tokens), Some(120));
+        assert_eq!(
+            back.budget_tallies.map(|t| t.unpriced_usd),
+            Some(true),
+            "the unpriced-spend refusal latch survives the round trip"
+        );
         assert_eq!(
             back.steering_leftovers.len(),
             1,

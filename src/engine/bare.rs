@@ -2532,8 +2532,11 @@ impl<C: ApiClient> BareLoop<C> {
     /// `None` while a run is in flight — the machine is mid-step, and a
     /// checkpoint of a half-finished step would resume into it — `None`
     /// once the machine has reached a terminal state, since there is
-    /// nothing left to resume, and `None` before the first run, which has
-    /// no run record to carry. Otherwise it carries the machine (parked, after
+    /// nothing left to resume, and `None` on a loop with no run record to
+    /// carry. A loop resumed from a checkpoint but not yet run is not
+    /// parked: its clone is parked on the step it stands on, so the
+    /// checkpoint is the one it was resumed from, with anything offered
+    /// since. Otherwise it carries the machine (parked, after
     /// [`pause`](Self::pause), with the step the pause pre-empted), the
     /// run record, the session id, the usage anchor and estimate
     /// calibration, the budget gate's tallies, and steering not yet
@@ -2593,8 +2596,12 @@ impl<C: ApiClient> BareLoop<C> {
             return None;
         }
         let run = self.session.current_run()?.clone();
+        let mut machine = self.machine.clone();
+        if !machine.is_paused() && !machine.park() {
+            return None;
+        }
         Some(crate::engine::core::Checkpoint {
-            machine: self.machine.clone(),
+            machine,
             session_id: self.session.id,
             run,
             budget_tallies: self
@@ -2643,7 +2650,11 @@ impl<C: ApiClient> BareLoop<C> {
     /// input. A pause that landed between a tool-call response and its
     /// dispatch leaves those calls owed: the first run dispatches them and
     /// commits their results before it takes the prompt, so the model's
-    /// next request answers its own tool call.
+    /// next request answers its own tool call. A pause already pending when
+    /// that run starts parks the owed step again instead, the calls
+    /// unanswered until a later resume; a dispatch that fails hard answers
+    /// each still-owed call with an interruption result before the run
+    /// ends, so the history keeps no unanswered call.
     ///
     /// # Errors
     ///
@@ -2754,10 +2765,12 @@ impl<C: ApiClient> BareLoop<C> {
     /// and ask the model over a history ending in an unanswered tool call,
     /// which providers refuse. The step is settled the way the paused run
     /// would have settled it — dispatch, results, commit — before the run
-    /// takes the host's prompt; any other restored step owes nothing. Only
-    /// a loop resumed from a checkpoint settles: a machine handed to a
-    /// constructor mid-phase keeps its own contract, where the new run's
-    /// boundary drops the pending work.
+    /// takes the host's prompt; any other restored step owes nothing. A
+    /// pause already pending when the run starts parks the restored step
+    /// again before this runs, calls unanswered, and they wait for the next
+    /// resume. Only a loop resumed from a checkpoint settles: a machine
+    /// handed to a constructor mid-phase keeps its own contract, where the
+    /// new run's boundary drops the pending work.
     ///
     /// # Errors
     ///
@@ -2773,6 +2786,42 @@ impl<C: ApiClient> BareLoop<C> {
         self.handle_call_tools(turn, &calls).await?;
         self.machine.commit_pending();
         Ok(())
+    }
+
+    /// Answer every call a failed settle still owed, so accepted history
+    /// keeps no unanswered tool call.
+    ///
+    /// The paused run committed the assistant's request, so unlike an
+    /// ordinary interrupted tool phase — whose request is still pending and
+    /// falls to [`salvage_pending`](LoopMachine::salvage_pending) — that
+    /// message is already history. Each call still owed gets an
+    /// interruption result naming the error, the way an unknown name gets
+    /// its synthetic one; nothing is dispatched, and a call the failed batch
+    /// had already run is not run again — its result was discarded with the
+    /// batch, as every hard dispatch error discards sibling results. Must
+    /// run before [`set_error_state`](Self::set_error_state) makes the
+    /// machine terminal, since a terminal machine accepts no results.
+    fn answer_unsettled_calls(&mut self, error: &LoopError) {
+        let MachineStep::CallTools { calls, .. } = self.machine.next_step(self.machine_policy())
+        else {
+            return;
+        };
+        let parts = calls
+            .iter()
+            .map(|pending| {
+                let call = &pending.call;
+                MessagePart::tool_result(
+                    call.id.clone(),
+                    call.tool.clone(),
+                    crate::message::ToolContent::Text(format!(
+                        "interrupted before it ran: {error}"
+                    )),
+                    true,
+                )
+            })
+            .collect();
+        self.machine
+            .tool_results(vec![Message::new(Role::User, parts)]);
     }
 
     /// Assert that the loop has not started running yet.
@@ -4004,10 +4053,17 @@ impl<C: ApiClient> crate::engine::core::Loop for BareLoop<C> {
                 }
                 self.steering.open_run();
                 let _slot_guard = steering::SteeringCloseGuard::new(Arc::clone(&self.steering));
+                if resumed
+                    && matches!(self.machine.state(), MachineState::AwaitingTools { .. })
+                    && self.park_if_paused()
+                {
+                    return self.finalize(None).await;
+                }
                 if resumed {
                     let settled = self.settle_restored_tool_step().await;
                     self.resumed_from_checkpoint = false;
                     if let Err(e) = settled {
+                        self.answer_unsettled_calls(&e);
                         self.set_error_state(&e);
                         self.finalize(Some(&e)).await?;
                         return Err(e);

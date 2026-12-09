@@ -22369,8 +22369,9 @@ impl LoopObserver for TurnEndRecorder {
 /// A checkpoint of a run paused between a tool-call response and its
 /// dispatch — the state a pause lands in when it arrives in that window:
 /// the `echo` call owed, the assistant's request committed the way the
-/// paused run's finalize commits it, the paused run's record of the turn as
-/// the served turn left it, and `steering` still undrained.
+/// paused run's finalize commits it, the paused run's record — ended, with
+/// the served turn as the paused run recorded it — and `steering` still
+/// undrained.
 #[cfg(feature = "testing")]
 fn checkpoint_paused_before_the_tool_phase(
     steering: Vec<Message>,
@@ -22408,6 +22409,7 @@ fn checkpoint_paused_before_the_tool_phase(
         session_id: uuid::Uuid::new_v4(),
         run: Run {
             paused_at: Some(1),
+            end: Some(std::time::Instant::now()),
             turns: vec![crate::engine::core::Turn {
                 index: 0,
                 input: "work, then stop cleanly".to_string(),
@@ -22786,5 +22788,178 @@ async fn test_every_accepted_checkpoint_is_resumed_whatever_its_run_record_carri
         calls.load(Ordering::SeqCst),
         1,
         "every checkpoint resume accepts is resumed: configured before the first run, its owed step settled"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_a_pause_pending_when_a_resumed_run_starts_parks_the_owed_step_untouched() {
+    use crate::engine::core::MachineState;
+    use crate::testing::MockResponse;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let checkpoint =
+        checkpoint_paused_before_the_tool_phase(vec![Message::user("the file is generated")]);
+    let mut paused_again = resumed_over(checkpoint, Vec::new());
+    paused_again.tool_registry().register(CountingEchoTool {
+        calls: Arc::clone(&calls),
+        steering: None,
+        words: "never offered",
+    });
+    paused_again.pause();
+    let run = paused_again
+        .run("continue", &RunConfig::default())
+        .await
+        .expect("parks on the owed step before anything runs");
+    assert_eq!(
+        run.paused_at,
+        Some(1),
+        "still after the turn that asked for the tool"
+    );
+    assert!(
+        matches!(
+            paused_again.machine.state(),
+            MachineState::Paused { prior } if matches!(*prior, MachineState::AwaitingTools { .. })
+        ),
+        "parked on the owed step: {:?}",
+        paused_again.machine.state()
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "nothing was dispatched under a pause that was already pending"
+    );
+    let second = paused_again.checkpoint().expect("parked again");
+    assert_eq!(
+        second
+            .steering_leftovers
+            .iter()
+            .map(Message::text_content)
+            .collect::<Vec<_>>(),
+        vec!["the file is generated".to_string()],
+        "the steering the first checkpoint carried rides on"
+    );
+
+    let mut resumed = resumed_over(
+        second,
+        vec![MockResponse {
+            text: "resumed answer".to_string(),
+            tool_call: None,
+            stop_reason: "end_turn".to_string(),
+        }],
+    );
+    resumed.tool_registry().register(CountingEchoTool {
+        calls: Arc::clone(&calls),
+        steering: None,
+        words: "never offered",
+    });
+    resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect("the run resumed from the second checkpoint completes");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the owed call is dispatched once, by the run that finally starts"
+    );
+    let messages = first_request_of(&resumed);
+    let call_at = messages
+        .iter()
+        .position(|message| !message.tool_call_parts().is_empty())
+        .expect("the owed call is still in the request");
+    assert!(
+        matches!(
+            messages
+                .get(call_at + 1)
+                .map(|message| message.parts.first()),
+            Some(Some(crate::message::MessagePart::ToolResult { .. }))
+        ),
+        "and answered right there: {messages:?}"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_a_failed_settle_answers_every_owed_call_before_the_run_ends() {
+    use crate::message::MessagePart;
+    use crate::testing::MockApiClient;
+
+    let checkpoint = checkpoint_paused_before_the_tool_phase(Vec::new());
+    let client = MockApiClient::new("test-model");
+    let tools = ToolRegistry::new();
+    tools.register(EchoTool);
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(client),
+        tools,
+        LoopManagers::new(),
+    )
+    .expect("resumes");
+    resumed.cancel();
+    let error = resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect_err("the cancelled settle ends the run");
+    assert!(matches!(error, LoopError::Cancelled), "{error:?}");
+    let history = resumed.machine.history().to_vec();
+    let call_at = history
+        .iter()
+        .rposition(|message| !message.tool_call_parts().is_empty())
+        .expect("the assistant's request is still history");
+    assert_eq!(
+        history.len(),
+        call_at + 2,
+        "one message follows it and nothing else: {history:?}"
+    );
+    assert!(
+        matches!(
+            history[call_at + 1].parts.first(),
+            Some(MessagePart::ToolResult {
+                is_error: Some(true),
+                ..
+            })
+        ),
+        "an error result answering the call: {history:?}"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_a_resumed_loop_before_its_first_run_hands_back_a_parked_checkpoint() {
+    use crate::testing::MockResponse;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let checkpoint = checkpoint_paused_before_the_tool_phase(Vec::new());
+    let resumed = resumed_over(checkpoint, Vec::new());
+    let again = resumed
+        .checkpoint()
+        .expect("a resumed loop before its first run still checkpoints");
+    assert!(
+        again.machine.is_paused(),
+        "the clone is parked on the step the loop stands on"
+    );
+
+    let mut resumed_again = resumed_over(
+        again,
+        vec![MockResponse {
+            text: "resumed answer".to_string(),
+            tool_call: None,
+            stop_reason: "end_turn".to_string(),
+        }],
+    );
+    resumed_again.tool_registry().register(CountingEchoTool {
+        calls: Arc::clone(&calls),
+        steering: None,
+        words: "never offered",
+    });
+    resumed_again
+        .run("continue", &RunConfig::default())
+        .await
+        .expect("the run resumed from that checkpoint completes");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the owed call is settled exactly once"
     );
 }

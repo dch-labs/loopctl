@@ -269,6 +269,47 @@ async fn demo(
 }
 ```
 
+### Pause and resume
+
+A cancelled run is terminal; a *paused* one is not. Ask the loop to stop cleanly at its next
+step boundary and continue later:
+
+```rust,no_run
+use loopctl::engine::BareLoop;
+use loopctl::engine::core::Loop;
+# use loopctl::testing::MockApiClient;
+# use loopctl::tool::ToolRegistry;
+# use loopctl::config::SessionConfig;
+# use loopctl::managers::LoopManagers;
+# let client = std::sync::Arc::new(MockApiClient::new("test-model"));
+# let registry = ToolRegistry::new();
+# let config = SessionConfig::default();
+let mut agent = BareLoop::new(std::sync::Arc::clone(&client), registry, config);
+let signal = agent.pause_signal();
+// From another task, before or while the run is going:
+signal.pause();
+let run = agent.run("work", &Default::default()).await?;
+// run.stop_reason is None and run.paused_at is Some(0): the run parked at its
+// first step boundary, before any model call, and returned cleanly.
+let checkpoint = agent.checkpoint().expect("parked between steps");
+// Later, possibly in another process after serializing the checkpoint:
+let mut resumed = BareLoop::resume(checkpoint, SessionConfig::default(), client, ToolRegistry::new(), LoopManagers::new())?;
+let run = resumed.run("continue", &Default::default()).await?;
+```
+
+The step in flight finishes before the pause lands; a model call in progress is cut the way a
+cancellation cuts it — its partial deltas are never committed — and the machine parks with the
+step the pause pre-empted (`MachineState::Paused`). `checkpoint()` hands back everything a fresh
+construction would zero — the machine and its history, the run record, the usage anchor and
+estimate calibration, the budget gate's tallies, undrained steering — and is `None` while a run is
+in flight or after the run ended. `resume` un-parks the machine to that step and restores all of
+it; the run you start on the resumed loop is a new run over the committed history, so the model's
+first resumed call sees what the pre-empted one would have, plus the new input. A default
+managers bundle gets the default profile (the goal reminder and middleware), one you configured
+keeps its shape. Hooks see `RunEndReason::Paused` and observers get `RunEndContext::paused_at`;
+a paused run is not offered a follow-up turn, and `run()` on a parked loop is refused
+(`LoopError::InvalidInput`) — resume it from a checkpoint.
+
 ## Feature Flags
 
 | Feature | Default | Depends on | Description |

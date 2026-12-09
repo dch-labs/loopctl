@@ -494,15 +494,23 @@ impl<C: ApiClient> BareLoop<C> {
             return Err(self.record_turn_failure(turn, error, &served));
         }
         let cancel = std::sync::Arc::clone(&self.cancelled);
+        let pause = std::sync::Arc::clone(&self.pause);
         let client = &self.client;
         let result = tokio::select! {
             biased;
             () = cancel.notified() => Err(LoopError::Cancelled),
+            () = pause.notified() => Err(LoopError::Cancelled),
             () = elapse_after(budget.remaining()) => Err(budget.expired()),
             res = client.create_message_with_options(&request, options) => {
                 res.map_err(|e| LoopError::Api(e.to_string()))
             }
         };
+        note_pause_cut(
+            &self.paused_mid_turn,
+            self.is_cancelled(),
+            &self.pause,
+            result.as_ref().err(),
+        );
         match result {
             Ok(response) => {
                 if let Err(error) =
@@ -606,9 +614,24 @@ impl<C: ApiClient> BareLoop<C> {
         let mut attempt = 1usize;
         let mut partial_text_bytes: u64 = 0;
 
-        while let Some(result) =
-            next_before_deadline(&mut stream, deadline, budget, &self.cancelled).await?
-        {
+        loop {
+            let next =
+                next_before_deadline(&mut stream, deadline, budget, &self.cancelled, &self.pause)
+                    .await;
+            let Some(result) = (match next {
+                Ok(next) => next,
+                Err(error) => {
+                    note_pause_cut(
+                        &self.paused_mid_turn,
+                        self.is_cancelled(),
+                        &self.pause,
+                        Some(&error),
+                    );
+                    return Err(error);
+                }
+            }) else {
+                break;
+            };
             let item = match result {
                 Ok(item) => item,
                 Err(error) => {
@@ -1008,29 +1031,57 @@ async fn elapse_after(timeout: std::time::Duration) {
 ///
 /// # Errors
 ///
-/// [`LoopError::Cancelled`] when `cancel` fires under a deadline;
-/// [`LoopError::Api`] naming the turn timeout when `deadline` passes
-/// before the stream yields — the request outlived its share.
+/// [`LoopError::Cancelled`] when `cancel` fires under a deadline, or
+/// when `pause` does — a pause cuts the stream the way a cancellation
+/// does, without committing its partial deltas, and the caller tells the
+/// two apart from the signals themselves; [`LoopError::Api`] naming the
+/// turn timeout when `deadline` passes before the stream yields — the
+/// request outlived its share.
 #[cfg(feature = "streaming")]
 pub(super) async fn next_before_deadline<S>(
     stream: &mut S,
     deadline: Option<tokio::time::Instant>,
     budget: RequestBudget,
     cancel: &crate::cancel::CancelSignal,
+    pause: &crate::cancel::PauseSignal,
 ) -> Result<Option<Result<HandlerEvent, StreamHandlerError>>, LoopError>
 where
     S: futures::Stream<Item = Result<HandlerEvent, StreamHandlerError>> + Unpin,
 {
     let next = match deadline {
-        None => stream.next().await,
+        None => tokio::select! {
+            biased;
+            () = pause.notified() => return Err(LoopError::Cancelled),
+            next = stream.next() => next,
+        },
         Some(deadline) => tokio::select! {
             biased;
             () = cancel.notified() => return Err(LoopError::Cancelled),
+            () = pause.notified() => return Err(LoopError::Cancelled),
             () = tokio::time::sleep_until(deadline) => return Err(budget.expired()),
             next = stream.next() => next,
         },
     };
     Ok(next)
+}
+
+/// Record that the turn in flight was cut by a pause, not a failure.
+///
+/// A `Cancelled` error is the pause's cut when the run is not cancelled
+/// and a pause is pending — the only way that error arises here without
+/// a cancellation — and the drive loop parks the machine instead of
+/// failing the run. Any other result, or a real cancellation, leaves the
+/// flag alone. A free function over the loop's pieces so the streaming
+/// reader, which holds other borrows of the loop, can call it.
+fn note_pause_cut(
+    paused_mid_turn: &std::sync::atomic::AtomicBool,
+    is_cancelled: bool,
+    pause: &crate::cancel::PauseSignal,
+    error: Option<&LoopError>,
+) {
+    if matches!(error, Some(LoopError::Cancelled)) && !is_cancelled && pause.is_pause_requested() {
+        paused_mid_turn.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// The share of a turn's wall-clock budget left to the model request.

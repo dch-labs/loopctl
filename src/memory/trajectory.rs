@@ -1539,6 +1539,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 1,
             duration_ms: 25,
@@ -1598,6 +1599,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         observer.on_run_end(&RunEndContext {
             success: false,
+            paused_at: None,
             error: Some("cancelled".to_string()),
             total_turns: 1,
             duration_ms: 50,
@@ -1653,6 +1655,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: false,
+            paused_at: None,
             error: None,
             total_turns: 1,
             duration_ms: 9,
@@ -1706,6 +1709,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 1,
             duration_ms: 5,
@@ -1736,6 +1740,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 0,
             duration_ms: 0,
@@ -1776,6 +1781,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 1,
             duration_ms: 1,
@@ -1808,6 +1814,7 @@ mod tests {
         });
         empty.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 1,
             duration_ms: 1,
@@ -1865,6 +1872,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 1,
             duration_ms: 1,
@@ -1911,6 +1919,7 @@ mod tests {
         tracing::subscriber::with_default(sink, || {
             observer.on_run_end(&RunEndContext {
                 success: true,
+                paused_at: None,
                 error: None,
                 total_turns: 1,
                 duration_ms: 1,
@@ -1964,6 +1973,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: false,
+            paused_at: None,
             error: None,
             total_turns: 6,
             duration_ms: 40,
@@ -2022,6 +2032,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 5,
             duration_ms: 60,
@@ -2124,6 +2135,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 6,
             duration_ms: 90,
@@ -2187,6 +2199,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 4,
             duration_ms: 50,
@@ -2258,6 +2271,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 1,
             duration_ms: 50,
@@ -2409,6 +2423,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 1,
             duration_ms: 12,
@@ -2484,6 +2499,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 3,
             duration_ms: 30,
@@ -2553,6 +2569,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 2,
             duration_ms: 20,
@@ -2610,6 +2627,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: false,
+            paused_at: None,
             error: Some("cancelled".to_string()),
             total_turns: 9,
             duration_ms: 25,
@@ -2682,6 +2700,7 @@ mod tests {
             }
             observer.on_run_end(&RunEndContext {
                 success: run_success,
+                paused_at: None,
                 error: None,
                 total_turns: 6,
                 duration_ms: 10,
@@ -2867,6 +2886,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 3,
             duration_ms: 12,
@@ -2952,6 +2972,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 5,
             duration_ms: 10,
@@ -3019,6 +3040,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 1,
             duration_ms: 10,

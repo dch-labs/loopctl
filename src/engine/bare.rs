@@ -292,6 +292,47 @@ pub struct BareLoop<C: ApiClient> {
     /// mid-stream, mid-tool, or mid-compaction when cancelled.
     cancelled: Arc<CancelSignal>,
 
+    /// The run's pause request, shared with the host.
+    ///
+    /// Cloned out through [`pause_signal`](BareLoop::pause_signal) and
+    /// polled by the drive loop and the turn races; fresh in every
+    /// constructor, so a loop resumed from a checkpoint starts with no
+    /// pause pending.
+    pause: Arc<crate::cancel::PauseSignal>,
+
+    /// Budget tallies a resumed run carries until its first run has begun.
+    ///
+    /// Set by [`resume`](BareLoop::resume), counted into the gate whenever
+    /// one is attached and once more right after that run's
+    /// [`begin`](crate::budget::BudgetGate::begin) has reset the gate, then
+    /// cleared; empty on every loop that was not resumed.
+    deferred_tallies: Option<crate::budget::BudgetTallies>,
+
+    /// Steering a checkpoint carried, for the first resumed turn.
+    ///
+    /// Held here rather than injected at once because a run's start
+    /// clears the machine's pending buffer; the first turn's boundary
+    /// takes it through the same drain the slot uses, so it rides that
+    /// request exactly once.
+    deferred_steering: Vec<Message>,
+
+    /// Whether a constructor is wiring the default profile right now.
+    ///
+    /// The setters run then over a machine that may be past `Start`, and
+    /// are legitimate all the same: construction is not a running session.
+    /// True only around the constructors' profile wiring; read by
+    /// [`debug_assert_idle`](BareLoop::debug_assert_idle).
+    constructing: bool,
+
+    /// Whether the turn in flight was stopped by a pause rather than a
+    /// failure.
+    ///
+    /// Read by the drive loop at the step boundary after a failed turn:
+    /// set, it parks the machine instead of failing the run. An atomic
+    /// because the streaming reader sets it while it holds its other
+    /// borrows of the loop.
+    paused_mid_turn: std::sync::atomic::AtomicBool,
+
     /// This loop's steering slot, shared with every handle handed out.
     ///
     /// Cloned from [`steering`](Self::steering) by hosts that steer a
@@ -712,8 +753,12 @@ struct TurnAccounting {
 /// each a wholesale wire-prefix change the report never described. The
 /// pairing is also model-scoped: an anchor left by one served model is
 /// dropped before a run for another model reads it.
-#[derive(Debug)]
-struct UsageAnchor {
+///
+/// Serializable with the checkpoint that carries it
+/// ([`Checkpoint`](crate::engine::core::Checkpoint)), so a resumed run
+/// continues from the figure the paused one had.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct UsageAnchor {
     /// The report's input figure, in the provider's window scale.
     ///
     /// The number the provider's own window denominator counts
@@ -882,8 +927,12 @@ const CALIBRATION_MAX_BP: u64 = 4000;
 /// clamped sample each time. A backend reporting no usable usage
 /// leaves the ratio at identity forever, and every figure it sees is
 /// byte-identical to an uncalibrated loop.
-#[derive(Debug)]
-struct EstimateCalibration {
+///
+/// Serializable with the checkpoint that carries it
+/// ([`Checkpoint`](crate::engine::core::Checkpoint)), so a resumed run
+/// continues from the figure the paused one had.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct EstimateCalibration {
     /// The rolling ratio applied to raw estimates, in thousandths.
     ///
     /// Starts at [`CALIBRATION_IDENTITY_BP`] and never leaves the
@@ -926,7 +975,7 @@ impl EstimateCalibration {
     /// The starting state of every loop: until a provider reports
     /// usable input tokens, [`apply`](Self::apply) is multiplication
     /// by one and no estimate moves.
-    fn identity() -> Self {
+    pub(crate) fn identity() -> Self {
         Self {
             ratio_bp: CALIBRATION_IDENTITY_BP,
             prediction: None,
@@ -1098,6 +1147,9 @@ impl<C: ApiClient> BareLoop<C> {
     /// with it.
     async fn drive_steps(&mut self, run_config: &RunConfig) -> Result<(), LoopError> {
         loop {
+            if self.park_if_paused() {
+                return Ok(());
+            }
             let policy = self.machine_policy();
             match self.machine.next_step(policy) {
                 MachineStep::CallLLM { turn } => {
@@ -1108,6 +1160,17 @@ impl<C: ApiClient> BareLoop<C> {
                     self.clear_turn_span_hold();
                     let span = crate::tracing_spans::turn_span(&turn_ctx);
                     if let Err(e) = self.handle_call_llm(turn).instrument(span.clone()).await {
+                        if self
+                            .paused_mid_turn
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                        {
+                            self.paused_mid_turn
+                                .store(false, std::sync::atomic::Ordering::Relaxed);
+                            self.clear_turn_span_hold();
+                            if self.park_if_paused() {
+                                return Ok(());
+                            }
+                        }
                         self.set_error_state(&e);
                         return Err(e);
                     }
@@ -1135,6 +1198,12 @@ impl<C: ApiClient> BareLoop<C> {
                         }
                         return Ok(());
                     }
+                    MachineOutcome::Paused { after_turn } => {
+                        if let Some(run) = self.session.current_run_mut() {
+                            run.paused_at = Some(after_turn);
+                        }
+                        return Ok(());
+                    }
                     other => {
                         if let Some(err) = other.to_loop_error(run_config.max_turns) {
                             return Err(err);
@@ -1146,6 +1215,44 @@ impl<C: ApiClient> BareLoop<C> {
                 },
             }
         }
+    }
+
+    /// Count a resumed run's deferred tallies into the gate, when both
+    /// are present.
+    ///
+    /// A checkpoint's tallies reach the gate whenever the gate is attached
+    /// — [`with_budget_gate`](BareLoop::with_budget_gate) counts them in
+    /// at once — and once more after the first run's `begin` has reset
+    /// every counter, since that reset would otherwise budget the resumed
+    /// run from zero. The tallies stay on the loop until that first run
+    /// has begun, so the order a host builds the loop in decides nothing.
+    fn apply_deferred_tallies(&self) {
+        if let Some(gate) = self.budget_gate.as_ref()
+            && let Some(tallies) = self.deferred_tallies
+        {
+            gate.restore_tallies(tallies);
+        }
+    }
+
+    /// Park the machine if a pause is pending, and say whether it was.
+    ///
+    /// The one place a pause lands: a pause requested while nothing is
+    /// cancelled parks the machine where it stands — the step in flight
+    /// has already finished by the time the drive loop asks — records
+    /// the turn it stopped after on the run, and the drive loop returns
+    /// `Ok`. A run that is cancelled takes its own road instead: the
+    /// machine's cancellation check comes first on the next step.
+    fn park_if_paused(&mut self) -> bool {
+        if !self.pause.is_pause_requested() || self.is_cancelled() {
+            return false;
+        }
+        if !self.machine.park() {
+            return false;
+        }
+        if let Some(run) = self.session.current_run_mut() {
+            run.paused_at = Some(self.machine.turns_taken());
+        }
+        true
     }
 
     /// Whether the run's most recently committed turn requested tools.
@@ -1193,7 +1300,9 @@ impl<C: ApiClient> BareLoop<C> {
     /// executor, which short-circuits at the first hook that accepts.
     /// `None` when no executor is configured or every hook declines.
     /// The no-loop bound is the caller's single consult — this method
-    /// is called exactly once per `run()`, on the first clean end.
+    /// is called exactly once per `run()`, on the first clean end, and never
+    /// for a paused end: the caller skips it on a parked machine, so a
+    /// follow-up is never injected into a run that has not finished.
     #[cfg(feature = "hooks")]
     fn collect_followup(&self) -> Option<crate::hooks::PostRunAction> {
         let executor = crate::capabilities::Hookable::hook_executor(&self.managers)?;
@@ -1317,6 +1426,11 @@ impl<C: ApiClient> BareLoop<C> {
             reflector: Arc::new(NoopReflector),
             recovery: Arc::new(ExponentialBackoffRecovery::new(3)),
             cancelled: Arc::new(CancelSignal::new()),
+            pause: Arc::new(crate::cancel::PauseSignal::new()),
+            deferred_tallies: None,
+            deferred_steering: Vec::new(),
+            constructing: false,
+            paused_mid_turn: std::sync::atomic::AtomicBool::new(false),
             steering: Arc::new(Steering::new()),
             #[cfg(feature = "streaming")]
             text_streamer: None,
@@ -1347,7 +1461,9 @@ impl<C: ApiClient> BareLoop<C> {
             context_window: None,
             manager_synced_from_probe: false,
         };
+        loop_.constructing = true;
         Self::wire_default_profile(&mut loop_);
+        loop_.constructing = false;
         loop_
     }
 
@@ -1362,10 +1478,14 @@ impl<C: ApiClient> BareLoop<C> {
     /// next model request past a hard line with
     /// [`LoopError::BudgetExhausted`] and a `budget.hard` deny
     /// record on the gate-decision trail. Chains with the other
-    /// builders; omitting it disables every budget line.
+    /// builders; omitting it disables every budget line. On a loop resumed
+    /// from a checkpoint the checkpoint's tallies are counted in at once and
+    /// again after the first run's `begin` has reset the gate, so that run
+    /// is budgeted from where the paused one left off.
     #[must_use]
     pub fn with_budget_gate(mut self, gate: crate::budget::BudgetGate) -> Self {
         self.budget_gate = Some(gate);
+        self.apply_deferred_tallies();
         self
     }
 
@@ -1922,6 +2042,11 @@ impl<C: ApiClient> BareLoop<C> {
             reflector: Arc::new(NoopReflector),
             recovery: Arc::new(ExponentialBackoffRecovery::new(3)),
             cancelled: Arc::new(CancelSignal::new()),
+            pause: Arc::new(crate::cancel::PauseSignal::new()),
+            deferred_tallies: None,
+            deferred_steering: Vec::new(),
+            constructing: false,
+            paused_mid_turn: std::sync::atomic::AtomicBool::new(false),
             steering: Arc::new(Steering::new()),
             #[cfg(feature = "streaming")]
             text_streamer: None,
@@ -1952,7 +2077,9 @@ impl<C: ApiClient> BareLoop<C> {
             context_window: None,
             manager_synced_from_probe: false,
         };
+        loop_.constructing = true;
         Self::wire_default_profile(&mut loop_);
+        loop_.constructing = false;
         loop_
     }
 
@@ -2051,6 +2178,11 @@ impl<C: ApiClient> BareLoop<C> {
             reflector: Arc::new(NoopReflector),
             recovery: Arc::new(ExponentialBackoffRecovery::new(3)),
             cancelled: Arc::new(CancelSignal::new()),
+            pause: Arc::new(crate::cancel::PauseSignal::new()),
+            deferred_tallies: None,
+            deferred_steering: Vec::new(),
+            constructing: false,
+            paused_mid_turn: std::sync::atomic::AtomicBool::new(false),
             steering: Arc::new(Steering::new()),
             #[cfg(feature = "streaming")]
             text_streamer: None,
@@ -2081,7 +2213,9 @@ impl<C: ApiClient> BareLoop<C> {
             context_window: None,
             manager_synced_from_probe: false,
         };
+        loop_.constructing = true;
         Self::wire_default_profile(&mut loop_);
+        loop_.constructing = false;
         loop_
     }
 
@@ -2140,6 +2274,7 @@ impl<C: ApiClient> BareLoop<C> {
             config: config.clone(),
             stop_reason: None,
             followup_origin: None,
+            paused_at: None,
         }
     }
 
@@ -2237,6 +2372,332 @@ impl<C: ApiClient> BareLoop<C> {
         Arc::clone(&self.cancelled)
     }
 
+    /// The run's pause signal, for a host that wants to stop the run
+    /// cleanly at its next step boundary and resume it later.
+    ///
+    /// A request on it parks the machine between steps — the step in
+    /// flight finishes, a model call in progress is cut like a
+    /// cancellation without committing its partial deltas — and `run()`
+    /// returns the run as paused rather than as an error:
+    /// `stop_reason` is `None` and `paused_at` names the turn it stopped
+    /// after. The signal is never re-armed by `run()`: a loop that was
+    /// asked to pause stays asked until it is resumed from a checkpoint,
+    /// and a `run()` on the parked loop is refused rather than run.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # #[cfg(feature = "testing")]
+    /// # fn example() {
+    /// use loopctl::config::SessionConfig;
+    /// use loopctl::engine::BareLoop;
+    /// use loopctl::engine::Loop;
+    /// use loopctl::managers::LoopManagers;
+    /// use loopctl::testing::MockApiClient;
+    /// use loopctl::tool::ToolRegistry;
+    /// use std::sync::Arc;
+    ///
+    /// tokio::runtime::Runtime::new()
+    ///     .expect("runtime")
+    ///     .block_on(async {
+    ///         let client = Arc::new(MockApiClient::new("test-model"));
+    ///         let mut agent = BareLoop::new(
+    ///             Arc::clone(&client),
+    ///             ToolRegistry::new(),
+    ///             SessionConfig::default(),
+    ///         );
+    ///         let signal = agent.pause_signal();
+    ///         // From another task, before or while the run is going:
+    ///         signal.pause();
+    ///         let run = agent.run("work", &Default::default()).await.expect("paused, not failed");
+    ///         assert_eq!(run.paused_at, Some(0), "the run parked at its first step boundary");
+    ///         let checkpoint = agent.checkpoint().expect("a parked loop checkpoints");
+    ///         let resumed = BareLoop::resume(
+    ///             checkpoint,
+    ///             SessionConfig::default(),
+    ///             client,
+    ///             ToolRegistry::new(),
+    ///             LoopManagers::new(),
+    ///         )
+    ///         .expect("resumes");
+    ///         assert!(!resumed.is_pause_requested(), "a resumed loop starts with no pause pending");
+    ///     });
+    /// # }
+    /// # fn main() {
+    /// # #[cfg(feature = "testing")]
+    /// # example();
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn pause_signal(&self) -> Arc<crate::cancel::PauseSignal> {
+        Arc::clone(&self.pause)
+    }
+
+    /// Ask the run to pause at its next step boundary.
+    ///
+    /// The same as calling [`pause`](crate::cancel::PauseSignal::pause) on
+    /// [`pause_signal`](Self::pause_signal): the step in flight finishes,
+    /// the machine parks, and `run()` returns `Ok` with the run's
+    /// `paused_at` set. A loop already parked stays parked; a request made
+    /// before any run parks that run at its first step boundary, before
+    /// any model call. The request is never dropped: it stays pending until
+    /// the loop is resumed from a checkpoint, and `run()` on the parked
+    /// loop is refused rather than run.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # #[cfg(feature = "testing")]
+    /// # fn example() {
+    /// # use loopctl::config::SessionConfig;
+    /// # use loopctl::engine::BareLoop;
+    /// # use loopctl::engine::Loop;
+    /// # use loopctl::testing::MockApiClient;
+    /// # use loopctl::tool::ToolRegistry;
+    /// # use std::sync::Arc;
+    /// let mut agent = BareLoop::new(
+    ///     Arc::new(MockApiClient::new("test-model")),
+    ///     ToolRegistry::new(),
+    ///     SessionConfig::default(),
+    /// );
+    /// agent.pause();
+    /// tokio::runtime::Runtime::new()
+    ///     .expect("runtime")
+    ///     .block_on(async {
+    ///         let run = agent.run("work", &Default::default()).await.expect("paused, not failed");
+    ///         assert_eq!(run.paused_at, Some(0), "a pause asked before the run parks it at once");
+    ///     });
+    /// # }
+    /// # fn main() {
+    /// # #[cfg(feature = "testing")]
+    /// # example();
+    /// # }
+    /// ```
+    pub fn pause(&self) {
+        self.pause.pause();
+    }
+
+    /// Whether a pause has been requested and not yet answered by a
+    /// parked machine or a resume.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # #[cfg(feature = "testing")]
+    /// # fn example() {
+    /// # use loopctl::config::SessionConfig;
+    /// # use loopctl::engine::BareLoop;
+    /// # use loopctl::engine::Loop;
+    /// # use loopctl::testing::MockApiClient;
+    /// # use loopctl::tool::ToolRegistry;
+    /// # use std::sync::Arc;
+    /// let mut agent = BareLoop::new(
+    ///     Arc::new(MockApiClient::new("test-model")),
+    ///     ToolRegistry::new(),
+    ///     SessionConfig::default(),
+    /// );
+    /// assert!(!agent.is_pause_requested());
+    /// agent.pause();
+    /// assert!(agent.is_pause_requested(), "the request stays pending until the loop is resumed");
+    /// # }
+    /// # fn main() {
+    /// # #[cfg(feature = "testing")]
+    /// # example();
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn is_pause_requested(&self) -> bool {
+        self.pause.is_pause_requested()
+    }
+
+    /// The run's state as a [`Checkpoint`](crate::engine::core::Checkpoint),
+    /// to resume it later with [`resume`](Self::resume).
+    ///
+    /// `None` while a run is in flight — the machine is mid-step, and a
+    /// checkpoint of a half-finished step would resume into it — and
+    /// `None` once the run has terminated, since there is nothing left to
+    /// resume. Otherwise it carries the machine (parked, after
+    /// [`pause`](Self::pause), with the step the pause pre-empted), the
+    /// run record, the session id, the usage anchor and estimate
+    /// calibration, the budget gate's tallies, and steering not yet
+    /// drained — which it drains, so a resumed run receives it exactly
+    /// once: a new run's start clears the machine's pending buffer, so the
+    /// leftovers are held on the loop and delivered at the first resumed
+    /// turn's boundary, where the slot's own drain lands. An ask is never
+    /// pending at a step boundary, so `pending_ask` is always `None`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # #[cfg(feature = "testing")]
+    /// # fn example() {
+    /// # use loopctl::config::SessionConfig;
+    /// # use loopctl::engine::BareLoop;
+    /// # use loopctl::engine::Loop;
+    /// # use loopctl::testing::MockApiClient;
+    /// # use loopctl::tool::ToolRegistry;
+    /// # use std::sync::Arc;
+    /// let mut agent = BareLoop::new(
+    ///     Arc::new(MockApiClient::new("test-model")),
+    ///     ToolRegistry::new(),
+    ///     SessionConfig::default(),
+    /// );
+    /// agent.pause();
+    /// tokio::runtime::Runtime::new()
+    ///     .expect("runtime")
+    ///     .block_on(async {
+    ///         agent.run("work", &Default::default()).await.expect("paused, not failed");
+    ///     });
+    /// let checkpoint = agent.checkpoint().expect("parked between steps");
+    /// assert!(checkpoint.machine.is_paused(), "the checkpoint carries the parked machine");
+    /// assert!(serde_json::to_string(&checkpoint).is_ok(), "and it serializes in full");
+    /// # }
+    /// # fn main() {
+    /// # #[cfg(feature = "testing")]
+    /// # example();
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn checkpoint(&self) -> Option<crate::engine::core::Checkpoint> {
+        if self
+            .session
+            .current_run()
+            .is_some_and(|run| run.end.is_none())
+        {
+            return None;
+        }
+        if matches!(
+            self.machine.state(),
+            crate::engine::core::MachineState::Terminal(_)
+        ) {
+            return None;
+        }
+        let run = self.session.current_run()?.clone();
+        Some(crate::engine::core::Checkpoint {
+            machine: self.machine.clone(),
+            session_id: self.session.id,
+            run,
+            budget_tallies: self
+                .budget_gate
+                .as_ref()
+                .map(crate::budget::BudgetGate::tallies),
+            pending_ask: None,
+            steering_leftovers: self.steering.drain_waiting(),
+            anchor: self.anchor.clone(),
+            calibration: self.calibration.clone(),
+            last_advertised_surface: self.last_advertised_surface.clone(),
+        })
+    }
+
+    /// Build a loop that continues a paused run from its
+    /// [`Checkpoint`](crate::engine::core::Checkpoint).
+    ///
+    /// The machine is un-parked to the step the pause pre-empted — what a
+    /// driver reading [`next_step`](crate::engine::core::LoopMachine::next_step)
+    /// on it sees — the run record reinstated as the session's current
+    /// run, the session id restored, and everything a fresh construction
+    /// would zero restored from the checkpoint: the usage anchor (kept
+    /// while the advertised tool surface is the one the paused loop last
+    /// sent), the estimate calibration, the budget gate's tallies —
+    /// counted into a gate whenever one is attached, and again after the
+    /// first run's `begin` resets it, so the resumed run is budgeted from
+    /// where the paused one left off — and any steering the paused run had
+    /// not drained, delivered through the first resumed turn's boundary so
+    /// it rides that request exactly once. The pause signal is fresh, so
+    /// no pause is pending. A default managers bundle gets the default
+    /// profile, so a resumed run matches a fresh one; a configured one
+    /// keeps its shape.
+    ///
+    /// The run the host starts on the resumed loop is a new run over the
+    /// committed history: the paused run's pending buffer was committed
+    /// when it parked, the host's input is appended as the next user
+    /// message, and the turn counter restarts — so the first resumed model
+    /// call sees exactly what the pre-empted one would have, plus that
+    /// input.
+    ///
+    /// # Errors
+    ///
+    /// [`LoopError::InvalidInput`] when the checkpoint's machine is not
+    /// parked — a checkpoint of a running or finished machine is not
+    /// resumed.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # #[cfg(feature = "testing")]
+    /// # fn example() {
+    /// use loopctl::config::SessionConfig;
+    /// use loopctl::engine::BareLoop;
+    /// use loopctl::engine::Loop;
+    /// use loopctl::managers::LoopManagers;
+    /// use loopctl::testing::MockApiClient;
+    /// use loopctl::tool::ToolRegistry;
+    /// use std::sync::Arc;
+    ///
+    /// tokio::runtime::Runtime::new()
+    ///     .expect("runtime")
+    ///     .block_on(async {
+    ///         let client = Arc::new(MockApiClient::new("test-model"));
+    ///         let mut agent = BareLoop::new(
+    ///             Arc::clone(&client),
+    ///             ToolRegistry::new(),
+    ///             SessionConfig::default(),
+    ///         );
+    ///         agent.pause();
+    ///         agent.run("work", &Default::default()).await.expect("paused, not failed");
+    ///         let checkpoint = agent.checkpoint().expect("parked between steps");
+    ///         let mut resumed = BareLoop::resume(
+    ///             checkpoint,
+    ///             SessionConfig::default(),
+    ///             client,
+    ///             ToolRegistry::new(),
+    ///             LoopManagers::new(),
+    ///         )
+    ///         .expect("a parked checkpoint resumes");
+    ///         let run = resumed.run("continue", &Default::default()).await.expect("the resumed run completes");
+    ///         assert_eq!(run.input, "continue", "the run on the resumed loop is the host's new run");
+    ///         assert_eq!(run.paused_at, None, "and it ran to its end");
+    ///     });
+    /// # }
+    /// # fn main() {
+    /// # #[cfg(feature = "testing")]
+    /// # example();
+    /// # }
+    /// ```
+    pub fn resume(
+        checkpoint: crate::engine::core::Checkpoint,
+        session_config: crate::config::SessionConfig,
+        client: std::sync::Arc<C>,
+        tools: crate::tool::ToolRegistry,
+        managers: crate::managers::LoopManagers,
+    ) -> Result<Self, LoopError> {
+        if !checkpoint.machine.is_paused() {
+            return Err(LoopError::InvalidInput(
+                "the checkpoint's machine is not paused; a running or finished run is not resumed"
+                    .to_string(),
+            ));
+        }
+        let session_id = checkpoint.session_id;
+        let run = checkpoint.run.clone();
+        let mut agent = Self::from_machine_with_managers(
+            checkpoint.machine.clone(),
+            session_config,
+            client,
+            tools,
+            managers,
+        );
+        agent.machine.unpark();
+        agent.session.id = session_id;
+        agent.session.runs.push(run);
+        agent.anchor = checkpoint.anchor.clone();
+        agent.calibration = checkpoint.calibration.clone();
+        agent.last_advertised_surface = checkpoint.last_advertised_surface.clone();
+        agent.deferred_tallies = checkpoint.budget_tallies;
+        agent.apply_deferred_tallies();
+        agent.deferred_steering = checkpoint.steering_leftovers;
+        Ok(agent)
+    }
+
     /// This loop's steering handle; every clone reaches the same slot.
     ///
     /// The shared way to say something to the turn that is running:
@@ -2258,15 +2719,26 @@ impl<C: ApiClient> BareLoop<C> {
     /// Calling them during a running session is a logic bug — the new value
     /// takes effect immediately but parts of the session may have already
     /// been initialised with the old value, leading to subtle inconsistencies.
+    /// A parked machine is idle too — no run is in flight, and a loop being
+    /// resumed from a checkpoint is configured before its first run like
+    /// any other — and a constructor wiring the default profile over a
+    /// machine past `Start` is exempt: that is construction, not a
+    /// running session.
     ///
     /// This check is only active in debug builds (`debug_assertions`).
     #[inline]
     fn debug_assert_idle(&self) {
-        let idle = self.machine.state() == MachineState::Start;
+        if self.constructing {
+            return;
+        }
+        let idle = matches!(
+            self.machine.state(),
+            MachineState::Start | MachineState::Paused { .. }
+        );
         debug_assert!(
             idle,
             "BareLoop configuration setters must be called before run() — \
-             machine is {:?}, expected Start",
+             machine is {:?}, expected Start or Paused",
             self.machine.state()
         );
     }
@@ -2696,7 +3168,8 @@ impl<C: ApiClient> BareLoop<C> {
         // anchor go exactly as a rewind takes them; the pre-request
         // estimate below re-measures over the machine's full history
         // (injections included) and re-feeds the machine.
-        let steered = self.steering.drain_waiting();
+        let mut steered = self.steering.drain_waiting();
+        steered.extend(std::mem::take(&mut self.deferred_steering));
         if !steered.is_empty() {
             crate::tracing_spans::event_steering_drain(steered.len());
             for message in steered {
@@ -3413,6 +3886,12 @@ impl<C: ApiClient> crate::engine::core::Loop for BareLoop<C> {
         let run_span = crate::tracing_spans::agent_run_span(self.session.id, &self.client.model());
         Box::pin(
             async move {
+                if self.machine.is_paused() {
+                    return Err(LoopError::InvalidInput(
+                        "the loop is paused; resume it from a checkpoint to continue the run"
+                            .to_string(),
+                    ));
+                }
                 let session_is_new = self.session.session_start.is_none();
 
                 if session_is_new {
@@ -3442,6 +3921,8 @@ impl<C: ApiClient> crate::engine::core::Loop for BareLoop<C> {
                 self.notify_run_start();
                 if let Some(gate) = &self.budget_gate {
                     gate.begin();
+                    self.apply_deferred_tallies();
+                    self.deferred_tallies = None;
                     self.budget_run_started = Some(self.managers.clock().monotonic());
                 }
                 self.steering.open_run();
@@ -3474,7 +3955,8 @@ impl<C: ApiClient> crate::engine::core::Loop for BareLoop<C> {
                     return Err(e);
                 }
                 #[cfg(feature = "hooks")]
-                if self.machine.turns_taken() < run_config.max_turns
+                if !self.machine.is_paused()
+                    && self.machine.turns_taken() < run_config.max_turns
                     && let Some(action) = self.collect_followup()
                 {
                     let crate::hooks::PostRunAction::FollowUp { prompt, origin } = action;

@@ -318,6 +318,32 @@ pub struct BudgetWarn {
     pub limit: u64,
 }
 
+/// A budget gate's running tallies at a point in time, for a checkpoint.
+///
+/// The three counters the gate has counted since
+/// [`begin`](BudgetGate::begin) — tokens spent, cost spent in micro-USD,
+/// and turns ended — read by [`BudgetGate::tallies`] and put back by
+/// [`BudgetGate::restore_tallies`], so a run resumed from a checkpoint is
+/// budgeted from where the paused one left off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BudgetTallies {
+    /// Input plus output tokens the gate has counted.
+    ///
+    /// The sum behind the token limit, in tokens.
+    pub spent_tokens: u64,
+
+    /// Cost the gate has counted, in millionths of a US dollar.
+    ///
+    /// The sum behind the cost limit, in micro-dollars; `0` when no
+    /// price table priced a usage.
+    pub spent_usd_micro: u64,
+
+    /// Turns the gate has seen end.
+    ///
+    /// The count behind the turn limit, one per completed turn.
+    pub turns: u64,
+}
+
 /// The accumulator and threshold evaluator for one budget set.
 ///
 /// The engine begins a run (`begin` with the clock's now), feeds it
@@ -492,6 +518,58 @@ impl BudgetGate {
     pub fn begin(&self) {
         if let Ok(mut state) = self.state.lock() {
             *state = GateState::default();
+        }
+    }
+
+    /// The gate's running tallies, for a checkpoint to carry.
+    ///
+    /// What the gate has counted since [`begin`](Self::begin): the tokens
+    /// and the cost spent, and the turns ended. The warning latches are
+    /// not part of it — a resumed run may hear a warning again, which is
+    /// the safe direction.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use loopctl::budget::{BudgetGate, BudgetLimits};
+    /// let gate = BudgetGate::new(BudgetLimits::default());
+    /// gate.observe_usage(10, 5);
+    /// assert_eq!(gate.tallies().spent_tokens, 15);
+    /// ```
+    #[must_use]
+    pub fn tallies(&self) -> BudgetTallies {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        BudgetTallies {
+            spent_tokens: state.spent_tokens,
+            spent_usd_micro: state.spent_usd_micro,
+            turns: state.turns,
+        }
+    }
+
+    /// Restore tallies a checkpoint carried, so a resumed run is budgeted
+    /// from where the paused one left off rather than from zero.
+    ///
+    /// Sets the three counters and nothing else: the warning latches stay
+    /// as they are, so a warning the paused run already heard may sound
+    /// once more, which is the safe direction.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use loopctl::budget::{BudgetGate, BudgetLimits, BudgetTallies};
+    /// let gate = BudgetGate::new(BudgetLimits::default());
+    /// gate.restore_tallies(BudgetTallies { spent_tokens: 100, spent_usd_micro: 0, turns: 2 });
+    /// gate.observe_usage(1, 0);
+    /// assert_eq!(gate.tallies().spent_tokens, 101, "counted on from the restored figure");
+    /// ```
+    pub fn restore_tallies(&self, tallies: BudgetTallies) {
+        if let Ok(mut state) = self.state.lock() {
+            state.spent_tokens = tallies.spent_tokens;
+            state.spent_usd_micro = tallies.spent_usd_micro;
+            state.turns = tallies.turns;
         }
     }
 

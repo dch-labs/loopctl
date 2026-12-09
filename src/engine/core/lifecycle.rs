@@ -618,6 +618,17 @@ pub struct Run {
     /// as ordinary runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub followup_origin: Option<String>,
+
+    /// The turn a paused run stopped after, when it paused.
+    ///
+    /// `None` for a run that ran to its end, failed, or was cancelled; a
+    /// paused run returns from the driver as `Ok` with
+    /// [`stop_reason`](Self::stop_reason) `None` and this set. The loop
+    /// resumed from the run's checkpoint is un-parked to the step that
+    /// follows that turn; the run its host starts there is a new record
+    /// over the committed history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_at: Option<usize>,
 }
 
 impl Run {
@@ -660,6 +671,7 @@ impl Run {
             config: config.clone(),
             stop_reason: None,
             followup_origin: None,
+            paused_at: None,
         }
     }
 
@@ -936,6 +948,8 @@ pub trait Loop: Send + Sync {
     ///
     /// - [`LoopError::Cancelled`] — if the session was cancelled.
     /// - [`LoopError::MaxTurnsExceeded`] — if the turn limit was reached.
+    /// - [`LoopError::InvalidInput`] — on a paused loop: `BareLoop` refuses
+    ///   `run()` on a parked machine until it is resumed from a checkpoint.
     /// - Any error returned by the turn loop or [`finalize`](Self::finalize).
     fn run<'a>(
         &'a mut self,

@@ -15835,17 +15835,24 @@ async fn retention_rides_the_dispatch_path_without_a_pipeline() {
         auto_compact: false,
     };
     let _ = machine.next_step(policy);
+    // A configured bundle is how a host says "no default profile": a
+    // default one would now wire the middleware over a machine past
+    // Start, exactly as for a fresh loop.
+    let managers =
+        crate::managers::LoopManagers::new().with_observer(Arc::new(RunEndRatioRecorder {
+            ratios: Arc::new(Mutex::new(Vec::new())),
+        }));
     let mut loop_ = BareLoop::from_machine_with_managers(
         machine,
         SessionConfig::default(),
         Arc::clone(&client),
         registry,
-        crate::managers::LoopManagers::new(),
+        managers,
     );
     assert!(
         !pipeline_installed(&loop_),
-        "the fixture reaches the direct registry arm — a machine past Start \
-         skips the default wiring, so no pipeline is installed"
+        "the fixture reaches the direct registry arm — a configured bundle \
+         keeps the host's shape, so no pipeline is installed"
     );
     loop_
         .run(
@@ -21041,14 +21048,17 @@ async fn the_deadline_race_ranks_cancellation_ahead_of_the_timer() {
     cancel.cancel();
     let mut stream = futures::stream::pending::<Result<HandlerEvent, StreamHandlerError>>();
 
-    let result = next_before_deadline(&mut stream, anchored.deadline(), anchored, &cancel).await;
+    let pause = crate::cancel::PauseSignal::new();
+    let result =
+        next_before_deadline(&mut stream, anchored.deadline(), anchored, &cancel, &pause).await;
     assert!(
         matches!(result, Err(LoopError::Cancelled)),
         "with the deadline passed and the run cancelled in the same instant, cancellation outranks the timer: {result:?}"
     );
 
     let live = crate::cancel::CancelSignal::new();
-    let result = next_before_deadline(&mut stream, anchored.deadline(), anchored, &live).await;
+    let result =
+        next_before_deadline(&mut stream, anchored.deadline(), anchored, &live, &pause).await;
     match result {
         Err(LoopError::Api(message)) => assert!(
             message.contains("request timed out"),
@@ -21319,5 +21329,963 @@ async fn test_bare_loop_refuses_provider_tools_on_an_unsupported_client() {
     assert!(
         !text.contains("unknown tool"),
         "the refusal is the client's, not a tool-loop failure: {text}"
+    );
+}
+
+/// A tool that asks the run to pause while its call is in flight, so the
+/// pause lands at the step boundary after the tool phase.
+#[cfg(feature = "testing")]
+struct PausingTool {
+    /// The run's pause signal.
+    pause: Arc<crate::cancel::PauseSignal>,
+}
+
+#[cfg(feature = "testing")]
+impl Tool for PausingTool {
+    fn name(&self) -> &'static str {
+        "pause_here"
+    }
+
+    fn description(&self) -> &'static str {
+        "Ask this run to pause at the step boundary after this call"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            tool: "pause_here".into(),
+            description: self.description().into(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    fn call(
+        &self,
+        _input: Value,
+        _ctx: &ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send + '_>> {
+        self.pause.pause();
+        Box::pin(async { Ok(ToolOutput::text("pausing")) })
+    }
+}
+
+/// A loop whose first turn calls `pause_here` and whose second, never
+/// reached before the pause, would answer in text.
+#[cfg(feature = "testing")]
+fn loop_that_pauses_after_turn_one(
+    managers: LoopManagers,
+) -> (
+    BareLoop<crate::testing::MockApiClient>,
+    Arc<crate::cancel::PauseSignal>,
+) {
+    use crate::testing::{MockApiClient, MockResponse, MockToolCall};
+    let client = MockApiClient::new("test-model").with_responses(vec![
+        MockResponse {
+            text: String::new(),
+            tool_call: Some(MockToolCall {
+                id: "call-1".to_string(),
+                name: "pause_here".to_string(),
+                input: json!({}),
+            }),
+            stop_reason: "tool_use".to_string(),
+        },
+        MockResponse {
+            text: "never reached before the pause".to_string(),
+            tool_call: None,
+            stop_reason: "end_turn".to_string(),
+        },
+    ]);
+    let agent = BareLoop::new_with_managers(
+        Arc::new(client),
+        ToolRegistry::new(),
+        make_config(),
+        managers,
+    );
+    let pause = agent.pause_signal();
+    agent.tool_registry().register(PausingTool {
+        pause: Arc::clone(&pause),
+    });
+    (agent, pause)
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_pause_parks_the_machine_without_an_error() {
+    use crate::engine::core::MachineState;
+    let (mut agent, _) = loop_that_pauses_after_turn_one(LoopManagers::new());
+
+    let run = agent
+        .run("work, then stop cleanly", &RunConfig::default())
+        .await
+        .expect("a paused run returns Ok, not an error");
+    assert_eq!(run.stop_reason, None, "a pause is not a failure");
+    assert_eq!(
+        run.paused_at,
+        Some(1),
+        "the run stopped after its first turn"
+    );
+    assert!(agent.machine.is_paused(), "the machine is parked");
+    assert_eq!(
+        agent.machine.state(),
+        MachineState::Paused {
+            prior: Box::new(MachineState::Start),
+        },
+        "parked with the step the pause pre-empted: the machine's ready-for-the-next-call \
+         state, which follows every completed tool phase"
+    );
+    assert_eq!(
+        agent.machine.turns_taken(),
+        1,
+        "one turn completed before the park"
+    );
+    assert!(
+        !matches!(agent.machine.state(), MachineState::Terminal(_)),
+        "parked is not terminal: the run resumes"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_resumed_run_continues_from_the_parked_step() {
+    use crate::testing::{MockApiClient, MockResponse};
+    let (mut agent, _) = loop_that_pauses_after_turn_one(LoopManagers::new());
+    agent
+        .run("work, then stop cleanly", &RunConfig::default())
+        .await
+        .expect("paused");
+    let checkpoint = agent.checkpoint().expect("a parked loop checkpoints");
+
+    let client = MockApiClient::new("test-model").with_responses(vec![MockResponse {
+        text: "resumed answer".to_string(),
+        tool_call: None,
+        stop_reason: "end_turn".to_string(),
+    }]);
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(client),
+        ToolRegistry::new(),
+        LoopManagers::new(),
+    )
+    .expect("a parked checkpoint resumes");
+    assert!(
+        !resumed.machine.is_paused(),
+        "resuming un-parks the machine"
+    );
+    let step = resumed.machine.next_step(resumed.machine_policy());
+    assert!(
+        matches!(step, crate::engine::core::MachineStep::CallLLM { turn: 1 }),
+        "the next step is the model call for the turn after the completed one: {step:?}"
+    );
+    assert_eq!(
+        resumed.session.current_run().map(|run| run.paused_at),
+        Some(Some(1)),
+        "the paused run is the session's current run until the resumed one starts"
+    );
+    let run = resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect("the resumed run completes");
+    assert_eq!(
+        run.output.as_deref(),
+        Some("resumed answer"),
+        "turn 2 was served by the scripted answer"
+    );
+    assert_eq!(run.paused_at, None, "the resumed run ran to its end");
+    let mut requests = resumed.client.captured_requests();
+    requests.extend(resumed.client.captured_stream_requests());
+    let turn_two = requests
+        .iter()
+        .find(|request| request.messages.len() >= 3)
+        .expect("turn 2's request left with the history behind it");
+    assert!(
+        turn_two
+            .messages
+            .iter()
+            .any(|message| message.role == Role::Assistant
+                && !message.tool_call_parts().is_empty()),
+        "the resumed request carries the paused run's assistant tool call"
+    );
+    assert!(
+        turn_two.messages.iter().any(|message| message
+            .parts
+            .iter()
+            .any(|part| matches!(part, MessagePart::ToolResult { .. }))),
+        "and the tool result that answered it"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_resume_rewires_the_default_profile() {
+    use crate::capabilities::PipelineAware as _;
+    let (mut agent, _) = loop_that_pauses_after_turn_one(LoopManagers::new());
+    agent
+        .run("work, then stop cleanly", &RunConfig::default())
+        .await
+        .expect("paused");
+    let checkpoint = agent.checkpoint().expect("a parked loop checkpoints");
+    let answer = || {
+        Arc::new(
+            crate::testing::MockApiClient::new("test-model").with_responses(vec![
+                crate::testing::MockResponse {
+                    text: "done".to_string(),
+                    tool_call: None,
+                    stop_reason: "end_turn".to_string(),
+                },
+            ]),
+        )
+    };
+
+    let fresh = BareLoop::resume(
+        checkpoint.clone(),
+        make_config(),
+        answer(),
+        ToolRegistry::new(),
+        LoopManagers::new(),
+    )
+    .expect("resumes over default managers");
+    assert_eq!(
+        fresh.contributors.len(),
+        1,
+        "the default profile's goal reminder rides the resumed run as it would a fresh one"
+    );
+    assert!(
+        fresh.managers.pipeline().is_some(),
+        "the default middleware is installed on the resumed run"
+    );
+
+    #[cfg(feature = "hooks")]
+    {
+        let hook = ReasonCaptureHook::new();
+        let hooked = BareLoop::resume(
+            checkpoint.clone(),
+            make_config(),
+            answer(),
+            ToolRegistry::new(),
+            LoopManagers::new().with_hook_executor(Arc::new(HookExecutor::new().with_hook(hook))),
+        )
+        .expect("resumes over a bundle with hooks");
+        assert!(
+            hooked.contributors.is_empty(),
+            "hooks are the host's shape too: no goal reminder wired over them"
+        );
+        assert!(hooked.managers.pipeline().is_none());
+    }
+
+    let recorder = Arc::new(RunEndRatioRecorder {
+        ratios: Arc::new(Mutex::new(Vec::new())),
+    });
+    let configured = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        answer(),
+        ToolRegistry::new(),
+        LoopManagers::new().with_observer(recorder),
+    )
+    .expect("resumes over configured managers");
+    assert!(
+        configured.contributors.is_empty(),
+        "a host who configured the managers keeps the shape they chose"
+    );
+    assert!(
+        configured.managers.pipeline().is_none(),
+        "no middleware is wired over a configured bundle"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_resume_refuses_a_checkpoint_that_is_not_parked() {
+    use crate::engine::core::{Checkpoint, LoopMachine, MachineState};
+    let running = Checkpoint {
+        machine: LoopMachine::from_history(vec![Message::user("mid-run")]),
+        session_id: uuid::Uuid::new_v4(),
+        run: Run::new("mid-run", &RunConfig::default()),
+        budget_tallies: None,
+        pending_ask: None,
+        steering_leftovers: Vec::new(),
+        anchor: None,
+        calibration: crate::engine::bare::EstimateCalibration::identity(),
+        last_advertised_surface: None,
+    };
+    assert!(
+        !running.machine.is_paused(),
+        "the fixture is a running machine, not a parked one"
+    );
+    let error = BareLoop::resume(
+        running,
+        make_config(),
+        Arc::new(crate::testing::MockApiClient::new("test-model")),
+        ToolRegistry::new(),
+        LoopManagers::new(),
+    )
+    .err()
+    .expect("a checkpoint of a running machine is refused");
+    assert!(
+        matches!(&error, LoopError::InvalidInput(message) if message.contains("not paused")),
+        "{error}"
+    );
+
+    let (mut agent, _) = loop_that_pauses_after_turn_one(LoopManagers::new());
+    agent
+        .run("work, then stop cleanly", &RunConfig::default())
+        .await
+        .expect("paused");
+    let parked = agent.checkpoint().expect("parked");
+    assert!(
+        matches!(parked.machine.state(), MachineState::Paused { .. }),
+        "and a parked one is what resume takes"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_resume_restores_budget_tallies_and_calibration() {
+    use crate::budget::{BudgetGate, BudgetLimits};
+    let (mut agent, _) = loop_that_pauses_after_turn_one(LoopManagers::new());
+    agent = agent.with_budget_gate(BudgetGate::new(BudgetLimits {
+        tokens: Some(1_000_000),
+        turns: Some(10),
+        ..Default::default()
+    }));
+    agent
+        .run("work, then stop cleanly", &RunConfig::default())
+        .await
+        .expect("paused");
+    let gate = agent.budget_gate.as_ref().expect("the gate is installed");
+    let tallies = gate.tallies();
+    assert_eq!(tallies.turns, 1, "the gate counted the turn that completed");
+    let calibration = agent.calibration.clone();
+    let anchor = agent.anchor.clone();
+    let checkpoint = agent.checkpoint().expect("a parked loop checkpoints");
+    assert_eq!(
+        checkpoint.budget_tallies,
+        Some(tallies),
+        "the checkpoint carries the tallies"
+    );
+    assert_eq!(checkpoint.calibration.ratio_bp, calibration.ratio_bp);
+    assert_eq!(checkpoint.calibration.calibrated, calibration.calibrated);
+
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(crate::testing::MockApiClient::new("test-model")),
+        ToolRegistry::new(),
+        LoopManagers::new(),
+    )
+    .expect("resumes");
+    resumed = resumed.with_budget_gate(BudgetGate::new(BudgetLimits {
+        tokens: Some(1_000_000),
+        turns: Some(10),
+        ..Default::default()
+    }));
+    assert_eq!(
+        resumed.budget_gate.as_ref().map(BudgetGate::tallies),
+        Some(tallies),
+        "the resumed gate counts from where the paused one left off"
+    );
+    assert_eq!(
+        resumed.calibration.ratio_bp, calibration.ratio_bp,
+        "calibration carried"
+    );
+    assert_eq!(resumed.calibration.calibrated, calibration.calibrated);
+    assert_eq!(
+        resumed.anchor.as_ref().map(|a| a.input_tokens),
+        anchor.as_ref().map(|a| a.input_tokens),
+        "the usage anchor carried"
+    );
+}
+
+#[cfg(feature = "hooks")]
+#[tokio::test]
+async fn test_hooks_and_observers_see_run_end_reason_paused() {
+    use crate::engine::core::MachineState;
+    struct PausedAtRecorder {
+        seen: Mutex<Vec<Option<usize>>>,
+    }
+    impl crate::observer::LoopObserver for PausedAtRecorder {
+        fn name(&self) -> &'static str {
+            "paused-at-recorder"
+        }
+        fn on_run_end(&self, ctx: &crate::observer::RunEndContext) {
+            crate::error::recover_guard(self.seen.lock()).push(ctx.paused_at);
+        }
+    }
+    let hook = ReasonCaptureHook::new();
+    let executor = Arc::new(HookExecutor::new().with_hook(hook.clone()));
+    let recorder = Arc::new(PausedAtRecorder {
+        seen: Mutex::new(Vec::new()),
+    });
+    let (mut agent, _) = loop_that_pauses_after_turn_one(
+        LoopManagers::new().with_observer(Arc::clone(&recorder) as _),
+    );
+    agent.set_hook_executor(executor);
+
+    let run = agent
+        .run("work, then stop cleanly", &RunConfig::default())
+        .await
+        .expect("paused");
+    assert_eq!(run.paused_at, Some(1));
+    assert_eq!(
+        hook.captured(),
+        Some(RunEndReason::Paused),
+        "the hook reads the pause as its own end reason"
+    );
+    let seen = crate::error::recover_guard(recorder.seen.lock()).clone();
+    assert_eq!(
+        seen,
+        vec![Some(1)],
+        "the observer's run-end context carries paused_at"
+    );
+    assert!(
+        agent.machine.is_paused() && matches!(agent.machine.state(), MachineState::Paused { .. })
+    );
+}
+
+#[cfg(all(feature = "streaming", feature = "testing"))]
+struct PartialThenHangClient {
+    /// Set once the stream has been polled, so the test knows the deltas left.
+    entered: Arc<AtomicBool>,
+}
+
+#[cfg(all(feature = "streaming", feature = "testing"))]
+impl ApiClient for PartialThenHangClient {
+    fn model(&self) -> String {
+        "test-model".to_string()
+    }
+    fn set_model(&self, _model: &str) -> bool {
+        false
+    }
+    fn stream_messages(
+        &self,
+        _request: &crate::api::StreamRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = Result<StreamEvent, ApiError>> + Send + 'static>> {
+        use futures::StreamExt as _;
+        self.entered.store(true, Ordering::SeqCst);
+        let head = futures::stream::iter(vec![
+            Ok(StreamEvent::MessageStart(MessageStart {
+                message: MessageMetadata {
+                    id: "msg_p".into(),
+                    role: "assistant".into(),
+                    model: "test-model".into(),
+                },
+            })),
+            Ok(StreamEvent::IndexedDelta(IndexedDelta {
+                index: 0,
+                delta: DeltaPart::Text {
+                    text: "partial delta never committed".to_string(),
+                },
+            })),
+        ]);
+        Box::pin(head.chain(futures::stream::pending()))
+    }
+    fn create_message(
+        &self,
+        _request: &crate::api::StreamRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<crate::api::NonStreamingResponse, ApiError>> + Send + '_>>
+    {
+        Box::pin(std::future::pending())
+    }
+}
+
+#[cfg(all(feature = "streaming", feature = "testing"))]
+#[tokio::test]
+async fn test_paused_stream_does_not_commit_partial_deltas() {
+    use crate::engine::core::MachineState;
+    use crate::message::Role;
+    // A plain turn reads the stream under no engine deadline, and a
+    // document turn under one (its lookup drew on the budget): the pause
+    // must cut the stream through both race shapes.
+    for with_document in [false, true] {
+        let entered = Arc::new(AtomicBool::new(false));
+        // A timed handler gives a document turn an engine deadline; the
+        // passthrough one is untimed, so a plain turn reads under none.
+        let managers = if with_document {
+            LoopManagers::new().with_stream_handler(
+                crate::stream::handler::StreamHandler::new().with_timeout_config(
+                    crate::stream::handler::StreamTimeoutConfig {
+                        initial_event_timeout: std::time::Duration::from_secs(10),
+                        per_event_timeout: std::time::Duration::from_secs(10),
+                        total_stream_timeout: std::time::Duration::from_secs(30),
+                        ..Default::default()
+                    },
+                ),
+            )
+        } else {
+            LoopManagers::new()
+        };
+        let mut agent = BareLoop::new_with_managers(
+            Arc::new(PartialThenHangClient {
+                entered: Arc::clone(&entered),
+            }),
+            ToolRegistry::new(),
+            make_config(),
+            managers,
+        );
+        if with_document {
+            agent.set_attachment(Arc::new(
+                crate::attachment::DocumentAttachment::new("spec.pdf", b"%PDF-1.5".to_vec(), 100)
+                    .expect("within the cap"),
+            ));
+        }
+        agent.set_turn_mode(TurnMode::Streaming);
+        let pause = agent.pause_signal();
+        let pauser = tokio::spawn(async move {
+            while !entered.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            pause.pause();
+        });
+
+        let run = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            agent.run("stream a while", &RunConfig::default()),
+        )
+        .await
+        .expect("the pause cuts the stream, so the run ends")
+        .expect("a paused stream is not an error");
+        pauser.await.expect("the pauser task joins");
+        assert_eq!(run.stop_reason, None);
+        assert_eq!(run.paused_at, Some(0), "no turn completed before the cut");
+        let checkpoint = agent.checkpoint().expect("parked");
+        assert!(
+            matches!(
+                &checkpoint.machine.state(),
+                MachineState::Paused { prior }
+                    if matches!(**prior, MachineState::AwaitingModel { .. })
+            ),
+            "parked in AwaitingModel: the cut turn is the one resumed: {:?}",
+            checkpoint.machine.state()
+        );
+        assert!(
+            checkpoint
+                .machine
+                .full_history()
+                .iter()
+                .all(|message| message.role != Role::Assistant),
+            "no partial assistant message was committed"
+        );
+    }
+}
+
+/// A tool that offers a steering message and then asks the run to pause,
+/// so the message is still in the slot when the run parks.
+#[cfg(feature = "testing")]
+struct SteerThenPauseTool {
+    /// The run's steering slot.
+    steering: Arc<Steering>,
+    /// The run's pause signal.
+    pause: Arc<crate::cancel::PauseSignal>,
+    /// The words offered, for the test to expect on the resumed wire.
+    words: &'static str,
+}
+
+#[cfg(feature = "testing")]
+impl Tool for SteerThenPauseTool {
+    fn name(&self) -> &'static str {
+        "steer_then_pause"
+    }
+
+    fn description(&self) -> &'static str {
+        "Offer one steering message, then ask this run to pause"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            tool: "steer_then_pause".into(),
+            description: self.description().into(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    fn call(
+        &self,
+        _input: Value,
+        _ctx: &ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send + '_>> {
+        let steering = Arc::clone(&self.steering);
+        let pause = Arc::clone(&self.pause);
+        let words = self.words;
+        Box::pin(async move {
+            assert!(
+                steering.push(Message::user(words)),
+                "the run is in flight, so the slot takes the message"
+            );
+            pause.pause();
+            Ok(ToolOutput::text("steered, pausing"))
+        })
+    }
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_checkpoint_carries_undrained_steering_into_the_resumed_request() {
+    use crate::testing::{MockApiClient, MockResponse, MockToolCall};
+    let client = MockApiClient::new("test-model").with_responses(vec![MockResponse {
+        text: String::new(),
+        tool_call: Some(MockToolCall {
+            id: "call-1".to_string(),
+            name: "steer_then_pause".to_string(),
+            input: json!({}),
+        }),
+        stop_reason: "tool_use".to_string(),
+    }]);
+    let mut agent = BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config());
+    let steering = agent.steering();
+    let pause = agent.pause_signal();
+    agent.tool_registry().register(SteerThenPauseTool {
+        steering,
+        pause,
+        words: "the file is generated",
+    });
+    agent
+        .run("work, then stop cleanly", &RunConfig::default())
+        .await
+        .expect("paused after the tool phase");
+    let checkpoint = agent.checkpoint().expect("parked");
+    assert_eq!(
+        checkpoint
+            .steering_leftovers
+            .iter()
+            .map(Message::text_content)
+            .collect::<Vec<_>>(),
+        vec!["the file is generated".to_string()],
+        "the checkpoint drains the slot: the paused run never reached the boundary that would"
+    );
+
+    let client = MockApiClient::new("test-model").with_responses(vec![MockResponse {
+        text: "resumed answer".to_string(),
+        tool_call: None,
+        stop_reason: "end_turn".to_string(),
+    }]);
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(client),
+        ToolRegistry::new(),
+        LoopManagers::new(),
+    )
+    .expect("resumes");
+    resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect("the resumed run completes");
+    let requests = resumed.client.captured_requests();
+    let stream_requests = resumed.client.captured_stream_requests();
+    let carried = requests
+        .iter()
+        .chain(stream_requests.iter())
+        .filter(|request| request.messages.len() >= 3)
+        .flat_map(|request| request.messages.iter())
+        .filter(|message| message.text_content().contains("the file is generated"))
+        .count();
+    assert_eq!(
+        carried, 1,
+        "the leftover steering rides the first resumed request exactly once"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_resumed_run_counts_from_the_paused_tallies_once_it_runs() {
+    use crate::budget::{BudgetGate, BudgetLimits};
+    use crate::testing::{MockApiClient, MockResponse};
+    let limits = || BudgetLimits {
+        tokens: Some(1_000_000),
+        turns: Some(10),
+        ..Default::default()
+    };
+    let (mut agent, _) = loop_that_pauses_after_turn_one(LoopManagers::new());
+    agent = agent.with_budget_gate(BudgetGate::new(limits()));
+    agent
+        .run("work, then stop cleanly", &RunConfig::default())
+        .await
+        .expect("paused");
+    let paused = agent
+        .budget_gate
+        .as_ref()
+        .map(BudgetGate::tallies)
+        .expect("the gate is installed");
+    let checkpoint = agent.checkpoint().expect("a parked loop checkpoints");
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(
+            MockApiClient::new("test-model").with_responses(vec![MockResponse {
+                text: "resumed answer".to_string(),
+                tool_call: None,
+                stop_reason: "end_turn".to_string(),
+            }]),
+        ),
+        ToolRegistry::new(),
+        LoopManagers::new(),
+    )
+    .expect("resumes");
+    resumed = resumed.with_budget_gate(BudgetGate::new(limits()));
+
+    resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect("the resumed run completes");
+
+    let after = resumed
+        .budget_gate
+        .as_ref()
+        .map(BudgetGate::tallies)
+        .expect("the gate is installed");
+    assert_eq!(
+        after.turns,
+        paused.turns + 1,
+        "the resumed turn counts on from the paused tallies: the run's begin() must not reset them"
+    );
+    assert!(
+        after.spent_tokens > paused.spent_tokens,
+        "the resumed turn's tokens count on from the paused tallies: paused {}, after {}",
+        paused.spent_tokens,
+        after.spent_tokens
+    );
+}
+
+#[cfg(all(feature = "testing", feature = "hooks"))]
+struct FollowUpOnEveryEndHook;
+
+#[cfg(all(feature = "testing", feature = "hooks"))]
+impl Hook for FollowUpOnEveryEndHook {
+    fn name(&self) -> &'static str {
+        "follow-up-on-every-end"
+    }
+    fn on_run_followup(
+        &self,
+        _ctx: &crate::hooks::context::RunEndContext,
+    ) -> Option<crate::hooks::PostRunAction> {
+        Some(crate::hooks::PostRunAction::FollowUp {
+            prompt: "and then?".to_string(),
+            origin: "hook:follow-up-on-every-end".to_string(),
+        })
+    }
+}
+
+#[cfg(all(feature = "testing", feature = "hooks"))]
+#[tokio::test]
+async fn test_a_paused_run_is_not_offered_a_followup_turn() {
+    let (mut agent, _) = loop_that_pauses_after_turn_one(LoopManagers::new().with_hook_executor(
+        Arc::new(HookExecutor::new().with_hook(Arc::new(FollowUpOnEveryEndHook))),
+    ));
+
+    let run = agent
+        .run("work, then stop cleanly", &RunConfig::default())
+        .await
+        .expect("a paused run returns Ok, not an error");
+
+    assert_eq!(run.paused_at, Some(1));
+    assert_eq!(
+        run.followup_origin, None,
+        "no follow-up was injected into the paused run"
+    );
+    assert_eq!(
+        agent.machine.state(),
+        MachineState::Paused {
+            prior: Box::new(MachineState::Start)
+        },
+        "the park is exactly where the pause left it"
+    );
+    let checkpoint = agent.checkpoint().expect("parked");
+    assert!(
+        checkpoint
+            .machine
+            .full_history()
+            .iter()
+            .all(|message| message.text_content() != "and then?"),
+        "the hook's prompt never reached the history"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_the_run_on_a_resumed_loop_is_a_new_run_over_the_committed_history() {
+    use crate::testing::{MockApiClient, MockResponse};
+    let (mut agent, _) = loop_that_pauses_after_turn_one(LoopManagers::new());
+    agent
+        .run("work, then stop cleanly", &RunConfig::default())
+        .await
+        .expect("paused");
+    let checkpoint = agent.checkpoint().expect("a parked loop checkpoints");
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(
+            MockApiClient::new("test-model").with_responses(vec![MockResponse {
+                text: "resumed answer".to_string(),
+                tool_call: None,
+                stop_reason: "end_turn".to_string(),
+            }]),
+        ),
+        ToolRegistry::new(),
+        LoopManagers::new(),
+    )
+    .expect("resumes");
+
+    let run = resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect("the resumed run completes");
+
+    assert_eq!(
+        run.input, "continue",
+        "the run on the resumed loop is the host's new run"
+    );
+    assert_eq!(
+        run.turn_count(),
+        1,
+        "its turn counter restarted: one turn of its own"
+    );
+    assert_eq!(
+        resumed.machine.turns_taken(),
+        1,
+        "and the machine's counter with it"
+    );
+    let mut requests = resumed.client.captured_requests();
+    requests.extend(resumed.client.captured_stream_requests());
+    let first = requests.first().expect("the resumed run left a request");
+    let last = first.messages.last().expect("the request carries messages");
+    assert_eq!(
+        last.text_content(),
+        "continue",
+        "the host's input is the last message the resumed model call sees"
+    );
+    assert!(
+        first
+            .messages
+            .iter()
+            .any(|message| message.role == Role::Assistant
+                && !message.tool_call_parts().is_empty()),
+        "ahead of it rides the paused run's committed tool-call turn"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_run_on_a_parked_loop_is_refused_and_leaves_the_park_intact() {
+    let (mut agent, _) = loop_that_pauses_after_turn_one(LoopManagers::new());
+    agent
+        .run("work, then stop cleanly", &RunConfig::default())
+        .await
+        .expect("paused");
+    let history_len = agent.machine.full_history().len();
+    let runs_before = agent.session.runs.len();
+
+    let error = agent
+        .run("and again?", &RunConfig::default())
+        .await
+        .expect_err("a parked loop refuses run() rather than un-parking it");
+
+    assert!(
+        matches!(&error, LoopError::InvalidInput(message) if message.contains("paused")),
+        "{error}"
+    );
+    assert_eq!(
+        agent.machine.state(),
+        MachineState::Paused {
+            prior: Box::new(MachineState::Start)
+        },
+        "the park, prior and all, is where the pause left it"
+    );
+    assert_eq!(
+        agent.machine.turns_taken(),
+        1,
+        "the turn counter was not reset"
+    );
+    assert_eq!(
+        agent.machine.full_history().len(),
+        history_len,
+        "the refused input never reached the history"
+    );
+    assert_eq!(
+        agent.session.runs.len(),
+        runs_before,
+        "no run record was minted"
+    );
+    assert!(
+        agent.checkpoint().is_some(),
+        "the loop still checkpoints for a resume"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_restored_anchor_survives_the_first_prepared_turn_over_the_same_tool_surface() {
+    use crate::testing::MockApiClient;
+    let (mut agent, _) = loop_that_pauses_after_turn_one(LoopManagers::new());
+    agent
+        .run("work, then stop cleanly", &RunConfig::default())
+        .await
+        .expect("paused");
+    let anchor = agent
+        .anchor
+        .clone()
+        .expect("the served turn left an anchor");
+    let checkpoint = agent.checkpoint().expect("a parked loop checkpoints");
+
+    let same_surface = ToolRegistry::new();
+    same_surface.register(PausingTool {
+        pause: Arc::new(crate::cancel::PauseSignal::new()),
+    });
+    let mut resumed = BareLoop::resume(
+        checkpoint.clone(),
+        make_config(),
+        Arc::new(MockApiClient::new("test-model")),
+        same_surface,
+        LoopManagers::new(),
+    )
+    .expect("resumes");
+    resumed.arm_first_turn().await.expect("arms");
+    assert_eq!(
+        resumed.anchor.as_ref().map(|a| a.input_tokens),
+        Some(anchor.input_tokens),
+        "the same advertised surface keeps the restored anchor through the first preparation"
+    );
+
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(MockApiClient::new("test-model")),
+        ToolRegistry::new(),
+        LoopManagers::new(),
+    )
+    .expect("resumes");
+    resumed.arm_first_turn().await.expect("arms");
+    assert!(
+        resumed.anchor.is_none(),
+        "a different surface drops it, as it would on any loop"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn a_checkpoint_carries_the_anchor_through_serde() {
+    let (mut agent, _) = loop_that_pauses_after_turn_one(LoopManagers::new());
+    agent
+        .run("work, then stop cleanly", &RunConfig::default())
+        .await
+        .expect("paused");
+    agent.anchor = Some(crate::engine::bare::UsageAnchor {
+        input_tokens: 50,
+        raw_payload: 80,
+        anchored_at_turn: 1,
+        model: "test-model".to_string(),
+    });
+    let checkpoint = agent.checkpoint().expect("a parked loop checkpoints");
+    let json = serde_json::to_string(&checkpoint).expect("serializes");
+    let back: crate::engine::core::Checkpoint = serde_json::from_str(&json).expect("deserializes");
+    let carried = back.anchor.expect("the anchor is on the wire");
+    assert_eq!(
+        (
+            carried.input_tokens,
+            carried.raw_payload,
+            carried.anchored_at_turn,
+            carried.model.as_str()
+        ),
+        (50, 80, 1, "test-model"),
+        "every figure of the anchor survives the round trip"
     );
 }

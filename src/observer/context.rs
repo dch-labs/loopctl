@@ -129,6 +129,14 @@ pub struct RunEndContext {
     /// [`output_tokens`](Self::output_tokens), never additional to it.
     /// `0` means no turn reported a reasoning share.
     pub reasoning_tokens: u64,
+
+    /// The turn a paused run stopped after, when the run paused.
+    ///
+    /// `None` for a run that ended — completed, failed, or cancelled;
+    /// `Some(turn)` for a run that returned cleanly to resume later, in
+    /// which case [`success`](Self::success) is `true` and
+    /// [`error`](Self::error) is `None`, since a pause is neither.
+    pub paused_at: Option<usize>,
 }
 
 impl RunEndContext {
@@ -155,6 +163,7 @@ impl RunEndContext {
     #[must_use]
     pub fn new(success: bool, error: Option<String>, total_turns: usize, duration_ms: u64) -> Self {
         Self {
+            paused_at: None,
             success,
             error,
             total_turns,
@@ -226,6 +235,27 @@ impl RunEndContext {
     #[must_use]
     pub fn with_calibration_ratio(mut self, ratio_bp: Option<u64>) -> Self {
         self.calibration_ratio_bp = ratio_bp;
+        self
+    }
+
+    /// Attach the turn a paused run stopped after.
+    ///
+    /// `None` for a run that ended; the field says what a pause carries.
+    /// The engine fills it from the run's own `paused_at`; this builder
+    /// exists for observers exercising their run-end handling against a
+    /// paused context.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use loopctl::observer::RunEndContext;
+    ///
+    /// let ctx = RunEndContext::new(true, None, 1, 40).with_paused_at(Some(1));
+    /// assert_eq!(ctx.paused_at, Some(1));
+    /// ```
+    #[must_use]
+    pub fn with_paused_at(mut self, paused_at: Option<usize>) -> Self {
+        self.paused_at = paused_at;
         self
     }
 

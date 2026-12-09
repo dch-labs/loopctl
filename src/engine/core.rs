@@ -8,9 +8,11 @@
 //! `crate::engine::core::Run`, `crate::engine::core::LoopMachine`, etc. remain
 //! stable.
 
+pub mod checkpoint;
 pub mod lifecycle;
 pub mod machine;
 pub mod outcome;
 
+pub use checkpoint::{AskTimeoutPolicy, Checkpoint, DurableAsk};
 pub use lifecycle::*;
 pub use machine::*;

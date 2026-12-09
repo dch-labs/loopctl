@@ -973,14 +973,19 @@ impl<C: ApiClient> BareLoop<C> {
     /// [`LoopManagers::with_pipeline`] composes with the default
     /// instead of being clobbered by it. A resumed
     /// machine past [`Start`](crate::engine::core::MachineState::Start)
-    /// is left untouched — the checkpoint's loop was configured before
-    /// serialization, and re-wiring it would change the resumed run's
-    /// shape.
+    /// is left untouched when the host configured the managers — the
+    /// loop's shape was chosen before serialization, and re-wiring it
+    /// would change the resumed run — but a default bundle gets the
+    /// profile, since a checkpoint carries neither contributors nor
+    /// pipelines and a resumed run should otherwise match a fresh one
+    /// ([`LoopManagers::is_default`](crate::managers::LoopManagers::is_default)
+    /// draws the line).
     pub(crate) fn wire_default_profile(&mut self) {
         if !matches!(
             self.machine.state(),
             crate::engine::core::MachineState::Start
-        ) {
+        ) && !self.managers.is_default()
+        {
             return;
         }
         if self.managers.pipeline().is_none()

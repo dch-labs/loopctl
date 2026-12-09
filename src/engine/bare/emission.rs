@@ -322,7 +322,8 @@ impl<C: ApiClient> BareLoop<C> {
     /// Notify hooks and observers that a run has ended.
     ///
     /// Carries the finished run, its duration, and the terminal error
-    /// when the run failed.
+    /// when the run failed — or, for a paused run, the turn it stopped
+    /// after as `paused_at`, with no error.
     pub(super) fn notify_run_end(
         &self,
         result: &Run,
@@ -347,6 +348,7 @@ impl<C: ApiClient> BareLoop<C> {
         let usage = Self::run_usage_totals(result);
         self.managers.observers().on_run_end(&RunEndContext {
             success: error.is_none(),
+            paused_at: result.paused_at,
             error: error.map(std::string::ToString::to_string),
             total_turns: result.turn_count(),
             duration_ms: Self::millis_u64(duration),
@@ -810,7 +812,9 @@ impl<C: ApiClient> BareLoop<C> {
     /// Derive the structured [`RunEndReason`] from the terminal error.
     ///
     /// Cancellation (signalled or carried by [`LoopError::Cancelled`]) takes
-    /// precedence; then the context-overflow family —
+    /// precedence, then a paused run (its record carries `paused_at`)
+    /// reads [`Paused`](RunEndReason::Paused) whatever the error; then the
+    /// context-overflow family —
     /// [`LoopError::ContextExceeded`], [`LoopError::CompactionFailed`],
     /// [`LoopError::CompactionStalled`] — maps to
     /// [`ContextOverflow`](RunEndReason::ContextOverflow),
@@ -822,6 +826,13 @@ impl<C: ApiClient> BareLoop<C> {
     pub(crate) fn run_end_reason(&self, error: Option<&LoopError>) -> RunEndReason {
         if self.is_cancelled() {
             return RunEndReason::Cancelled;
+        }
+        if self
+            .session
+            .current_run()
+            .is_some_and(|run| run.paused_at.is_some())
+        {
+            return RunEndReason::Paused;
         }
         match error {
             None => RunEndReason::Complete,

@@ -22922,6 +22922,16 @@ async fn test_a_failed_settle_answers_every_owed_call_before_the_run_ends() {
         ),
         "an error result answering the call: {history:?}"
     );
+    if let Some(MessagePart::ToolResult {
+        output: crate::message::ToolContent::Text(text),
+        ..
+    }) = history[call_at + 1].parts.first()
+    {
+        assert!(
+            text.contains("whether the tool ran is unknown"),
+            "the model is told the completion is unknown, not that the call never ran: {text}"
+        );
+    }
 }
 
 #[cfg(feature = "testing")]
@@ -22961,5 +22971,46 @@ async fn test_a_resumed_loop_before_its_first_run_hands_back_a_parked_checkpoint
         calls.load(Ordering::SeqCst),
         1,
         "the owed call is settled exactly once"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_a_checkpoint_taken_without_a_gate_hands_the_tallies_it_was_resumed_with_on() {
+    use crate::budget::{BudgetGate, BudgetLimits, BudgetTallies};
+
+    let carried = BudgetTallies {
+        spent_tokens: 120,
+        spent_usd_micro: 3,
+        turns: 1,
+        unpriced_usd: true,
+    };
+    let mut checkpoint = checkpoint_paused_before_the_tool_phase(Vec::new());
+    checkpoint.budget_tallies = Some(carried);
+    let resumed = resumed_over(checkpoint, Vec::new());
+    let again = resumed
+        .checkpoint()
+        .expect("parked: the loop stands on the owed step");
+    assert_eq!(
+        again.budget_tallies,
+        Some(carried),
+        "with no gate attached, the tallies a checkpoint brought ride on, latch included"
+    );
+
+    let client = crate::testing::MockApiClient::new("test-model");
+    let gate = BudgetGate::new(BudgetLimits::default());
+    let resumed_again = BareLoop::resume(
+        again,
+        make_config(),
+        Arc::new(client),
+        ToolRegistry::new(),
+        LoopManagers::new(),
+    )
+    .expect("resumes")
+    .with_budget_gate(gate);
+    assert_eq!(
+        resumed_again.budget_gate.as_ref().map(BudgetGate::tallies),
+        Some(carried),
+        "and the gate attached to the next resumed loop counts them in"
     );
 }

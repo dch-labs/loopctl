@@ -382,7 +382,10 @@ pub enum RunEndReason {
     /// with its history intact, and a loop resumed from the run's
     /// checkpoint continues from the step the pause pre-empted. A paused
     /// end is not offered a follow-up turn: `on_run_followup` is not
-    /// consulted for it.
+    /// consulted for it. Cancellation takes precedence: a cancel signalled
+    /// before the run-end hook runs — while finalization still awaits, for
+    /// instance — is read as [`Cancelled`](RunEndReason::Cancelled) for a
+    /// run that parked.
     Paused,
 
     /// The agent hit an unrecoverable error.

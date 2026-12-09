@@ -2539,8 +2539,9 @@ impl<C: ApiClient> BareLoop<C> {
     /// since. Otherwise it carries the machine (parked, after
     /// [`pause`](Self::pause), with the step the pause pre-empted), the
     /// run record, the session id, the usage anchor and estimate
-    /// calibration, the budget gate's tallies, and steering not yet
-    /// drained — which it drains, so a resumed run receives it exactly
+    /// calibration, the budget gate's tallies (or, with no gate attached,
+    /// the ones a checkpoint brought this loop, so they ride on), and
+    /// steering not yet drained — which it drains, so a resumed run receives it exactly
     /// once: a new run's start clears the machine's pending buffer, so the
     /// leftovers are held on the loop and delivered at the first resumed
     /// turn's boundary, where the slot's own drain lands. Steering an
@@ -2607,7 +2608,8 @@ impl<C: ApiClient> BareLoop<C> {
             budget_tallies: self
                 .budget_gate
                 .as_ref()
-                .map(crate::budget::BudgetGate::tallies),
+                .map(crate::budget::BudgetGate::tallies)
+                .or(self.deferred_tallies),
             pending_ask: None,
             steering_leftovers: self
                 .deferred_steering
@@ -2638,9 +2640,11 @@ impl<C: ApiClient> BareLoop<C> {
     /// steering the paused run had
     /// not drained, delivered through the first resumed turn's boundary so
     /// it rides that request exactly once. The pause signal is fresh, so
-    /// no pause is pending. A default managers bundle gets the default
-    /// profile, so a resumed run matches a fresh one; a configured one
-    /// keeps its shape.
+    /// no pause is pending. A managers bundle that is default by
+    /// [`LoopManagers::is_default`](crate::managers::LoopManagers::is_default)
+    /// gets the default profile, so a resumed run matches a fresh one; one
+    /// that is not keeps its shape — though a custom clock or context
+    /// manager alone still counts as default, and receives it.
     ///
     /// The run the host starts on the resumed loop is a new run over the
     /// committed history: the paused run's pending buffer was committed
@@ -2795,10 +2799,11 @@ impl<C: ApiClient> BareLoop<C> {
     /// ordinary interrupted tool phase — whose request is still pending and
     /// falls to [`salvage_pending`](LoopMachine::salvage_pending) — that
     /// message is already history. Each call still owed gets an
-    /// interruption result naming the error, the way an unknown name gets
-    /// its synthetic one; nothing is dispatched, and a call the failed batch
-    /// had already run is not run again — its result was discarded with the
-    /// batch, as every hard dispatch error discards sibling results. Must
+    /// interruption result naming the error and saying the call's completion
+    /// is unknown, the way an unknown name gets its synthetic one: a call
+    /// the failed batch had already run had its result discarded with the
+    /// batch, as every hard dispatch error discards sibling results, so it
+    /// is not reported as never run, and nothing is dispatched again. Must
     /// run before [`set_error_state`](Self::set_error_state) makes the
     /// machine terminal, since a terminal machine accepts no results.
     fn answer_unsettled_calls(&mut self, error: &LoopError) {
@@ -2814,7 +2819,8 @@ impl<C: ApiClient> BareLoop<C> {
                     call.id.clone(),
                     call.tool.clone(),
                     crate::message::ToolContent::Text(format!(
-                        "interrupted before it ran: {error}"
+                        "interrupted: the run stopped before this call's result was \
+                         recorded ({error}); whether the tool ran is unknown"
                     )),
                     true,
                 )

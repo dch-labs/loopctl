@@ -317,11 +317,15 @@ the owed step is parked again with its calls unanswered. The checkpoint carries 
 tallies, never the gate or its policy: attach a gate again with `with_budget_gate(..)` before
 the first `run()`, and the tallies are counted into it the moment it is attached — without one the
 resumed run is unbudgeted. The wall-clock line is the exception: measured from each run's own
-start, it begins afresh. The loop takes configuration until that first run. A default managers
-bundle gets the default profile (the goal reminder and middleware), one you configured keeps its
-shape. Hooks see `RunEndReason::Paused` and observers get `RunEndContext::paused_at`;
-a paused run is not offered a follow-up turn, and `run()` on a parked loop is refused
-(`LoopError::InvalidInput`) — resume it from a checkpoint.
+start, it begins afresh. The loop takes configuration until that first run. A managers bundle that
+is default by `LoopManagers::is_default` — no pipeline, observers or memory — gets the default
+profile (the goal reminder and middleware); one that is not keeps its shape, and a custom clock or
+context manager alone still counts as default, so it receives them too. Hooks see
+`RunEndReason::Paused` and observers get `RunEndContext::paused_at` — unless a cancellation
+arrives after the loop parks and before the run-end hook runs, which reads
+`RunEndReason::Cancelled`, since cancellation is checked first — including while finalization
+awaits memory consolidation. A paused run is not offered a follow-up turn, and `run()` on a parked
+loop is refused (`LoopError::InvalidInput`) — resume it from a checkpoint.
 
 ## Feature Flags
 

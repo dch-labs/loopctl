@@ -1194,7 +1194,7 @@ impl<C: ApiClient> BareLoop<C> {
                         query: String::new(),
                     };
                     self.clear_turn_span_hold();
-                    let span = crate::tracing_spans::turn_span(&turn_ctx);
+                    let span = crate::tracing_spans::turn_span(&turn_ctx, self.session.id);
                     if let Err(e) = self.handle_call_llm(turn).instrument(span.clone()).await {
                         if self
                             .paused_mid_turn

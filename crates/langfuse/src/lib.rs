@@ -47,16 +47,30 @@
 //! ordinary free-form metadata. Hosts wanting `input`/`output` on the
 //! trace can add them via their own ingest.
 //!
-//! The filter belongs to this crate alone: pointing
-//! [`loopctl-otel`](https://docs.rs/loopctl-otel) at a collector exports
-//! span attributes verbatim, so a host that enables `DEBUG` ships the
-//! assembled prompt to its own OTLP endpoint.
+//! [`loopctl-otel`](https://docs.rs/loopctl-otel) withholds the same field
+//! by default: its bridge drops `query` from every span it exports unless
+//! a host clears `OtelConfig::withheld_fields`, so enabling `DEBUG` for
+//! the span tree ships no prompt on that route either. A host's own
+//! layer that copies span fields is the host's to filter.
 //!
 //! ## OTLP alternative
 //!
 //! Pointing [`loopctl-otel`](https://docs.rs/loopctl-otel) at
-//! `{host}/api/public/otel` also lands traces in Langfuse — with zero code
-//! here, and also without the native scores/sessions this crate adds.
+//! `{host}/api/public/otel` also lands traces in Langfuse, with zero code
+//! here. On a v4 server three things make that route work as intended:
+//! the endpoint is re-pathed to `/v1/traces` on its own; the configured
+//! headers carry the Basic auth pair beside the ingestion header
+//! `x-langfuse-ingestion-version: 4`, without which a `dual`-mode server
+//! stages those spans like legacy events, minutes behind the interface,
+//! rather than writing them to the events tables at once; and every
+//! engine span of a run carries `gen_ai.conversation.id`, because the
+//! server derives the session from that attribute on each observation and
+//! does not copy it down from the trace — a child without it lands
+//! outside the session. The bridge withholds the turn span's `query` by
+//! default, so the assembled prompt stays off this route as it does here.
+//! What the route does not carry is this crate's scores: they name this
+//! layer's own trace id, and a trace ingested over `OTLP` has the
+//! `OpenTelemetry` one.
 //!
 //! [`AgentMetrics`]: loopctl::metrics::AgentMetrics
 

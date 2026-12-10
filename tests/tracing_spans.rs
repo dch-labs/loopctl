@@ -447,6 +447,11 @@ async fn the_engine_emits_the_documented_span_tree() {
             "turns nest under the run"
         );
         assert_eq!(turn.field(fields::OUTCOME), Some("ok"));
+        assert_eq!(
+            turn.field(fields::CONVERSATION_ID),
+            run.field(fields::CONVERSATION_ID),
+            "every turn carries the conversation id as the run span does"
+        );
         assert!(turn.field(fields::USAGE_INPUT_TOKENS).is_some());
         assert!(turn.field(fields::USAGE_OUTPUT_TOKENS).is_some());
         assert!(turn.field(fields::DURATION_MS).is_some());
@@ -463,6 +468,11 @@ async fn the_engine_emits_the_documented_span_tree() {
         .find(|s| s.name == loopctl::tracing_spans::TOOL_SPAN)
         .expect("one agent.tool for the echo call");
     assert_eq!(tool.field(fields::OPERATION), Some("execute_tool"));
+    assert_eq!(
+        tool.field(fields::CONVERSATION_ID),
+        run.field(fields::CONVERSATION_ID),
+        "the tool span carries the conversation id too"
+    );
     assert_eq!(tool.field(fields::TOOL_NAME), Some("echo"));
     assert_eq!(tool.field(fields::TOOL_CALL_ID), Some("call_1"));
     assert_eq!(tool.field(fields::OUTCOME), Some("ok"));
@@ -632,10 +642,13 @@ async fn the_engine_emits_the_documented_span_tree() {
         );
     });
     drop(run_span);
-    let turn_span = loopctl::tracing_spans::turn_span(&TurnStartContext {
-        turn: 0,
-        query: String::new(),
-    });
+    let turn_span = loopctl::tracing_spans::turn_span(
+        &TurnStartContext {
+            turn: 0,
+            query: String::new(),
+        },
+        uuid::Uuid::nil(),
+    );
     turn_span.in_scope(|| {
         loopctl::tracing_spans::record_run_end(true, 5, None);
     });

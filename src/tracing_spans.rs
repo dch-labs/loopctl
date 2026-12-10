@@ -394,9 +394,12 @@ pub fn agent_run_span(session_id: uuid::Uuid, model: &str) -> tracing::Span {
 
 /// Creates the `agent.turn` span for one model-call turn.
 ///
-/// Carries the turn index and — because the span is DEBUG, an explicit
-/// host opt-in for content capture — the input text, which opens unset
-/// and arrives through [`record_turn_query`] once the turn is assembled.
+/// Carries the turn index, the conversation id — `session_id`, the same
+/// [`fields::CONVERSATION_ID`] the run span records, so a backend groups
+/// the turn under the conversation from the span's own attributes — and,
+/// because the span is DEBUG, an explicit host opt-in for content capture,
+/// the input text, which opens unset and arrives through
+/// [`record_turn_query`] once the turn is assembled.
 /// It opens unset rather than empty for the same reason every other
 /// late-filled field here does: a recorded `tracing` field is *added* to
 /// the `OTel` attribute list, not swapped in, so an opening value ships
@@ -406,7 +409,7 @@ pub fn agent_run_span(session_id: uuid::Uuid, model: &str) -> tracing::Span {
 /// chain can change it mid-run, so the run span's model is only the
 /// starting one) at the turn's boundaries before the handle closes.
 #[must_use = "the Span must be entered or recorded to take effect"]
-pub fn turn_span(ctx: &TurnStartContext) -> tracing::Span {
+pub fn turn_span(ctx: &TurnStartContext, session_id: uuid::Uuid) -> tracing::Span {
     tracing::span!(
         target: TARGET,
         Level::DEBUG,
@@ -414,6 +417,7 @@ pub fn turn_span(ctx: &TurnStartContext) -> tracing::Span {
         "turn" = ctx.turn,
         "query" = tracing::field::Empty,
         "gen_ai.request.model" = tracing::field::Empty,
+        "gen_ai.conversation.id" = %session_id,
         "outcome" = tracing::field::Empty,
         "duration_ms" = tracing::field::Empty,
         "gen_ai.usage.input_tokens" = tracing::field::Empty,
@@ -427,10 +431,11 @@ pub fn turn_span(ctx: &TurnStartContext) -> tracing::Span {
 /// Creates the `agent.tool` span for one dispatch attempt.
 ///
 /// Carries the `GenAI` `execute_tool` shape — name and provider-assigned
-/// call id — with [`fields::OUTCOME`], [`fields::DURATION_MS`], and
-/// [`fields::ERROR_TYPE`] declared empty for the post-settle record.
+/// call id — the conversation id as `session_id` (see [`turn_span`]), and
+/// [`fields::OUTCOME`], [`fields::DURATION_MS`], and [`fields::ERROR_TYPE`]
+/// declared empty for the post-settle record.
 #[must_use = "the Span must be entered or recorded to take effect"]
-pub fn tool_span(ctx: &ToolPreContext) -> tracing::Span {
+pub fn tool_span(ctx: &ToolPreContext, session_id: uuid::Uuid) -> tracing::Span {
     tracing::span!(
         target: TARGET,
         Level::DEBUG,
@@ -438,6 +443,7 @@ pub fn tool_span(ctx: &ToolPreContext) -> tracing::Span {
         "gen_ai.operation.name" = "execute_tool",
         "gen_ai.tool.name" = ctx.tool.as_str(),
         "gen_ai.tool.call.id" = ctx.tool_call_id.as_str(),
+        "gen_ai.conversation.id" = %session_id,
         "outcome" = tracing::field::Empty,
         "duration_ms" = tracing::field::Empty,
         "error.type" = tracing::field::Empty,
@@ -888,10 +894,13 @@ mod tests {
             seen: Arc::clone(&collector.seen),
         });
         let guard = tracing::subscriber::set_default(subscriber);
-        let span = turn_span(&TurnStartContext {
-            turn: 0,
-            query: String::new(),
-        });
+        let span = turn_span(
+            &TurnStartContext {
+                turn: 0,
+                query: String::new(),
+            },
+            uuid::Uuid::nil(),
+        );
         let entered = span.enter();
         record(&span);
         drop(entered);

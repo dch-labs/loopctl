@@ -643,11 +643,14 @@ impl<C: ApiClient> BareLoop<C> {
         tc: ToolCall,
         turn_idx: usize,
     ) -> Result<ToolDispatchResult, LoopError> {
-        let span = crate::tracing_spans::tool_span(&crate::observer::ToolPreContext {
-            turn: turn_idx,
-            tool: tc.tool.clone(),
-            tool_call_id: tc.id.clone(),
-        });
+        let span = crate::tracing_spans::tool_span(
+            &crate::observer::ToolPreContext {
+                turn: turn_idx,
+                tool: tc.tool.clone(),
+                tool_call_id: tc.id.clone(),
+            },
+            self.session.id,
+        );
         let settled = self
             .execute_tool_call_inner(tc, turn_idx)
             .instrument(span.clone())

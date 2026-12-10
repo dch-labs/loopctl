@@ -23190,3 +23190,74 @@ fn test_a_run_that_has_not_ended_is_not_checkpointed() {
         "a run that has not ended is a run in flight, not a checkpoint"
     );
 }
+
+/// An `echo` that never answers, so a run stays in its settle until the
+/// test lets go of the run future.
+#[cfg(feature = "testing")]
+struct HangingEchoTool;
+
+#[cfg(feature = "testing")]
+impl Tool for HangingEchoTool {
+    fn name(&self) -> &'static str {
+        "echo"
+    }
+
+    fn description(&self) -> &'static str {
+        "Never answers"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            tool: "echo".into(),
+            description: self.description().into(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    fn call(
+        &self,
+        _input: Value,
+        _ctx: &ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send + '_>> {
+        Box::pin(async {
+            std::future::pending::<()>().await;
+            Ok(ToolOutput::text("never"))
+        })
+    }
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_a_resumed_run_abandoned_mid_settle_is_not_checkpointed() {
+    use crate::testing::MockApiClient;
+
+    let checkpoint = checkpoint_paused_before_the_tool_phase(Vec::new());
+    let tools = ToolRegistry::new();
+    tools.register(HangingEchoTool);
+    let client = MockApiClient::new("test-model");
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(client),
+        tools,
+        LoopManagers::new(),
+    )
+    .expect("resumes");
+    assert!(
+        resumed.checkpoint().is_some(),
+        "before the first run, the loop still checkpoints"
+    );
+    let abandoned = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        resumed.run("continue", &RunConfig::default()),
+    )
+    .await;
+    assert!(
+        abandoned.is_err(),
+        "the run was still settling its owed call when it was dropped"
+    );
+    assert!(
+        resumed.checkpoint().is_none(),
+        "a resumed run that started and has not finished settling is in flight, not a checkpoint"
+    );
+}

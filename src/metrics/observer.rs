@@ -145,7 +145,14 @@ impl LoopObserver for MetricsObserver {
         m.run_duration_ms = ctx.duration_ms;
     }
 
+    /// A restored completion — the turn a checkpoint carried, settled by
+    /// the first run resumed from it — is not this run's turn: its tokens
+    /// and latency belong to the prior run, while the budget gate's
+    /// increment for the settled turn is the engine's to keep.
     fn on_turn_end(&self, ctx: &TurnEndContext) {
+        if ctx.prior_run {
+            return;
+        }
         let mut m = lock(&self.metrics);
         bump(&mut m.total_turns);
         if !ctx.success {
@@ -320,6 +327,31 @@ mod tests {
         assert!(
             m.turn_latency_percentiles().is_some(),
             "two samples recorded"
+        );
+    }
+
+    #[test]
+    fn a_restored_completion_stays_out_of_the_run_s_turn_totals() {
+        let observer = MetricsObserver::new();
+        let mut restored = turn(0, true, 100, 1_000, 100);
+        restored.prior_run = true;
+        observer.on_turn_end(&restored);
+
+        let m = observer.snapshot();
+        assert_eq!(m.total_turns, 0, "the prior run's turn is not this run's");
+        assert_eq!(m.tokens.input, 0);
+        assert_eq!(m.tokens.output, 0);
+        assert!(
+            m.turn_latency_percentiles().is_none(),
+            "nor is its latency a sample of this run's"
+        );
+
+        observer.on_turn_end(&turn(0, true, 300, 7, 3));
+        let m = observer.snapshot();
+        assert_eq!(m.total_turns, 1);
+        assert_eq!(
+            m.tokens.input, 7,
+            "a current-run completion is counted as before"
         );
     }
 

@@ -127,6 +127,30 @@ use emission::{TurnEnd, TurnUsage};
 pub use model_switch::ModelSwitch;
 use tracing::Instrument as _;
 
+/// Where a loop resumed from a checkpoint stands toward it.
+///
+/// The phases a resumed loop passes through, in order, read by the
+/// configuration guard, the settle, and the checkpoint guard as one fact
+/// recorded by [`resume`](BareLoop::resume) rather than inferred from the
+/// machine or the run record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResumedPhase {
+    /// Not resumed, or the restored step has been settled.
+    ///
+    /// The state of every loop built by a constructor, and of a resumed
+    /// loop once its first run has attempted the restored step, however
+    /// that attempt ended.
+    No,
+
+    /// Resumed, and the first run has not started: the loop stands on the
+    /// restored step, free to be configured or checkpointed.
+    BeforeFirstRun,
+
+    /// Resumed, the first run has started, and the restored step is not
+    /// settled yet — a run in flight, even where that run is abandoned.
+    Settling,
+}
+
 /// Re-arms cancellation when dropped.
 ///
 /// `finalize` holds one across the observers' join: the token is one-shot,
@@ -319,15 +343,14 @@ pub struct BareLoop<C: ApiClient> {
     /// it on.
     deferred_steering: Vec<Message>,
 
-    /// Whether this loop was resumed from a checkpoint and has not yet
-    /// attempted what the pause left.
+    /// Where this loop stands toward the checkpoint it was resumed from.
     ///
-    /// Set by [`resume`](Self::resume) for every checkpoint it accepts,
-    /// whatever the run record carries, and cleared once the first run has
-    /// attempted the restored step — so the configuration guard and the
-    /// settle read one fact instead of inferring it from the machine or the
-    /// run. A run abandoned before that point leaves it set.
-    resumed_from_checkpoint: bool,
+    /// Recorded by [`resume`](Self::resume) for every checkpoint it accepts,
+    /// whatever the run record carries, so the configuration guard, the
+    /// settle, and the checkpoint guard read one fact instead of inferring
+    /// it from the machine or the run. A run abandoned mid-settle stays
+    /// unsettled.
+    resumed_phase: ResumedPhase,
 
     /// Whether a constructor is wiring the default profile right now.
     ///
@@ -1442,7 +1465,7 @@ impl<C: ApiClient> BareLoop<C> {
             pause: Arc::new(crate::cancel::PauseSignal::new()),
             deferred_tallies: None,
             deferred_steering: Vec::new(),
-            resumed_from_checkpoint: false,
+            resumed_phase: ResumedPhase::No,
             constructing: false,
             paused_mid_turn: std::sync::atomic::AtomicBool::new(false),
             steering: Arc::new(Steering::new()),
@@ -2059,7 +2082,7 @@ impl<C: ApiClient> BareLoop<C> {
             pause: Arc::new(crate::cancel::PauseSignal::new()),
             deferred_tallies: None,
             deferred_steering: Vec::new(),
-            resumed_from_checkpoint: false,
+            resumed_phase: ResumedPhase::No,
             constructing: false,
             paused_mid_turn: std::sync::atomic::AtomicBool::new(false),
             steering: Arc::new(Steering::new()),
@@ -2196,7 +2219,7 @@ impl<C: ApiClient> BareLoop<C> {
             pause: Arc::new(crate::cancel::PauseSignal::new()),
             deferred_tallies: None,
             deferred_steering: Vec::new(),
-            resumed_from_checkpoint: false,
+            resumed_phase: ResumedPhase::No,
             constructing: false,
             paused_mid_turn: std::sync::atomic::AtomicBool::new(false),
             steering: Arc::new(Steering::new()),
@@ -2532,7 +2555,9 @@ impl<C: ApiClient> BareLoop<C> {
     /// `None` while a run is in flight — the machine is mid-step, and a
     /// checkpoint of a half-finished step would resume into it — though a
     /// restored run record is not a run in flight: one that crossed a
-    /// serialization carries no end, and still checkpoints. `None`
+    /// serialization carries no end, and still checkpoints — until the
+    /// first run starts, after which an unsettled restore is in flight
+    /// like any other. `None`
     /// once the machine has reached a terminal state, since there is
     /// nothing left to resume, and `None` on a loop with no run record to
     /// carry. A loop resumed from a checkpoint but not yet run is not
@@ -2589,7 +2614,7 @@ impl<C: ApiClient> BareLoop<C> {
             .session
             .current_run()
             .is_some_and(|run| run.end.is_none())
-            && !self.resumed_from_checkpoint;
+            && self.resumed_phase != ResumedPhase::BeforeFirstRun;
         if in_flight {
             return None;
         }
@@ -2743,7 +2768,7 @@ impl<C: ApiClient> BareLoop<C> {
         agent.deferred_tallies = checkpoint.budget_tallies;
         agent.apply_deferred_tallies();
         agent.deferred_steering = checkpoint.steering_leftovers;
-        agent.resumed_from_checkpoint = true;
+        agent.resumed_phase = ResumedPhase::BeforeFirstRun;
         Ok(agent)
     }
 
@@ -2869,16 +2894,17 @@ impl<C: ApiClient> BareLoop<C> {
         );
     }
 
-    /// Whether this loop was resumed from a checkpoint and has not run since.
+    /// Whether this loop is resumed and its first run has not settled what
+    /// the pause left.
     ///
-    /// The phase between [`resume`](Self::resume) and the first
-    /// [`run()`](crate::engine::core::Loop::run): the machine stands on the
-    /// step the pause pre-empted. Recorded by `resume` itself — every
-    /// checkpoint it accepts is resumed, whatever its run record carries —
-    /// and cleared once the first run has attempted the restored step,
-    /// however that attempt ends.
+    /// True from [`resume`](Self::resume) — every checkpoint it accepts is
+    /// resumed, whatever its run record carries — until the first run has
+    /// attempted the restored step, however that attempt ends. The machine
+    /// stands on the step the pause pre-empted meanwhile, so configuration
+    /// setters accept it; [`checkpoint`](Self::checkpoint) accepts only the
+    /// part before that run starts.
     fn resumed_before_first_run(&self) -> bool {
-        self.resumed_from_checkpoint
+        self.resumed_phase != ResumedPhase::No
     }
 
     /// Begin a model switch operation.
@@ -2964,7 +2990,7 @@ impl<C: ApiClient> BareLoop<C> {
                 let err_str = e.to_string();
                 self.notify_turn_end(&TurnEnd {
                     turn,
-                    prior_run: self.resumed_from_checkpoint,
+                    prior_run: self.resumed_phase == ResumedPhase::Settling,
                     success: false,
                     error: Some(&err_str),
                     duration: turn_duration,
@@ -3808,7 +3834,7 @@ impl<C: ApiClient> BareLoop<C> {
         self.prepared_turn = Some(prepared);
         self.notify_turn_end(&TurnEnd {
             turn,
-            prior_run: self.resumed_from_checkpoint,
+            prior_run: self.resumed_phase == ResumedPhase::Settling,
             success: true,
             error: None,
             duration: turn_duration,
@@ -4061,6 +4087,9 @@ impl<C: ApiClient> crate::engine::core::Loop for BareLoop<C> {
                 self.session
                     .runs
                     .push(Self::new_run(input, run_config, &self.managers));
+                if resumed {
+                    self.resumed_phase = ResumedPhase::Settling;
+                }
                 self.notify_run_start();
                 if let Some(gate) = &self.budget_gate {
                     gate.begin();
@@ -4078,7 +4107,7 @@ impl<C: ApiClient> crate::engine::core::Loop for BareLoop<C> {
                 }
                 if resumed {
                     let settled = self.settle_restored_tool_step().await;
-                    self.resumed_from_checkpoint = false;
+                    self.resumed_phase = ResumedPhase::No;
                     if let Err(e) = settled {
                         self.answer_unsettled_calls(&e);
                         self.set_error_state(&e);

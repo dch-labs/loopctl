@@ -7,9 +7,12 @@
 //!
 //! The accounting rules mirror the snapshot's own documentation: token
 //! totals and turn counts land from the engine's per-turn callbacks
-//! ([`on_turn_end`](LoopObserver::on_turn_end)) and never from a
-//! run-boundary handover, so streaming detail counts events without
-//! touching the ledger; every counter saturates rather than wraps; and
+//! ([`on_turn_end`](LoopObserver::on_turn_end)) — never from streaming
+//! detail, which counts events without touching the ledger — with one
+//! run-boundary exception: a paused run's
+//! [`on_run_end`](LoopObserver::on_run_end) counts the usage of the
+//! responses whose turns never ended, because no turn end will; every
+//! counter saturates rather than wraps; and
 //! each [`on_run_start`](LoopObserver::on_run_start) opens a fresh
 //! snapshot — a reused observer reports one run at a time, whatever
 //! [`RunConfig::reset_managers`](crate::engine::RunConfig::reset_managers)
@@ -79,12 +82,16 @@ use crate::observer::context::{
 /// ```
 #[derive(Default)]
 pub struct MetricsObserver {
-    /// The usage each turn's response reported, kept until that turn ends.
+    /// The usage each turn's response reported, keyed by its turn and
+    /// kept until that turn ends.
     ///
-    /// A turn end carries its own usage and consumes the entry; a run that
-    /// pauses before a turn ends leaves the entry in place for
-    /// [`on_run_end`](Self::on_run_end), which counts it then, so the
-    /// response's usage lands in the run that received it.
+    /// A turn end carries its own usage and consumes the entry, so what
+    /// remains at a paused run's end is exactly the responses of turns
+    /// that never ended there: the one the pause cut, and the one whose
+    /// dispatch it preceded. [`on_run_end`](Self::on_run_end) counts
+    /// every remaining entry then and drops the map, and each
+    /// [`on_run_start`](Self::on_run_start) clears it too, so a run
+    /// abandoned mid-turn leaves its figures out of the next.
     response_usage: Mutex<HashMap<usize, TokenTotals>>,
 
     /// The snapshot under collection; fresh after every `reset`.
@@ -143,6 +150,7 @@ impl LoopObserver for MetricsObserver {
     }
 
     fn on_run_start(&self, ctx: &RunStartContext) {
+        lock(&self.response_usage).clear();
         let mut metrics = lock(&self.metrics);
         *metrics = AgentMetrics::default();
         metrics.session_id = ctx.session_id;
@@ -164,10 +172,12 @@ impl LoopObserver for MetricsObserver {
     }
 
     fn on_run_end(&self, ctx: &RunEndContext) {
-        if let Some(paused_at) = ctx.paused_at
-            && let Some(usage) = lock(&self.response_usage).remove(&paused_at)
-        {
-            lock(&self.metrics).tokens.add(usage);
+        if ctx.paused_at.is_some() {
+            let unended = std::mem::take(&mut *lock(&self.response_usage));
+            let mut m = lock(&self.metrics);
+            for usage in unended.into_values() {
+                m.tokens.add(usage);
+            }
         }
         let mut m = lock(&self.metrics);
         m.run_success = ctx.success;
@@ -446,6 +456,79 @@ mod tests {
             (m.tokens.input, m.tokens.output),
             (500, 50),
             "a turn that ended consumed its response's usage: the run's end adds nothing on top"
+        );
+    }
+
+    #[test]
+    fn a_pause_before_a_dispatch_keeps_the_usage_of_the_turn_whose_tools_it_preceded() {
+        let observer = MetricsObserver::new();
+        observer.on_run_start(&RunStartContext {
+            session_id: uuid::Uuid::new_v4(),
+        });
+        // Turn 0 runs whole: its end consumes its response's usage.
+        observer.on_response(&ResponseContext {
+            turn: 0,
+            text: "calling echo".to_string(),
+            usage: Some(crate::stream::Usage::new(1_000, 100)),
+        });
+        observer.on_turn_end(&turn(0, true, 300, 1_000, 100));
+        // Turn 1's response asks for a tool and the pause lands before
+        // its dispatch: the turn never ends, and the run parks on the
+        // next index — so nothing is stored under `paused_at`.
+        observer.on_response(&ResponseContext {
+            turn: 1,
+            text: "calling echo again".to_string(),
+            usage: Some(crate::stream::Usage::new(2_000, 200)),
+        });
+        observer.on_run_end(&RunEndContext {
+            paused_at: Some(2),
+            ..RunEndContext::new(true, None, 1, 9)
+        });
+
+        let m = observer.snapshot();
+        assert_eq!(
+            (m.tokens.input, m.tokens.output),
+            (3_000, 300),
+            "the un-ended turn's response is counted beside the ended turn's, whatever index the pause parked on"
+        );
+        assert_eq!(
+            m.total_turns, 1,
+            "and only the turn that ended is a turn of this run"
+        );
+        assert!(
+            lock(&observer.response_usage).is_empty(),
+            "the counted entries are dropped, so no later event counts them again"
+        );
+    }
+
+    #[test]
+    fn an_abandoned_run_s_response_usage_stays_out_of_the_next_run() {
+        let observer = MetricsObserver::new();
+        // A run dropped while its tool was in flight: its response was
+        // observed, and neither its turn nor the run ever ended.
+        observer.on_run_start(&RunStartContext {
+            session_id: uuid::Uuid::new_v4(),
+        });
+        observer.on_response(&ResponseContext {
+            turn: 0,
+            text: "calling echo".to_string(),
+            usage: Some(crate::stream::Usage::new(1_000, 100)),
+        });
+        // The next run pauses before its own first model call: no model
+        // call was made in it, so nothing can be its usage.
+        observer.on_run_start(&RunStartContext {
+            session_id: uuid::Uuid::new_v4(),
+        });
+        observer.on_run_end(&RunEndContext {
+            paused_at: Some(0),
+            ..RunEndContext::new(true, None, 0, 9)
+        });
+
+        let m = observer.snapshot();
+        assert_eq!(
+            (m.tokens.input, m.tokens.output),
+            (0, 0),
+            "the abandoned run's usage is not attributed to a run that made no model call"
         );
     }
 

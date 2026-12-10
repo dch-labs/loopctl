@@ -297,32 +297,39 @@ pub struct TrajectoryTurn {
 
     /// Input tokens the turn consumed.
     ///
-    /// From the turn's end event; zero when the turn closed without one.
+    /// From the turn's end event — or, for a turn that closed without
+    /// one, from its response's usage report, so a turn a pause cut
+    /// before its dispatch still carries what the response spent. Zero
+    /// when neither reported.
     pub input_tokens: u64,
 
     /// Output tokens the turn produced.
     ///
-    /// From the turn's end event; zero when the turn closed without one.
+    /// From the turn's end event, or from the response's usage report
+    /// for a turn that closed without one. Zero when neither reported.
     pub output_tokens: u64,
 
     /// Input tokens the turn served from the provider's cache.
     ///
-    /// From the turn's end event; zero when the provider reported no
-    /// cached share — unreported, not zero-known.
+    /// From the turn's end event, or from the response's usage report
+    /// for a turn that closed without one. Zero when the provider
+    /// reported no cached share — unreported, not zero-known.
     #[serde(default)]
     pub cached_input_tokens: u64,
 
     /// Tokens the turn wrote to the provider's cache.
     ///
-    /// From the turn's end event; zero when the provider reported no
-    /// cache-write spend.
+    /// From the turn's end event, or from the response's usage report
+    /// for a turn that closed without one. Zero when the provider
+    /// reported no cache-write spend.
     #[serde(default)]
     pub cache_write_tokens: u64,
 
     /// Reasoning tokens inside the turn's output.
     ///
-    /// From the turn's end event — a subset of
-    /// [`output_tokens`](Self::output_tokens); zero when the provider
+    /// From the turn's end event, or from the response's usage report
+    /// for a turn that closed without one — a subset of
+    /// [`output_tokens`](Self::output_tokens). Zero when the provider
     /// reported no reasoning share.
     #[serde(default)]
     pub reasoning_tokens: u64,
@@ -654,27 +661,37 @@ struct TurnBuilder {
 
     /// Turn input tokens, filled at turn end.
     ///
-    /// Zero until a matching end event supplies the figure.
+    /// The response's usage report fills every token figure in first,
+    /// so a turn that never ends still carries what its response spent;
+    /// the end event's figure replaces it. Zero when neither arrived.
     input_tokens: u64,
 
     /// Turn output tokens, filled at turn end.
     ///
-    /// Zero until a matching end event supplies the figure.
+    /// The response's usage report stands in until the end event's
+    /// figure replaces it, the way [`input_tokens`](Self::input_tokens)
+    /// describes. Zero when neither arrived.
     output_tokens: u64,
 
     /// Turn cached share, filled at turn end.
     ///
-    /// Zero until a matching end event supplies the figure.
+    /// The response's usage report stands in until the end event's
+    /// figure replaces it, the way [`input_tokens`](Self::input_tokens)
+    /// describes. Zero when neither arrived.
     cached_input_tokens: u64,
 
     /// Turn cache-write spend, filled at turn end.
     ///
-    /// Zero until a matching end event supplies the figure.
+    /// The response's usage report stands in until the end event's
+    /// figure replaces it, the way [`input_tokens`](Self::input_tokens)
+    /// describes. Zero when neither arrived.
     cache_write_tokens: u64,
 
     /// Turn reasoning share, filled at turn end.
     ///
-    /// Zero until a matching end event supplies the figure.
+    /// The response's usage report stands in until the end event's
+    /// figure replaces it, the way [`input_tokens`](Self::input_tokens)
+    /// describes. Zero when neither arrived.
     reasoning_tokens: u64,
 }
 
@@ -696,6 +713,19 @@ impl TurnBuilder {
             cache_write_tokens: 0,
             reasoning_tokens: 0,
         }
+    }
+
+    /// Fill the token figures from the response's usage report.
+    ///
+    /// The figures are provisional. The turn's end event carries the
+    /// ones that replace them, so they stand only for a turn that never
+    /// ends.
+    fn record_reported_usage(&mut self, usage: crate::stream::Usage) {
+        self.input_tokens = u64::from(usage.input_tokens);
+        self.output_tokens = u64::from(usage.output_tokens);
+        self.cached_input_tokens = u64::from(usage.cached_input_tokens);
+        self.cache_write_tokens = u64::from(usage.cache_write_tokens);
+        self.reasoning_tokens = u64::from(usage.reasoning_tokens);
     }
 }
 
@@ -1003,12 +1033,18 @@ impl LoopObserver for TrajectoryObserver {
         }
     }
 
-    /// Record one turn's response text, capture-limited.
+    /// Record one turn's response: its text, capture-limited, and the
+    /// usage it reported as the turn's figures until it ends.
     ///
     /// The text lands on the turn's slot whether it is still open or
     /// already closed — a response may arrive after the turn-end event
     /// patched it — and is truncated to the observer's capture limit so
-    /// one verbose answer cannot dominate the record.
+    /// one verbose answer cannot dominate the record. The usage is
+    /// provisional and lands on an open slot alone: the turn's end event
+    /// carries the figures that replace it, and a slot that already
+    /// closed keeps them. A turn that never ends — one a pause cut
+    /// between its response and the dispatch that response asked for —
+    /// therefore closes with what its response reported, not with zeros.
     fn on_response(&self, ctx: &ResponseContext) {
         let mut guard = recover_guard(self.inner.lock());
         let Some(builder) = guard.as_mut() else {
@@ -1023,7 +1059,11 @@ impl LoopObserver for TrajectoryObserver {
             done.response_text = text;
             return;
         }
-        builder.turn_mut(ctx.turn).response_text = text;
+        let turn = builder.turn_mut(ctx.turn);
+        turn.response_text = text;
+        if let Some(usage) = ctx.usage {
+            turn.record_reported_usage(usage);
+        }
     }
 
     /// Open a tool-call slot, keyed by `tool_call_id`.
@@ -1802,6 +1842,136 @@ mod tests {
             record.turns[0].tool_calls.is_empty(),
             "and without the restored dispatch's call"
         );
+    }
+
+    /// The five token figures a turn's record carries, in the order the
+    /// usage report names them.
+    fn figures(turn: &TrajectoryTurn) -> (u64, u64, u64, u64, u64) {
+        (
+            turn.input_tokens,
+            turn.output_tokens,
+            turn.cached_input_tokens,
+            turn.cache_write_tokens,
+            turn.reasoning_tokens,
+        )
+    }
+
+    #[test]
+    fn a_turn_cut_before_its_dispatch_keeps_its_response_s_usage() {
+        let observer = TrajectoryObserver::in_memory();
+        observer.on_run_start(&RunStartContext {
+            session_id: uuid::Uuid::new_v4(),
+        });
+        observer.on_turn_start(&TurnStartContext {
+            turn: 0,
+            query: "work, then stop cleanly".to_string(),
+        });
+        // The pause lands here: the response asked for a tool, the run
+        // parks before dispatching it, and the turn never ends.
+        observer.on_response(&ResponseContext {
+            turn: 0,
+            text: String::new(),
+            usage: Some(
+                crate::stream::Usage::new(1_000, 100)
+                    .with_cached_input(400)
+                    .with_cache_write(50)
+                    .with_reasoning(10),
+            ),
+        });
+        observer.on_run_end(&RunEndContext {
+            success: true,
+            paused_at: Some(1),
+            error: None,
+            total_turns: 1,
+            duration_ms: 9,
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            calibration_ratio_bp: None,
+            context_figure: None,
+            unfinished_input: None,
+        });
+
+        let record = &observer.records()[0];
+        assert_eq!(record.turns.len(), 1);
+        assert_eq!(
+            figures(&record.turns[0]),
+            (1_000, 100, 400, 50, 10),
+            "a turn that never ended carries what its response reported, not zeros"
+        );
+        assert_eq!(
+            record.turns[0].duration_ms, 0,
+            "while its duration stays the end event's to tell"
+        );
+    }
+
+    #[test]
+    fn a_turn_s_end_replaces_the_usage_its_response_reported() {
+        let observer = TrajectoryObserver::in_memory();
+        observer.on_run_start(&RunStartContext {
+            session_id: uuid::Uuid::new_v4(),
+        });
+        // An ordinary turn: the response's figures stand in, then the
+        // end event's replace every one of them.
+        observer.on_turn_start(&TurnStartContext {
+            turn: 0,
+            query: "work".to_string(),
+        });
+        observer.on_response(&ResponseContext {
+            turn: 0,
+            text: "done".to_string(),
+            usage: Some(crate::stream::Usage::new(1_000, 100)),
+        });
+        observer.on_turn_end(&TurnEndContext {
+            prior_run: false,
+            paused: false,
+            turn: 0,
+            success: true,
+            error: None,
+            duration_ms: 7,
+            input_tokens: 7,
+            output_tokens: 3,
+            cached_input_tokens: 1,
+            cache_write_tokens: 2,
+            reasoning_tokens: 1,
+            stop_reason: crate::stream::StreamStopReason::EndTurn,
+            context_tokens: 0,
+            context_window: None,
+            history: std::sync::Arc::new(Vec::new()),
+        });
+        // A response reaching its turn after that turn closed (emitted
+        // out of order) still patches the text — and nothing else: the
+        // end event's figures are the turn's.
+        observer.on_response(&ResponseContext {
+            turn: 0,
+            text: "done, late".to_string(),
+            usage: Some(crate::stream::Usage::new(9_999, 999)),
+        });
+        observer.on_run_end(&RunEndContext {
+            success: true,
+            paused_at: None,
+            error: None,
+            total_turns: 1,
+            duration_ms: 7,
+            input_tokens: 7,
+            output_tokens: 3,
+            cached_input_tokens: 1,
+            cache_write_tokens: 2,
+            reasoning_tokens: 1,
+            calibration_ratio_bp: None,
+            context_figure: None,
+            unfinished_input: None,
+        });
+
+        let record = &observer.records()[0];
+        assert_eq!(
+            figures(&record.turns[0]),
+            (7, 3, 1, 2, 1),
+            "the end event's figures replace the response's provisional ones"
+        );
+        assert_eq!(record.turns[0].response_text, "done, late");
     }
 
     #[test]

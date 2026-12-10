@@ -23352,8 +23352,12 @@ async fn test_a_resumed_run_abandoned_mid_settle_is_not_checkpointed() {
     .expect("the refusal is immediate; a run that re-settles would hang on the tool")
     .expect_err("a run after an abandoned settle is refused");
     assert!(
-        matches!(refused, LoopError::InvalidInput(_)),
-        "refused by name, with the way out: {refused}"
+        matches!(
+            &refused,
+            LoopError::InvalidInput(message)
+                if message.contains("dispatched again") && message.contains("idempotent")
+        ),
+        "refused by name, with the way out and what it costs: {refused}"
     );
     assert!(
         matches!(
@@ -23362,6 +23366,138 @@ async fn test_a_resumed_run_abandoned_mid_settle_is_not_checkpointed() {
         ),
         "the owed call stays owed, neither replayed nor cleared: {:?}",
         resumed.machine.state()
+    );
+}
+
+/// A memory whose retrieval never answers, so a run preparing a turn
+/// stalls inside that preparation.
+#[cfg(feature = "testing")]
+struct StallingMemory;
+
+#[cfg(feature = "testing")]
+impl crate::memory::LoopMemory for StallingMemory {
+    fn store(
+        &self,
+        _entry: crate::memory::MemoryEntry,
+    ) -> Pin<Box<dyn Future<Output = Result<(), LoopError>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn retrieve<'a>(
+        &'a self,
+        _query: &'a str,
+        _limit: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<crate::memory::MemoryEntry>, LoopError>> + Send + 'a>>
+    {
+        Box::pin(async {
+            std::future::pending::<()>().await;
+            Ok(Vec::new())
+        })
+    }
+
+    fn consolidate(
+        &self,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<crate::memory::ConsolidationStats, LoopError>> + Send + '_>,
+    > {
+        Box::pin(async { Ok(crate::memory::ConsolidationStats::default()) })
+    }
+
+    fn len(&self) -> usize {
+        0
+    }
+}
+
+/// The hazard the refusal names: the original checkpoint still carries
+/// the owed call, so the run started from it after an abandoned settle
+/// dispatches a tool that already completed a second time.
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_replaying_the_original_checkpoint_after_an_abandoned_settle_dispatches_the_completed_call_again()
+ {
+    use crate::testing::{MockApiClient, MockResponse};
+
+    let checkpoint = checkpoint_paused_before_the_tool_phase(Vec::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let tools = ToolRegistry::new();
+    tools.register(CountingEchoTool {
+        calls: Arc::clone(&calls),
+        steering: None,
+        words: "never offered",
+    });
+    let mut resumed = BareLoop::resume(
+        checkpoint.clone(),
+        make_config(),
+        Arc::new(MockApiClient::new("test-model")),
+        tools,
+        LoopManagers::new().with_memory(Arc::new(StallingMemory)),
+    )
+    .expect("resumes");
+
+    // The owed call completes, and the run then stalls preparing the
+    // turn after the settle — where a host dropping `run()` abandons it
+    // with the phase still `Settling`.
+    let run_config = RunConfig::default();
+    let mut run = Box::pin(resumed.run("continue", &run_config));
+    let served = async {
+        while calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = served => {}
+        outcome = &mut run => panic!(
+            "the run came back instead of stalling after the settle: {outcome:?}"
+        ),
+    }
+    let stalled = tokio::time::timeout(std::time::Duration::from_millis(200), &mut run).await;
+    assert!(
+        stalled.is_err(),
+        "the run is stalled in the preparation that follows the settle"
+    );
+    drop(run);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the owed call completed before the stall"
+    );
+    assert!(
+        resumed.checkpoint().is_none(),
+        "a loop whose settle was abandoned checkpoints nothing"
+    );
+    let refused = resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect_err("a run after an abandoned settle is refused");
+    assert!(
+        matches!(&refused, LoopError::InvalidInput(message) if message.contains("dispatched again")),
+        "the refusal says the checkpoint's replay dispatches the call again: {refused}"
+    );
+
+    // The original checkpoint is the only way on — and it still carries
+    // the call, completed or not.
+    let mut replayed = resumed_over(
+        checkpoint,
+        vec![MockResponse {
+            text: "resumed answer".to_string(),
+            tool_call: None,
+            stop_reason: "end_turn".to_string(),
+        }],
+    );
+    replayed.tool_registry().register(CountingEchoTool {
+        calls: Arc::clone(&calls),
+        steering: None,
+        words: "never offered",
+    });
+    replayed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect("the run resumed from the original checkpoint completes");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the call the abandoned run completed runs again: reconcile its side effects, or use idempotent tools"
     );
 }
 
@@ -23680,11 +23816,14 @@ async fn test_a_pause_between_the_response_and_its_dispatch_parks_on_the_tool_st
     let watcher = Arc::new(PauseOnResponse {
         pause: OnceLock::new(),
     });
+    let trajectory = Arc::new(crate::memory::trajectory::TrajectoryObserver::in_memory());
     let mut agent = BareLoop::new_with_managers(
         Arc::new(client),
         ToolRegistry::new(),
         make_config(),
-        LoopManagers::new().with_observer(Arc::clone(&watcher) as _),
+        LoopManagers::new()
+            .with_observer(Arc::clone(&watcher) as _)
+            .with_observer(Arc::clone(&trajectory) as _),
     );
     assert!(
         watcher.pause.set(agent.pause_signal()).is_ok(),
@@ -23701,6 +23840,12 @@ async fn test_a_pause_between_the_response_and_its_dispatch_parks_on_the_tool_st
         .await
         .expect("the pause lands between the response and its dispatch");
     assert_eq!(run.paused_at, Some(1));
+    let paused_turn = &trajectory.records()[0].turns[0];
+    assert_eq!(
+        (paused_turn.input_tokens, paused_turn.output_tokens),
+        (50, 25),
+        "the paused run's record carries the response's usage, though its turn never ended"
+    );
     assert!(
         matches!(
             agent.machine.state(),

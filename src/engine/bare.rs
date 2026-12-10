@@ -2713,8 +2713,12 @@ impl<C: ApiClient> BareLoop<C> {
     /// hard answers each still-owed call with an interruption result, so the
     /// history keeps no unanswered call. A run abandoned while that settle
     /// is in flight leaves the loop refused by `run()` and
-    /// [`checkpoint`](Self::checkpoint) alike: resume from the checkpoint
-    /// again rather than replay the calls.
+    /// [`checkpoint`](Self::checkpoint) alike: the only way on is the
+    /// checkpoint the loop was resumed from, and that one still carries
+    /// the owed calls, so the run started from it dispatches them again.
+    /// A tool the abandoned run may already have completed therefore runs
+    /// twice — reconcile what it did, or let only idempotent tools take
+    /// that step, before resuming from that checkpoint again.
     ///
     /// A managers bundle that is default by
     /// [`LoopManagers::is_default`](crate::managers::LoopManagers::is_default)
@@ -4100,7 +4104,9 @@ impl<C: ApiClient> crate::engine::core::Loop for BareLoop<C> {
                 if self.resumed_phase == ResumedPhase::Settling {
                     return Err(LoopError::InvalidInput(
                         "the previous run was abandoned while settling the restored tool step; \
-                         resume from the checkpoint again"
+                         resume from the checkpoint again — it still carries the owed calls, so \
+                         they are dispatched again: reconcile any that completed first, or use \
+                         idempotent tools"
                             .to_string(),
                     ));
                 }

@@ -325,7 +325,11 @@ context manager alone still counts as default, so it receives them too. Hooks se
 arrives after the loop parks and before the run-end hook runs, which reads
 `RunEndReason::Cancelled`, since cancellation is checked first — including while finalization
 awaits memory consolidation. A paused run is not offered a follow-up turn, and `run()` on a parked
-loop is refused (`LoopError::InvalidInput`) — resume it from a checkpoint.
+loop is refused (`LoopError::InvalidInput`) — resume it from a checkpoint. A run dropped while the
+resumed loop is settling its owed calls leaves that loop refused the same way, and its `checkpoint()`
+is `None` too: the way on is the checkpoint it was resumed from, which still carries the owed calls,
+so the next run dispatches them again — reconcile whatever the abandoned run's tools completed, or
+let only idempotent tools settle that step, before resuming from it.
 
 ## Feature Flags
 

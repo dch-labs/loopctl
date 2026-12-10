@@ -118,6 +118,7 @@ mod llm_turn;
 mod model_switch;
 mod prune;
 mod steering;
+mod temp_dir;
 #[cfg(test)]
 mod tests;
 
@@ -154,7 +155,10 @@ enum ResumedPhase {
     ///
     /// A run in flight for [`checkpoint`](BareLoop::checkpoint), even where
     /// that run is abandoned before the settle completes: the owed calls
-    /// are half a step, not a state to resume from.
+    /// are half a step, not a state to resume from — and
+    /// [`run`](crate::engine::core::Loop::run) refuses such a loop rather
+    /// than dispatch them again, leaving them owed for the checkpoint the
+    /// host still holds.
     Settling,
 }
 
@@ -661,6 +665,14 @@ pub struct BareLoop<C: ApiClient> {
     /// [`Drop`] best-effort removes the directory at this path; removal
     /// errors are logged at `warn!` and swallowed.
     session_temp_dir: Option<PathBuf>,
+
+    /// This loop's hold on that directory, if any.
+    ///
+    /// A loop resumed from a checkpoint leases the paused loop's directory,
+    /// so neither loop's drop removes it while the other is alive; the
+    /// directory goes when the last lease on it does. `None` exactly when
+    /// `session_temp_dir` is.
+    temp_dir_lease: Option<temp_dir::TempDirLease>,
 
     /// The compaction denominator resolved for the current run, if any.
     ///
@@ -1456,12 +1468,16 @@ impl<C: ApiClient> BareLoop<C> {
         }
         let session = Self::new_session(session_config, &managers);
         let session_temp_dir = Some(Self::session_temp_subdir(&std::env::temp_dir(), session.id));
+        let temp_dir_lease = session_temp_dir
+            .clone()
+            .map(temp_dir::TempDirLease::acquire);
         let machine = LoopMachine::from_history(Vec::new());
         let mut loop_ = Self {
             client,
             tools: Arc::new(tools),
             session,
             session_temp_dir,
+            temp_dir_lease,
             machine,
             managers,
             budget_gate: None,
@@ -2074,11 +2090,15 @@ impl<C: ApiClient> BareLoop<C> {
         managers.set_context_manager(Arc::new(seeded));
         let session = Self::new_session(session_config, &managers);
         let session_temp_dir = Some(Self::session_temp_subdir(&std::env::temp_dir(), session.id));
+        let temp_dir_lease = session_temp_dir
+            .clone()
+            .map(temp_dir::TempDirLease::acquire);
         let mut loop_ = Self {
             client,
             tools: Arc::new(tools),
             session,
             session_temp_dir,
+            temp_dir_lease,
             machine,
             managers,
             budget_gate: None,
@@ -2211,11 +2231,15 @@ impl<C: ApiClient> BareLoop<C> {
         }
         let session = Self::new_session(session_config, &managers);
         let session_temp_dir = Some(Self::session_temp_subdir(&std::env::temp_dir(), session.id));
+        let temp_dir_lease = session_temp_dir
+            .clone()
+            .map(temp_dir::TempDirLease::acquire);
         let mut loop_ = Self {
             client,
             tools: Arc::new(tools),
             session,
             session_temp_dir,
+            temp_dir_lease,
             machine,
             managers,
             budget_gate: None,
@@ -2687,7 +2711,10 @@ impl<C: ApiClient> BareLoop<C> {
     /// takes the prompt; a pause already pending when it starts parks the
     /// owed step again with the calls unanswered, and a dispatch that fails
     /// hard answers each still-owed call with an interruption result, so the
-    /// history keeps no unanswered call.
+    /// history keeps no unanswered call. A run abandoned while that settle
+    /// is in flight leaves the loop refused by `run()` and
+    /// [`checkpoint`](Self::checkpoint) alike: resume from the checkpoint
+    /// again rather than replay the calls.
     ///
     /// A managers bundle that is default by
     /// [`LoopManagers::is_default`](crate::managers::LoopManagers::is_default)
@@ -2769,6 +2796,10 @@ impl<C: ApiClient> BareLoop<C> {
         agent.machine.unpark();
         agent.session.id = session_id;
         agent.session_temp_dir = Some(Self::session_temp_subdir(&std::env::temp_dir(), session_id));
+        agent.temp_dir_lease = agent
+            .session_temp_dir
+            .clone()
+            .map(temp_dir::TempDirLease::acquire);
         agent.session.runs.push(run);
         agent.anchor = checkpoint.anchor.clone();
         agent.calibration = checkpoint.calibration.clone();
@@ -4046,16 +4077,8 @@ impl<C: ApiClient> BareLoop<C> {
 
 impl<C: ApiClient> Drop for BareLoop<C> {
     fn drop(&mut self) {
-        if let Some(dir) = self.session_temp_dir.take()
-            && let Err(e) = std::fs::remove_dir_all(&dir)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(
-                path = %dir.display(),
-                error = %e,
-                "failed to clean up session temp dir"
-            );
-        }
+        self.session_temp_dir.take();
+        self.temp_dir_lease.take();
     }
 }
 
@@ -4071,6 +4094,13 @@ impl<C: ApiClient> crate::engine::core::Loop for BareLoop<C> {
                 if self.machine.is_paused() {
                     return Err(LoopError::InvalidInput(
                         "the loop is paused; resume it from a checkpoint to continue the run"
+                            .to_string(),
+                    ));
+                }
+                if self.resumed_phase == ResumedPhase::Settling {
+                    return Err(LoopError::InvalidInput(
+                        "the previous run was abandoned while settling the restored tool step; \
+                         resume from the checkpoint again"
                             .to_string(),
                     ));
                 }

@@ -1032,6 +1032,9 @@ impl LoopObserver for TrajectoryObserver {
     /// with the result happens at the post-event, which makes the
     /// capture safe for parallel dispatch.
     fn on_tool_pre(&self, ctx: &ToolPreContext) {
+        if ctx.prior_run {
+            return;
+        }
         let mut guard = recover_guard(self.inner.lock());
         let Some(builder) = guard.as_mut() else {
             return;
@@ -1053,6 +1056,9 @@ impl LoopObserver for TrajectoryObserver {
     /// the dispatch turn recorded at `on_tool_pre` is used only when a
     /// call is abandoned at run end.
     fn on_tool_post(&self, ctx: &ToolPostContext) {
+        if ctx.prior_run {
+            return;
+        }
         let mut guard = recover_guard(self.inner.lock());
         let Some(builder) = guard.as_mut() else {
             return;
@@ -1079,8 +1085,15 @@ impl LoopObserver for TrajectoryObserver {
     /// overflow salvage retried fires a second pair under the same
     /// index. The fold sums durations across the events for one turn
     /// while the token figures stay last-wins; a turn-end with no
-    /// prior slot opens one lazily rather than dropping the event.
+    /// prior slot opens one lazily rather than dropping the event. A
+    /// restored completion — the turn a checkpoint carried, settled by the
+    /// first run resumed from it — is not this run's turn, and neither are
+    /// its tool callbacks: whatever index they carry, they stay out of the
+    /// record, so the new run's own turn of that index opens clean.
     fn on_turn_end(&self, ctx: &TurnEndContext) {
+        if ctx.prior_run {
+            return;
+        }
         let mut guard = recover_guard(self.inner.lock());
         let Some(builder) = guard.as_mut() else {
             return;
@@ -1495,16 +1508,19 @@ mod tests {
             query: "parallel work".to_string(),
         });
         observer.on_tool_pre(&ToolPreContext {
+            prior_run: false,
             turn: 0,
             tool: "alpha".to_string(),
             tool_call_id: "call_a".to_string(),
         });
         observer.on_tool_pre(&ToolPreContext {
+            prior_run: false,
             turn: 0,
             tool: "beta".to_string(),
             tool_call_id: "call_b".to_string(),
         });
         observer.on_tool_post(&ToolPostContext {
+            prior_run: false,
             tool_call_id: "call_b".to_string(),
             turn: 0,
             tool: "beta".to_string(),
@@ -1514,6 +1530,7 @@ mod tests {
             display_hint: None,
         });
         observer.on_tool_post(&ToolPostContext {
+            prior_run: false,
             tool_call_id: "call_a".to_string(),
             turn: 0,
             tool: "alpha".to_string(),
@@ -1591,6 +1608,7 @@ mod tests {
             query: "cancelled work".to_string(),
         });
         observer.on_tool_pre(&ToolPreContext {
+            prior_run: false,
             turn: 0,
             tool: "slow".to_string(),
             tool_call_id: "call_x".to_string(),
@@ -1647,6 +1665,7 @@ mod tests {
             query: "attached mid-run".to_string(),
         });
         observer.on_tool_post(&ToolPostContext {
+            prior_run: false,
             tool_call_id: "call_orphan".to_string(),
             turn: 0,
             tool: "echo".to_string(),
@@ -1684,6 +1703,104 @@ mod tests {
             record.outcome,
             TrajectoryOutcome::Partial,
             "the orphan's success counts toward the Partial classification"
+        );
+    }
+
+    #[test]
+    fn a_restored_completion_stays_out_of_the_new_run_s_record() {
+        let observer = TrajectoryObserver::in_memory();
+        observer.on_run_start(&RunStartContext {
+            session_id: uuid::Uuid::new_v4(),
+        });
+        observer.on_tool_pre(&ToolPreContext {
+            prior_run: true,
+            turn: 0,
+            tool: "echo".to_string(),
+            tool_call_id: "call_1".to_string(),
+        });
+        observer.on_tool_post(&ToolPostContext {
+            prior_run: true,
+            tool_call_id: "call_1".to_string(),
+            turn: 0,
+            tool: "echo".to_string(),
+            result_hash: None,
+            is_error: false,
+            duration: std::time::Duration::from_millis(3),
+            display_hint: None,
+        });
+        let restored_end = TurnEndContext {
+            prior_run: true,
+            paused: false,
+            turn: 0,
+            success: true,
+            error: None,
+            duration_ms: 4,
+            input_tokens: 5,
+            output_tokens: 5,
+            stop_reason: crate::stream::StreamStopReason::ToolCall,
+            context_tokens: 0,
+            context_window: None,
+            history: std::sync::Arc::new(Vec::new()),
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+        };
+        observer.on_turn_end(&restored_end);
+
+        observer.on_turn_start(&TurnStartContext {
+            turn: 0,
+            query: "continue".to_string(),
+        });
+        observer.on_response(&ResponseContext {
+            turn: 0,
+            text: "resumed answer".to_string(),
+            usage: Some(crate::stream::Usage::new(10, 2)),
+        });
+        observer.on_turn_end(&TurnEndContext {
+            prior_run: false,
+            paused: false,
+            duration_ms: 7,
+            input_tokens: 10,
+            output_tokens: 2,
+            stop_reason: crate::stream::StreamStopReason::EndTurn,
+            ..restored_end
+        });
+        observer.on_run_end(&RunEndContext {
+            success: true,
+            paused_at: None,
+            error: None,
+            total_turns: 1,
+            duration_ms: 11,
+            input_tokens: 10,
+            output_tokens: 2,
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            calibration_ratio_bp: None,
+            context_figure: None,
+            unfinished_input: None,
+        });
+
+        let record = &observer.records()[0];
+        assert_eq!(
+            record.turns.len(),
+            1,
+            "the new run's record holds its own turn alone: {:?}",
+            record.turns
+        );
+        assert_eq!(record.turns[0].turn, 0);
+        assert_eq!(
+            (record.turns[0].input_tokens, record.turns[0].output_tokens),
+            (10, 2),
+            "with the new turn's usage, not the prior run's"
+        );
+        assert_eq!(
+            record.turns[0].duration_ms, 7,
+            "and its duration alone: a restored end folded in would have added its own"
+        );
+        assert!(
+            record.turns[0].tool_calls.is_empty(),
+            "and without the restored dispatch's call"
         );
     }
 
@@ -1853,6 +1970,7 @@ mod tests {
             usage: None,
         });
         observer.on_tool_pre(&ToolPreContext {
+            prior_run: false,
             turn: 0,
             tool: "t".to_string(),
             tool_call_id: "call_o".to_string(),
@@ -1971,6 +2089,7 @@ mod tests {
         });
         // Mid-run attach: a dispatch on turn 5 with no turn ever opened.
         observer.on_tool_pre(&ToolPreContext {
+            prior_run: false,
             turn: 5,
             tool: "slow".to_string(),
             tool_call_id: "call_late".to_string(),
@@ -2368,11 +2487,13 @@ mod tests {
                 usage: None,
             }),
             Event::ToolPre(turn, id) => observer.on_tool_pre(&ToolPreContext {
+                prior_run: false,
                 turn: *turn,
                 tool: "t".to_string(),
                 tool_call_id: id.clone(),
             }),
             Event::ToolPost(turn, id, ok) => observer.on_tool_post(&ToolPostContext {
+                prior_run: false,
                 tool_call_id: id.clone(),
                 turn: *turn,
                 tool: "t".to_string(),
@@ -2414,11 +2535,13 @@ mod tests {
             query: "retry me".to_string(),
         });
         observer.on_tool_pre(&ToolPreContext {
+            prior_run: false,
             turn: 0,
             tool: "flaky".to_string(),
             tool_call_id: "call_r".to_string(),
         });
         observer.on_tool_post(&ToolPostContext {
+            prior_run: false,
             tool_call_id: "call_r".to_string(),
             turn: 0,
             tool: "flaky".to_string(),
@@ -2428,11 +2551,13 @@ mod tests {
             display_hint: None,
         });
         observer.on_tool_pre(&ToolPreContext {
+            prior_run: false,
             turn: 0,
             tool: "flaky".to_string(),
             tool_call_id: "call_r".to_string(),
         });
         observer.on_tool_post(&ToolPostContext {
+            prior_run: false,
             tool_call_id: "call_r".to_string(),
             turn: 0,
             tool: "flaky".to_string(),
@@ -2556,6 +2681,7 @@ mod tests {
             query: "dispatched here".to_string(),
         });
         observer.on_tool_pre(&ToolPreContext {
+            prior_run: false,
             turn: 0,
             tool: "slow".to_string(),
             tool_call_id: "call_late".to_string(),
@@ -2583,6 +2709,7 @@ mod tests {
         });
 
         observer.on_tool_post(&ToolPostContext {
+            prior_run: false,
             tool_call_id: "call_late".to_string(),
             turn: 0,
             tool: "slow".to_string(),
@@ -2626,6 +2753,7 @@ mod tests {
             query: "dispatch turn".to_string(),
         });
         observer.on_tool_pre(&ToolPreContext {
+            prior_run: false,
             turn: 7,
             tool: "slow".to_string(),
             tool_call_id: "call_never".to_string(),
@@ -2898,6 +3026,7 @@ mod tests {
             session_id: uuid::Uuid::new_v4(),
         });
         observer.on_tool_post(&ToolPostContext {
+            prior_run: false,
             tool_call_id: "call_first".to_string(),
             turn: 2,
             tool: "t".to_string(),

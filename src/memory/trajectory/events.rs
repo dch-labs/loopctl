@@ -1053,6 +1053,7 @@ mod tests {
             query: "fix the bug".to_string(),
         });
         observer.on_tool_pre(&ToolPreContext {
+            prior_run: false,
             turn: 0,
             tool: "echo".to_string(),
             tool_call_id: "call_a".to_string(),
@@ -1069,6 +1070,7 @@ mod tests {
             .for_args(&serde_json::json!({"path": "/tmp/x", "limit": 10})),
         });
         observer.on_tool_post(&ToolPostContext {
+            prior_run: false,
             tool_call_id: "call_a".to_string(),
             turn: 0,
             tool: "echo".to_string(),
@@ -1455,6 +1457,7 @@ mod tests {
             query: "fix the bug".to_string(),
         });
         observer.on_tool_pre(&ToolPreContext {
+            prior_run: false,
             turn: 0,
             tool: "echo".to_string(),
             tool_call_id: "call_a".to_string(),
@@ -1470,6 +1473,7 @@ mod tests {
             ),
         });
         observer.on_tool_post(&ToolPostContext {
+            prior_run: false,
             tool_call_id: "call_a".to_string(),
             turn: 0,
             tool: "echo".to_string(),

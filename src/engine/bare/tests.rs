@@ -23344,6 +23344,25 @@ async fn test_a_resumed_run_abandoned_mid_settle_is_not_checkpointed() {
         resumed.checkpoint().is_none(),
         "a resumed run that started and has not finished settling is in flight, not a checkpoint"
     );
+    let refused = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        resumed.run("continue", &RunConfig::default()),
+    )
+    .await
+    .expect("the refusal is immediate; a run that re-settles would hang on the tool")
+    .expect_err("a run after an abandoned settle is refused");
+    assert!(
+        matches!(refused, LoopError::InvalidInput(_)),
+        "refused by name, with the way out: {refused}"
+    );
+    assert!(
+        matches!(
+            resumed.machine.state(),
+            MachineState::AwaitingTools { turn: 0 }
+        ),
+        "the owed call stays owed, neither replayed nor cleared: {:?}",
+        resumed.machine.state()
+    );
 }
 
 /// Records how each turn and run ended: a turn's `success`, `paused`, and
@@ -23713,14 +23732,21 @@ async fn test_a_pause_between_the_response_and_its_dispatch_parks_on_the_tool_st
     );
     assert_eq!(checkpoint.run.paused_at, Some(1));
 
-    let mut resumed = resumed_over(
+    let restored_calls = Arc::new(RestoredCallRecorder::default());
+    let mut resumed = BareLoop::resume(
         checkpoint,
-        vec![MockResponse {
-            text: "resumed answer".to_string(),
-            tool_call: None,
-            stop_reason: "end_turn".to_string(),
-        }],
-    );
+        make_config(),
+        Arc::new(
+            MockApiClient::new("test-model").with_responses(vec![MockResponse {
+                text: "resumed answer".to_string(),
+                tool_call: None,
+                stop_reason: "end_turn".to_string(),
+            }]),
+        ),
+        ToolRegistry::new(),
+        LoopManagers::new().with_observer(Arc::clone(&restored_calls) as _),
+    )
+    .expect("resumes");
     resumed.tool_registry().register(CountingEchoTool {
         calls: Arc::clone(&calls),
         steering: None,
@@ -23735,6 +23761,12 @@ async fn test_a_pause_between_the_response_and_its_dispatch_parks_on_the_tool_st
         1,
         "the owed call is dispatched exactly once"
     );
+    assert_eq!(
+        restored_calls.pre.lock().expect("pre").as_slice(),
+        [true],
+        "the restored dispatch's tool events are marked as the prior run's"
+    );
+    assert_eq!(restored_calls.post.lock().expect("post").as_slice(), [true]);
     let messages = first_request_of(&resumed);
     let roles: Vec<Role> = messages.iter().map(|message| message.role).collect();
     assert_eq!(
@@ -23742,4 +23774,84 @@ async fn test_a_pause_between_the_response_and_its_dispatch_parks_on_the_tool_st
         vec![Role::User, Role::Assistant, Role::User, Role::User],
         "the prompt, the tool call, its result, then the new prompt: {messages:?}"
     );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_a_resumed_loop_shares_the_paused_loop_s_temp_dir_until_the_last_of_them_drops() {
+    let (mut agent, _) = loop_that_pauses_after_turn_one(LoopManagers::new());
+    agent
+        .run("work, then stop cleanly", &RunConfig::default())
+        .await
+        .expect("paused");
+    let checkpoint = agent.checkpoint().expect("parked");
+    let resumed = resumed_over(checkpoint, Vec::new());
+    let dir = resumed
+        .session_temp_dir
+        .clone()
+        .expect("the resumed loop manages a temp dir");
+    assert_eq!(
+        agent.session_temp_dir.as_deref(),
+        Some(dir.as_path()),
+        "one directory for the session, whichever loop holds it"
+    );
+    std::fs::create_dir_all(&dir).expect("the directory is created");
+    std::fs::write(dir.join("notes"), b"the paused run wrote this").expect("a file lands");
+
+    drop(agent);
+    assert!(
+        dir.join("notes").exists(),
+        "dropping the paused loop leaves the resumed loop's directory and files in place"
+    );
+    drop(resumed);
+    assert!(
+        !dir.exists(),
+        "the last loop of the session removes the directory"
+    );
+
+    let (mut agent, _) = loop_that_pauses_after_turn_one(LoopManagers::new());
+    agent
+        .run("work, then stop cleanly", &RunConfig::default())
+        .await
+        .expect("paused");
+    let checkpoint = agent.checkpoint().expect("parked");
+    let dir = agent
+        .session_temp_dir
+        .clone()
+        .expect("the paused loop manages a temp dir");
+    let resumed = resumed_over(checkpoint, Vec::new());
+    std::fs::create_dir_all(&dir).expect("the directory is created");
+    drop(resumed);
+    assert!(
+        dir.exists(),
+        "dropping the resumed loop leaves the directory the paused loop still holds"
+    );
+    drop(agent);
+    assert!(!dir.exists(), "and the paused loop's drop removes it last");
+}
+
+/// Records whether each tool event belonged to the prior run.
+#[cfg(feature = "testing")]
+#[derive(Default)]
+struct RestoredCallRecorder {
+    /// One entry per tool call's start, in order.
+    pre: Mutex<Vec<bool>>,
+
+    /// One entry per tool call's end, in order.
+    post: Mutex<Vec<bool>>,
+}
+
+#[cfg(feature = "testing")]
+impl LoopObserver for RestoredCallRecorder {
+    fn name(&self) -> &'static str {
+        "restored-call-recorder"
+    }
+
+    fn on_tool_pre(&self, ctx: &crate::observer::ToolPreContext) {
+        self.pre.lock().expect("pre").push(ctx.prior_run);
+    }
+
+    fn on_tool_post(&self, ctx: &crate::observer::ToolPostContext) {
+        self.post.lock().expect("post").push(ctx.prior_run);
+    }
 }

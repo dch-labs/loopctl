@@ -266,7 +266,9 @@ impl<E: opentelemetry_sdk::trace::SpanExporter> opentelemetry_sdk::trace::SpanEx
 
 /// Withhold, rename, re-kind, and set status on one exported span.
 ///
-/// Every attribute named in `withheld` is dropped first, from any span.
+/// Every attribute named in `withheld` is dropped first, from any span,
+/// and a withheld `gen_ai.system` is not derived back; a withheld tool
+/// name is gone before the span's `GenAI` name is derived from it too.
 /// Loopctl-named spans then get their `GenAI` name and kind, and their
 /// `OTel` status derives from the recorded `outcome`/`error.type`
 /// fields. The run span additionally gains the derived `gen_ai.system`.
@@ -304,6 +306,7 @@ fn transform(data: &mut SpanData, withheld: &[String]) {
     if raw_name == mapping::AGENT_RUN
         && let Some(model) = string_attr(&data.attributes, mapping::REQUEST_MODEL_KEY)
         && string_attr(&data.attributes, mapping::GEN_AI_SYSTEM).is_none()
+        && !withheld.iter().any(|name| name == mapping::GEN_AI_SYSTEM)
     {
         data.attributes.push(KeyValue::new(
             mapping::GEN_AI_SYSTEM,

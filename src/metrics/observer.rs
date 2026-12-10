@@ -43,6 +43,7 @@
 //! assert_eq!(m.run_duration_ms, 4500);
 //! ```
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use super::lock;
@@ -50,8 +51,9 @@ use super::session::{AgentMetrics, TokenTotals};
 use crate::observer::LoopObserver;
 use crate::observer::context::{
     BudgetWarnContext, CompactedContext, CompactionFailedContext, ConvergenceDetectedContext,
-    FallbackContext, LoopDetectedContext, ModelSwitchedContext, RunEndContext, RunStartContext,
-    StreamContext, StreamFailureContext, ToolPostContext, TransportFallbackContext, TurnEndContext,
+    FallbackContext, LoopDetectedContext, ModelSwitchedContext, ResponseContext, RunEndContext,
+    RunStartContext, StreamContext, StreamFailureContext, ToolPostContext,
+    TransportFallbackContext, TurnEndContext,
 };
 
 /// The per-run [`AgentMetrics`] collector on the observer surface.
@@ -77,6 +79,14 @@ use crate::observer::context::{
 /// ```
 #[derive(Default)]
 pub struct MetricsObserver {
+    /// The usage each turn's response reported, kept until that turn ends.
+    ///
+    /// A turn end carries its own usage and consumes the entry; a run that
+    /// pauses before a turn ends leaves the entry in place for
+    /// [`on_run_end`](Self::on_run_end), which counts it then, so the
+    /// response's usage lands in the run that received it.
+    response_usage: Mutex<HashMap<usize, TokenTotals>>,
+
     /// The snapshot under collection; fresh after every `reset`.
     ///
     /// Every callback mutates it under one short [`Mutex`] hold, and
@@ -138,26 +148,38 @@ impl LoopObserver for MetricsObserver {
         metrics.session_id = ctx.session_id;
     }
 
+    fn on_response(&self, ctx: &ResponseContext) {
+        if let Some(usage) = &ctx.usage {
+            lock(&self.response_usage).insert(
+                ctx.turn,
+                TokenTotals {
+                    input: u64::from(usage.input_tokens),
+                    output: u64::from(usage.output_tokens),
+                    cached_input: u64::from(usage.cached_input_tokens),
+                    cache_write: u64::from(usage.cache_write_tokens),
+                    reasoning: u64::from(usage.reasoning_tokens),
+                },
+            );
+        }
+    }
+
     fn on_run_end(&self, ctx: &RunEndContext) {
+        if let Some(paused_at) = ctx.paused_at
+            && let Some(usage) = lock(&self.response_usage).remove(&paused_at)
+        {
+            lock(&self.metrics).tokens.add(usage);
+        }
         let mut m = lock(&self.metrics);
         m.run_success = ctx.success;
         m.run_error.clone_from(&ctx.error);
         m.run_duration_ms = ctx.duration_ms;
     }
 
-    /// Count a turn end, leaving out the two ends that are not this run's
-    /// to judge as failures.
-    ///
-    /// A restored completion — the turn a checkpoint carried, settled by
-    /// the first run resumed from it — is not this run's turn at all: its
-    /// tokens and latency belong to the prior run, while the budget gate's
-    /// increment for the settled turn is the engine's to keep. A turn a
-    /// pause cut short is this run's turn but not a failed one: it is
-    /// counted with whatever it reported, and never among the failures.
     fn on_turn_end(&self, ctx: &TurnEndContext) {
         if ctx.prior_run {
             return;
         }
+        lock(&self.response_usage).remove(&ctx.turn);
         let mut m = lock(&self.metrics);
         bump(&mut m.total_turns);
         if !ctx.success && !ctx.paused {
@@ -220,6 +242,7 @@ impl LoopObserver for MetricsObserver {
 
     fn reset(&self) {
         *lock(&self.metrics) = AgentMetrics::default();
+        lock(&self.response_usage).clear();
     }
 }
 
@@ -379,10 +402,59 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_run_keeps_the_usage_of_the_turn_it_paused_on() {
+        let observer = MetricsObserver::new();
+        observer.on_run_start(&RunStartContext {
+            session_id: uuid::Uuid::new_v4(),
+        });
+        observer.on_response(&ResponseContext {
+            turn: 0,
+            text: "calling echo".to_string(),
+            usage: Some(crate::stream::Usage::new(1_000, 100)),
+        });
+        observer.on_run_end(&RunEndContext {
+            paused_at: Some(0),
+            ..RunEndContext::new(true, None, 0, 9)
+        });
+
+        let m = observer.snapshot();
+        assert_eq!(
+            (m.tokens.input, m.tokens.output),
+            (1_000, 100),
+            "the response's usage is counted in the run that received it, though its turn never ended there"
+        );
+        assert_eq!(
+            m.total_turns, 0,
+            "and the turn itself is not counted as ended"
+        );
+
+        observer.on_run_start(&RunStartContext {
+            session_id: uuid::Uuid::new_v4(),
+        });
+        observer.on_response(&ResponseContext {
+            turn: 1,
+            text: "done".to_string(),
+            usage: Some(crate::stream::Usage::new(500, 50)),
+        });
+        observer.on_turn_end(&turn(1, true, 5, 500, 50));
+        observer.on_run_end(&RunEndContext {
+            paused_at: Some(1),
+            ..RunEndContext::new(true, None, 1, 9)
+        });
+        let m = observer.snapshot();
+        assert_eq!(
+            (m.tokens.input, m.tokens.output),
+            (500, 50),
+            "a turn that ended consumed its response's usage: the run's end adds nothing on top"
+        );
+    }
+
+    #[test]
     fn tool_posts_split_per_tool_and_count_attempts() {
         let observer = MetricsObserver::new();
         for (tool, is_error) in [("read", false), ("exec", true), ("read", false)] {
             observer.on_tool_post(&ToolPostContext {
+                prior_run: false,
                 tool_call_id: "call-1".into(),
                 turn: 0,
                 tool: tool.into(),

@@ -670,6 +670,7 @@ mod tests {
             input: serde_json::json!({}),
         });
         hub.on_tool_pre(&ToolPreContext {
+            prior_run: false,
             turn: 0,
             tool: "echo".to_string(),
             tool_call_id: "call_1".to_string(),
@@ -681,6 +682,7 @@ mod tests {
             limit: 400,
         });
         hub.on_tool_post(&ToolPostContext {
+            prior_run: false,
             tool_call_id: "call_1".to_string(),
             turn: 0,
             tool: "echo".to_string(),

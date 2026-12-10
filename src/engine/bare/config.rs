@@ -382,6 +382,10 @@ impl<C: ApiClient> BareLoop<C> {
         } else {
             Some(Self::session_temp_subdir(&base, self.session.id))
         };
+        self.temp_dir_lease = self
+            .session_temp_dir
+            .clone()
+            .map(super::temp_dir::TempDirLease::acquire);
         self
     }
 
@@ -399,6 +403,7 @@ impl<C: ApiClient> BareLoop<C> {
     pub fn with_managed_temp_disabled(mut self) -> Self {
         self.debug_assert_idle();
         self.session_temp_dir = None;
+        self.temp_dir_lease = None;
         self
     }
 

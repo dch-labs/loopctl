@@ -997,6 +997,14 @@ pub struct ToolCallReceivedContext {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ToolPreContext {
+    /// Whether this call belongs to the turn a checkpoint carried.
+    ///
+    /// `true` only for the dispatch the first run resumed from a checkpoint
+    /// settles: the call is the prior run's, reported under the prior run's
+    /// turn index while the new run's own turn of that index is still to
+    /// come, so observers can keep it out of the new run's record.
+    pub prior_run: bool,
+
     /// Turn number.
     ///
     /// Identifies which turn this tool call belongs to.
@@ -1021,6 +1029,13 @@ pub struct ToolPreContext {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ToolPostContext {
+    /// Whether this call belongs to the turn a checkpoint carried.
+    ///
+    /// `true` exactly when its [`ToolPreContext::prior_run`] was: the
+    /// restored dispatch's result is the prior run's, under the prior run's
+    /// turn index.
+    pub prior_run: bool,
+
     /// The model-issued call id this result answers.
     ///
     /// Mirrors [`ToolPreContext::tool_call_id`](crate::observer::ToolPreContext::tool_call_id)

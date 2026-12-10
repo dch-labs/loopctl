@@ -417,6 +417,15 @@ pub struct TurnStartContext {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct TurnEndContext {
+    /// Whether this end completes a turn of the run a checkpoint carried.
+    ///
+    /// `true` only for the tool phase the first run resumed from a
+    /// checkpoint settles: the pause landed before that turn's tools ran,
+    /// and the resumed run reports its completion with the prior run's
+    /// turn index — the new run's own turn of that index is still to come,
+    /// so observers can tell the two apart.
+    pub prior_run: bool,
+
     /// Turn number.
     ///
     /// Matches the value passed to the corresponding

@@ -22343,11 +22343,17 @@ impl Tool for CountingEchoTool {
     }
 }
 
+/// What the recorder keeps per turn-end: the turn's index, its token
+/// figures, its stop reason, and whether the end completes a prior run's
+/// turn.
+#[cfg(feature = "testing")]
+type TurnEndSeen = (usize, u64, u64, crate::stream::StreamStopReason, bool);
+
 /// Records each turn-end's index, token figures and stop reason.
 #[cfg(feature = "testing")]
 struct TurnEndRecorder {
     /// One entry per turn-end, in order.
-    seen: Mutex<Vec<(usize, u64, u64, crate::stream::StreamStopReason)>>,
+    seen: Mutex<Vec<TurnEndSeen>>,
 }
 
 #[cfg(feature = "testing")]
@@ -22362,8 +22368,144 @@ impl LoopObserver for TurnEndRecorder {
             ctx.input_tokens,
             ctx.output_tokens,
             ctx.stop_reason,
+            ctx.prior_run,
         ));
     }
+}
+
+/// A clock the test moves by hand, so a run can spend wall-clock budget.
+#[cfg(feature = "testing")]
+#[derive(Debug)]
+struct AdvancingClock {
+    /// The monotonic reading, moved forward by the test.
+    mono: Mutex<std::time::Instant>,
+}
+
+#[cfg(feature = "testing")]
+impl crate::determinism::Clock for AdvancingClock {
+    fn now(&self) -> std::time::SystemTime {
+        std::time::SystemTime::UNIX_EPOCH
+    }
+
+    fn monotonic(&self) -> std::time::Instant {
+        *crate::error::recover_guard(self.mono.lock())
+    }
+}
+
+/// Moves the test clock six seconds past a five-second wall-clock line,
+/// then asks the run to pause.
+#[cfg(feature = "testing")]
+struct SpendThenPauseTool {
+    /// The test clock.
+    clock: Arc<AdvancingClock>,
+
+    /// The run's pause signal.
+    pause: Arc<crate::cancel::PauseSignal>,
+}
+
+#[cfg(feature = "testing")]
+impl Tool for SpendThenPauseTool {
+    fn name(&self) -> &'static str {
+        "spend_then_pause"
+    }
+
+    fn description(&self) -> &'static str {
+        "Spend wall-clock time, then ask the run to pause"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            tool: "spend_then_pause".into(),
+            description: self.description().into(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    fn call(
+        &self,
+        _input: Value,
+        _ctx: &ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send + '_>> {
+        let clock = Arc::clone(&self.clock);
+        let pause = Arc::clone(&self.pause);
+        Box::pin(async move {
+            let mut reading = crate::error::recover_guard(clock.mono.lock());
+            *reading = reading
+                .checked_add(std::time::Duration::from_secs(6))
+                .unwrap_or(*reading);
+            drop(reading);
+            pause.pause();
+            Ok(ToolOutput::text("spent, pausing"))
+        })
+    }
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_the_wall_clock_line_starts_afresh_on_a_resumed_run() {
+    use crate::budget::{BudgetGate, BudgetLimits};
+    use crate::testing::{MockApiClient, MockResponse, MockToolCall};
+
+    let clock = Arc::new(AdvancingClock {
+        mono: Mutex::new(std::time::Instant::now()),
+    });
+    let limits = || BudgetLimits {
+        duration: Some(std::time::Duration::from_secs(5)),
+        ..BudgetLimits::new()
+    };
+    let client = MockApiClient::new("test-model").with_responses(vec![MockResponse {
+        text: String::new(),
+        tool_call: Some(MockToolCall {
+            id: "call-1".to_string(),
+            name: "spend_then_pause".to_string(),
+            input: json!({}),
+        }),
+        stop_reason: "tool_use".to_string(),
+    }]);
+    let mut agent = BareLoop::new_with_managers(
+        Arc::new(client),
+        ToolRegistry::new(),
+        make_config(),
+        LoopManagers::new().with_clock(Arc::clone(&clock) as _),
+    )
+    .with_budget_gate(BudgetGate::new(limits()));
+    let pause = agent.pause_signal();
+    agent.tool_registry().register(SpendThenPauseTool {
+        clock: Arc::clone(&clock),
+        pause,
+    });
+    let run = agent
+        .run("work, then stop cleanly", &RunConfig::default())
+        .await
+        .expect("the paused run returns cleanly");
+    assert_eq!(
+        run.paused_at,
+        Some(1),
+        "the tool phase ran; the run parked after it"
+    );
+    let checkpoint = agent.checkpoint().expect("parked");
+
+    let client = MockApiClient::new("test-model").with_responses(vec![MockResponse {
+        text: "resumed answer".to_string(),
+        tool_call: None,
+        stop_reason: "end_turn".to_string(),
+    }]);
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(client),
+        ToolRegistry::new(),
+        LoopManagers::new().with_clock(Arc::clone(&clock) as _),
+    )
+    .expect("resumes")
+    .with_budget_gate(BudgetGate::new(limits()));
+    resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect(
+            "the resumed run's first request is permitted: the wall-clock line is measured from this \
+             run's own start, so the six seconds the paused run spent are neither charged nor carried",
+        );
 }
 
 /// A checkpoint of a run paused between a tool-call response and its
@@ -22668,8 +22810,17 @@ async fn test_a_resumed_run_settles_the_tool_calls_a_pause_left_owed() {
         .expect("the settled turn reported its completion");
     assert_eq!(
         settled,
-        (0, 5, 5, crate::stream::StreamStopReason::ToolCall),
-        "read from the paused run's record of the turn, not from the new run's"
+        (0, 5, 5, crate::stream::StreamStopReason::ToolCall, true),
+        "read from the paused run's record of the turn, not the new run's, and flagged as the prior run's"
+    );
+    let own = crate::error::recover_guard(recorder.seen.lock())
+        .get(1)
+        .copied()
+        .expect("the new run's own turn of the same index ended too");
+    assert_eq!(
+        (own.0, own.4),
+        (0, false),
+        "and the new run's own turn is told apart from it"
     );
 
     let messages = first_request_of(&resumed);
@@ -22941,10 +23092,17 @@ async fn test_a_resumed_loop_before_its_first_run_hands_back_a_parked_checkpoint
 
     let calls = Arc::new(AtomicUsize::new(0));
     let checkpoint = checkpoint_paused_before_the_tool_phase(Vec::new());
+    let json = serde_json::to_string(&checkpoint).expect("the checkpoint serializes");
+    let checkpoint: crate::engine::core::Checkpoint =
+        serde_json::from_str(&json).expect("and deserializes, as another process would");
+    assert!(
+        checkpoint.run.end.is_none(),
+        "the end instant does not cross a serialization"
+    );
     let resumed = resumed_over(checkpoint, Vec::new());
-    let again = resumed
-        .checkpoint()
-        .expect("a resumed loop before its first run still checkpoints");
+    let again = resumed.checkpoint().expect(
+        "a resumed loop before its first run still checkpoints, from a record that carries no end",
+    );
     assert!(
         again.machine.is_paused(),
         "the clone is parked on the step the loop stands on"
@@ -23012,5 +23170,23 @@ async fn test_a_checkpoint_taken_without_a_gate_hands_the_tallies_it_was_resumed
         resumed_again.budget_gate.as_ref().map(BudgetGate::tallies),
         Some(carried),
         "and the gate attached to the next resumed loop counts them in"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[test]
+fn test_a_run_that_has_not_ended_is_not_checkpointed() {
+    let mut agent = BareLoop::new(
+        Arc::new(crate::testing::MockApiClient::new("test-model")),
+        ToolRegistry::new(),
+        make_config(),
+    );
+    agent
+        .session
+        .runs
+        .push(Run::new("in flight", &RunConfig::default()));
+    assert!(
+        agent.checkpoint().is_none(),
+        "a run that has not ended is a run in flight, not a checkpoint"
     );
 }

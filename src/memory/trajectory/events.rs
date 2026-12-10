@@ -1084,6 +1084,7 @@ mod tests {
             action: "stop".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            prior_run: false,
             turn: 0,
             success: true,
             error: None,
@@ -1483,6 +1484,7 @@ mod tests {
             action: "stop".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            prior_run: false,
             turn: 0,
             success: true,
             error: None,
@@ -1578,6 +1580,7 @@ mod tests {
                 session_id: uuid::Uuid::new_v4(),
             });
             observer.on_turn_end(&TurnEndContext {
+                prior_run: false,
                 turn: 0,
                 success: true,
                 error: None,
@@ -1668,6 +1671,7 @@ mod tests {
         cache_write: u64,
     ) -> TurnEndContext {
         TurnEndContext {
+            prior_run: false,
             turn,
             success: true,
             error: None,

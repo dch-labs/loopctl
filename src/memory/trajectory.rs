@@ -1523,6 +1523,7 @@ mod tests {
             display_hint: None,
         });
         observer.on_turn_end(&TurnEndContext {
+            prior_run: false,
             turn: 0,
             success: true,
             error: None,
@@ -1856,6 +1857,7 @@ mod tests {
             tool_call_id: "call_o".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            prior_run: false,
             turn: 0,
             success: true,
             error: None,
@@ -2016,6 +2018,7 @@ mod tests {
             usage: None,
         });
         observer.on_turn_end(&TurnEndContext {
+            prior_run: false,
             turn: 3,
             success: true,
             error: None,
@@ -2084,6 +2087,7 @@ mod tests {
             query: "first to close".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            prior_run: false,
             turn: 4,
             success: true,
             error: None,
@@ -2103,6 +2107,7 @@ mod tests {
             query: "second to close".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            prior_run: false,
             turn: 5,
             success: true,
             error: None,
@@ -2119,6 +2124,7 @@ mod tests {
         });
         // Turn 3's end arrives only after two later turns have closed.
         observer.on_turn_end(&TurnEndContext {
+            prior_run: false,
             turn: 3,
             success: true,
             error: None,
@@ -2178,6 +2184,7 @@ mod tests {
         });
         // Only the end event is ever observed for this turn.
         observer.on_turn_end(&TurnEndContext {
+            prior_run: false,
             turn: 2,
             success: true,
             error: None,
@@ -2240,6 +2247,7 @@ mod tests {
             query: "tool turn".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            prior_run: false,
             turn: 0,
             success: true,
             error: None,
@@ -2255,6 +2263,7 @@ mod tests {
             history: std::sync::Arc::new(Vec::new()),
         });
         observer.on_turn_end(&TurnEndContext {
+            prior_run: false,
             turn: 0,
             success: true,
             error: None,
@@ -2365,6 +2374,7 @@ mod tests {
             }),
             Event::TurnEnd(turn, success, input, output, duration) => {
                 observer.on_turn_end(&TurnEndContext {
+                    prior_run: false,
                     turn: *turn,
                     success: *success,
                     error: None,
@@ -2473,6 +2483,7 @@ mod tests {
             usage: None,
         });
         observer.on_turn_end(&TurnEndContext {
+            prior_run: false,
             turn: 1,
             success: true,
             error: None,
@@ -2539,6 +2550,7 @@ mod tests {
             tool_call_id: "call_late".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            prior_run: false,
             turn: 0,
             success: true,
             error: None,
@@ -2607,6 +2619,7 @@ mod tests {
             tool_call_id: "call_never".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            prior_run: false,
             turn: 7,
             success: true,
             error: None,
@@ -2918,6 +2931,7 @@ mod tests {
             query: "first phase".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            prior_run: false,
             turn: 3,
             success: true,
             error: None,
@@ -2937,6 +2951,7 @@ mod tests {
             query: "later".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            prior_run: false,
             turn: 4,
             success: true,
             error: None,
@@ -2956,6 +2971,7 @@ mod tests {
             query: "reopened".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            prior_run: false,
             turn: 3,
             success: true,
             error: None,
@@ -3020,6 +3036,7 @@ mod tests {
             query: "first attempt".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            prior_run: false,
             turn: 0,
             success: false,
             error: Some("salvaged".to_string()),

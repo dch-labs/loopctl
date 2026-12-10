@@ -227,6 +227,7 @@ mod tests {
         output: u64,
     ) -> TurnEndContext {
         TurnEndContext {
+            prior_run: false,
             turn,
             success,
             error: if success {

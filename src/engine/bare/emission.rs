@@ -35,6 +35,14 @@ use std::sync::Arc;
 /// positional arguments. The wall-clock [`Duration`] is converted to
 /// milliseconds when the observer context is built.
 pub(super) struct TurnEnd<'a> {
+    /// Whether this end completes a turn of the run a checkpoint carried.
+    ///
+    /// `true` only for the tool phase the first run resumed from a
+    /// checkpoint settles: that turn belongs to the prior run, so its
+    /// index is the prior run's, and the new run's own turn of that index
+    /// is still to come.
+    pub prior_run: bool,
+
     /// The 0-indexed turn that ended, matching the `turn` field the machine
     /// emitted on the [`MachineStep::CallLLM`](crate::engine::core::MachineStep::CallLLM)
     /// that began this turn.
@@ -412,6 +420,7 @@ impl<C: ApiClient> BareLoop<C> {
         self.settle_turn_span(data);
         self.managers.observers().on_turn_end(&TurnEndContext {
             turn: data.turn,
+            prior_run: data.prior_run,
             success: data.success,
             error: data.error.map(str::to_owned),
             duration_ms: Self::millis_u64(data.duration),

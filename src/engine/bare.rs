@@ -2530,7 +2530,9 @@ impl<C: ApiClient> BareLoop<C> {
     /// to resume it later with [`resume`](Self::resume).
     ///
     /// `None` while a run is in flight — the machine is mid-step, and a
-    /// checkpoint of a half-finished step would resume into it — `None`
+    /// checkpoint of a half-finished step would resume into it — though a
+    /// restored run record is not a run in flight: one that crossed a
+    /// serialization carries no end, and still checkpoints. `None`
     /// once the machine has reached a terminal state, since there is
     /// nothing left to resume, and `None` on a loop with no run record to
     /// carry. A loop resumed from a checkpoint but not yet run is not
@@ -2583,11 +2585,12 @@ impl<C: ApiClient> BareLoop<C> {
     /// ```
     #[must_use]
     pub fn checkpoint(&self) -> Option<crate::engine::core::Checkpoint> {
-        if self
+        let in_flight = self
             .session
             .current_run()
             .is_some_and(|run| run.end.is_none())
-        {
+            && !self.resumed_from_checkpoint;
+        if in_flight {
             return None;
         }
         if matches!(
@@ -2772,7 +2775,11 @@ impl<C: ApiClient> BareLoop<C> {
     /// takes the host's prompt; any other restored step owes nothing. A
     /// pause already pending when the run starts parks the restored step
     /// again before this runs, calls unanswered, and they wait for the next
-    /// resume. Only a loop resumed from a checkpoint settles: a machine
+    /// resume. The settled turn's completion is reported with the prior
+    /// run's turn index and
+    /// [`TurnEndContext::prior_run`](crate::observer::TurnEndContext::prior_run)
+    /// set, so observers tell it from the new run's own turn of that index.
+    /// Only a loop resumed from a checkpoint settles: a machine
     /// handed to a constructor mid-phase keeps its own contract, where the
     /// new run's boundary drops the pending work.
     ///
@@ -2957,6 +2964,7 @@ impl<C: ApiClient> BareLoop<C> {
                 let err_str = e.to_string();
                 self.notify_turn_end(&TurnEnd {
                     turn,
+                    prior_run: self.resumed_from_checkpoint,
                     success: false,
                     error: Some(&err_str),
                     duration: turn_duration,
@@ -3252,6 +3260,7 @@ impl<C: ApiClient> BareLoop<C> {
     ) {
         self.notify_turn_end(&TurnEnd {
             turn,
+            prior_run: false,
             success: false,
             error: Some(error),
             duration: self.managers.clock().elapsed_since(turn_start),
@@ -3467,6 +3476,7 @@ impl<C: ApiClient> BareLoop<C> {
         if fires_turn_end {
             self.notify_turn_end(&TurnEnd {
                 turn,
+                prior_run: false,
                 success: true,
                 error: None,
                 duration,
@@ -3798,6 +3808,7 @@ impl<C: ApiClient> BareLoop<C> {
         self.prepared_turn = Some(prepared);
         self.notify_turn_end(&TurnEnd {
             turn,
+            prior_run: self.resumed_from_checkpoint,
             success: true,
             error: None,
             duration: turn_duration,

@@ -297,32 +297,39 @@ pub struct TrajectoryTurn {
 
     /// Input tokens the turn consumed.
     ///
-    /// From the turn's end event; zero when the turn closed without one.
+    /// From the turn's end event — or, for a turn that closed without
+    /// one, from its response's usage report, so a turn a pause cut
+    /// before its dispatch still carries what the response spent. Zero
+    /// when neither reported.
     pub input_tokens: u64,
 
     /// Output tokens the turn produced.
     ///
-    /// From the turn's end event; zero when the turn closed without one.
+    /// From the turn's end event, or from the response's usage report
+    /// for a turn that closed without one. Zero when neither reported.
     pub output_tokens: u64,
 
     /// Input tokens the turn served from the provider's cache.
     ///
-    /// From the turn's end event; zero when the provider reported no
-    /// cached share — unreported, not zero-known.
+    /// From the turn's end event, or from the response's usage report
+    /// for a turn that closed without one. Zero when the provider
+    /// reported no cached share — unreported, not zero-known.
     #[serde(default)]
     pub cached_input_tokens: u64,
 
     /// Tokens the turn wrote to the provider's cache.
     ///
-    /// From the turn's end event; zero when the provider reported no
-    /// cache-write spend.
+    /// From the turn's end event, or from the response's usage report
+    /// for a turn that closed without one. Zero when the provider
+    /// reported no cache-write spend.
     #[serde(default)]
     pub cache_write_tokens: u64,
 
     /// Reasoning tokens inside the turn's output.
     ///
-    /// From the turn's end event — a subset of
-    /// [`output_tokens`](Self::output_tokens); zero when the provider
+    /// From the turn's end event, or from the response's usage report
+    /// for a turn that closed without one — a subset of
+    /// [`output_tokens`](Self::output_tokens). Zero when the provider
     /// reported no reasoning share.
     #[serde(default)]
     pub reasoning_tokens: u64,
@@ -654,27 +661,37 @@ struct TurnBuilder {
 
     /// Turn input tokens, filled at turn end.
     ///
-    /// Zero until a matching end event supplies the figure.
+    /// The response's usage report fills every token figure in first,
+    /// so a turn that never ends still carries what its response spent;
+    /// the end event's figure replaces it. Zero when neither arrived.
     input_tokens: u64,
 
     /// Turn output tokens, filled at turn end.
     ///
-    /// Zero until a matching end event supplies the figure.
+    /// The response's usage report stands in until the end event's
+    /// figure replaces it, the way [`input_tokens`](Self::input_tokens)
+    /// describes. Zero when neither arrived.
     output_tokens: u64,
 
     /// Turn cached share, filled at turn end.
     ///
-    /// Zero until a matching end event supplies the figure.
+    /// The response's usage report stands in until the end event's
+    /// figure replaces it, the way [`input_tokens`](Self::input_tokens)
+    /// describes. Zero when neither arrived.
     cached_input_tokens: u64,
 
     /// Turn cache-write spend, filled at turn end.
     ///
-    /// Zero until a matching end event supplies the figure.
+    /// The response's usage report stands in until the end event's
+    /// figure replaces it, the way [`input_tokens`](Self::input_tokens)
+    /// describes. Zero when neither arrived.
     cache_write_tokens: u64,
 
     /// Turn reasoning share, filled at turn end.
     ///
-    /// Zero until a matching end event supplies the figure.
+    /// The response's usage report stands in until the end event's
+    /// figure replaces it, the way [`input_tokens`](Self::input_tokens)
+    /// describes. Zero when neither arrived.
     reasoning_tokens: u64,
 }
 
@@ -696,6 +713,19 @@ impl TurnBuilder {
             cache_write_tokens: 0,
             reasoning_tokens: 0,
         }
+    }
+
+    /// Fill the token figures from the response's usage report.
+    ///
+    /// The figures are provisional. The turn's end event carries the
+    /// ones that replace them, so they stand only for a turn that never
+    /// ends.
+    fn record_reported_usage(&mut self, usage: crate::stream::Usage) {
+        self.input_tokens = u64::from(usage.input_tokens);
+        self.output_tokens = u64::from(usage.output_tokens);
+        self.cached_input_tokens = u64::from(usage.cached_input_tokens);
+        self.cache_write_tokens = u64::from(usage.cache_write_tokens);
+        self.reasoning_tokens = u64::from(usage.reasoning_tokens);
     }
 }
 
@@ -1003,12 +1033,18 @@ impl LoopObserver for TrajectoryObserver {
         }
     }
 
-    /// Record one turn's response text, capture-limited.
+    /// Record one turn's response: its text, capture-limited, and the
+    /// usage it reported as the turn's figures until it ends.
     ///
     /// The text lands on the turn's slot whether it is still open or
     /// already closed — a response may arrive after the turn-end event
     /// patched it — and is truncated to the observer's capture limit so
-    /// one verbose answer cannot dominate the record.
+    /// one verbose answer cannot dominate the record. The usage is
+    /// provisional and lands on an open slot alone: the turn's end event
+    /// carries the figures that replace it, and a slot that already
+    /// closed keeps them. A turn that never ends — one a pause cut
+    /// between its response and the dispatch that response asked for —
+    /// therefore closes with what its response reported, not with zeros.
     fn on_response(&self, ctx: &ResponseContext) {
         let mut guard = recover_guard(self.inner.lock());
         let Some(builder) = guard.as_mut() else {
@@ -1023,7 +1059,11 @@ impl LoopObserver for TrajectoryObserver {
             done.response_text = text;
             return;
         }
-        builder.turn_mut(ctx.turn).response_text = text;
+        let turn = builder.turn_mut(ctx.turn);
+        turn.response_text = text;
+        if let Some(usage) = ctx.usage {
+            turn.record_reported_usage(usage);
+        }
     }
 
     /// Open a tool-call slot, keyed by `tool_call_id`.
@@ -1032,6 +1072,9 @@ impl LoopObserver for TrajectoryObserver {
     /// with the result happens at the post-event, which makes the
     /// capture safe for parallel dispatch.
     fn on_tool_pre(&self, ctx: &ToolPreContext) {
+        if ctx.prior_run {
+            return;
+        }
         let mut guard = recover_guard(self.inner.lock());
         let Some(builder) = guard.as_mut() else {
             return;
@@ -1053,6 +1096,9 @@ impl LoopObserver for TrajectoryObserver {
     /// the dispatch turn recorded at `on_tool_pre` is used only when a
     /// call is abandoned at run end.
     fn on_tool_post(&self, ctx: &ToolPostContext) {
+        if ctx.prior_run {
+            return;
+        }
         let mut guard = recover_guard(self.inner.lock());
         let Some(builder) = guard.as_mut() else {
             return;
@@ -1079,8 +1125,15 @@ impl LoopObserver for TrajectoryObserver {
     /// overflow salvage retried fires a second pair under the same
     /// index. The fold sums durations across the events for one turn
     /// while the token figures stay last-wins; a turn-end with no
-    /// prior slot opens one lazily rather than dropping the event.
+    /// prior slot opens one lazily rather than dropping the event. A
+    /// restored completion — the turn a checkpoint carried, settled by the
+    /// first run resumed from it — is not this run's turn, and neither are
+    /// its tool callbacks: whatever index they carry, they stay out of the
+    /// record, so the new run's own turn of that index opens clean.
     fn on_turn_end(&self, ctx: &TurnEndContext) {
+        if ctx.prior_run {
+            return;
+        }
         let mut guard = recover_guard(self.inner.lock());
         let Some(builder) = guard.as_mut() else {
             return;
@@ -1495,16 +1548,19 @@ mod tests {
             query: "parallel work".to_string(),
         });
         observer.on_tool_pre(&ToolPreContext {
+            prior_run: false,
             turn: 0,
             tool: "alpha".to_string(),
             tool_call_id: "call_a".to_string(),
         });
         observer.on_tool_pre(&ToolPreContext {
+            prior_run: false,
             turn: 0,
             tool: "beta".to_string(),
             tool_call_id: "call_b".to_string(),
         });
         observer.on_tool_post(&ToolPostContext {
+            prior_run: false,
             tool_call_id: "call_b".to_string(),
             turn: 0,
             tool: "beta".to_string(),
@@ -1514,6 +1570,7 @@ mod tests {
             display_hint: None,
         });
         observer.on_tool_post(&ToolPostContext {
+            prior_run: false,
             tool_call_id: "call_a".to_string(),
             turn: 0,
             tool: "alpha".to_string(),
@@ -1523,6 +1580,8 @@ mod tests {
             display_hint: None,
         });
         observer.on_turn_end(&TurnEndContext {
+            paused: false,
+            prior_run: false,
             turn: 0,
             success: true,
             error: None,
@@ -1539,6 +1598,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 1,
             duration_ms: 25,
@@ -1588,6 +1648,7 @@ mod tests {
             query: "cancelled work".to_string(),
         });
         observer.on_tool_pre(&ToolPreContext {
+            prior_run: false,
             turn: 0,
             tool: "slow".to_string(),
             tool_call_id: "call_x".to_string(),
@@ -1598,6 +1659,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         observer.on_run_end(&RunEndContext {
             success: false,
+            paused_at: None,
             error: Some("cancelled".to_string()),
             total_turns: 1,
             duration_ms: 50,
@@ -1643,6 +1705,7 @@ mod tests {
             query: "attached mid-run".to_string(),
         });
         observer.on_tool_post(&ToolPostContext {
+            prior_run: false,
             tool_call_id: "call_orphan".to_string(),
             turn: 0,
             tool: "echo".to_string(),
@@ -1653,6 +1716,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: false,
+            paused_at: None,
             error: None,
             total_turns: 1,
             duration_ms: 9,
@@ -1683,6 +1747,234 @@ mod tests {
     }
 
     #[test]
+    fn a_restored_completion_stays_out_of_the_new_run_s_record() {
+        let observer = TrajectoryObserver::in_memory();
+        observer.on_run_start(&RunStartContext {
+            session_id: uuid::Uuid::new_v4(),
+        });
+        observer.on_tool_pre(&ToolPreContext {
+            prior_run: true,
+            turn: 0,
+            tool: "echo".to_string(),
+            tool_call_id: "call_1".to_string(),
+        });
+        observer.on_tool_post(&ToolPostContext {
+            prior_run: true,
+            tool_call_id: "call_1".to_string(),
+            turn: 0,
+            tool: "echo".to_string(),
+            result_hash: None,
+            is_error: false,
+            duration: std::time::Duration::from_millis(3),
+            display_hint: None,
+        });
+        let restored_end = TurnEndContext {
+            prior_run: true,
+            paused: false,
+            turn: 0,
+            success: true,
+            error: None,
+            duration_ms: 4,
+            input_tokens: 5,
+            output_tokens: 5,
+            stop_reason: crate::stream::StreamStopReason::ToolCall,
+            context_tokens: 0,
+            context_window: None,
+            history: std::sync::Arc::new(Vec::new()),
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+        };
+        observer.on_turn_end(&restored_end);
+
+        observer.on_turn_start(&TurnStartContext {
+            turn: 0,
+            query: "continue".to_string(),
+        });
+        observer.on_response(&ResponseContext {
+            turn: 0,
+            text: "resumed answer".to_string(),
+            usage: Some(crate::stream::Usage::new(10, 2)),
+        });
+        observer.on_turn_end(&TurnEndContext {
+            prior_run: false,
+            paused: false,
+            duration_ms: 7,
+            input_tokens: 10,
+            output_tokens: 2,
+            stop_reason: crate::stream::StreamStopReason::EndTurn,
+            ..restored_end
+        });
+        observer.on_run_end(&RunEndContext {
+            success: true,
+            paused_at: None,
+            error: None,
+            total_turns: 1,
+            duration_ms: 11,
+            input_tokens: 10,
+            output_tokens: 2,
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            calibration_ratio_bp: None,
+            context_figure: None,
+            unfinished_input: None,
+        });
+
+        let record = &observer.records()[0];
+        assert_eq!(
+            record.turns.len(),
+            1,
+            "the new run's record holds its own turn alone: {:?}",
+            record.turns
+        );
+        assert_eq!(record.turns[0].turn, 0);
+        assert_eq!(
+            (record.turns[0].input_tokens, record.turns[0].output_tokens),
+            (10, 2),
+            "with the new turn's usage, not the prior run's"
+        );
+        assert_eq!(
+            record.turns[0].duration_ms, 7,
+            "and its duration alone: a restored end folded in would have added its own"
+        );
+        assert!(
+            record.turns[0].tool_calls.is_empty(),
+            "and without the restored dispatch's call"
+        );
+    }
+
+    /// The five token figures a turn's record carries, in the order the
+    /// usage report names them.
+    fn figures(turn: &TrajectoryTurn) -> (u64, u64, u64, u64, u64) {
+        (
+            turn.input_tokens,
+            turn.output_tokens,
+            turn.cached_input_tokens,
+            turn.cache_write_tokens,
+            turn.reasoning_tokens,
+        )
+    }
+
+    #[test]
+    fn a_turn_cut_before_its_dispatch_keeps_its_response_s_usage() {
+        let observer = TrajectoryObserver::in_memory();
+        observer.on_run_start(&RunStartContext {
+            session_id: uuid::Uuid::new_v4(),
+        });
+        observer.on_turn_start(&TurnStartContext {
+            turn: 0,
+            query: "work, then stop cleanly".to_string(),
+        });
+        // The pause lands here: the response asked for a tool, the run
+        // parks before dispatching it, and the turn never ends.
+        observer.on_response(&ResponseContext {
+            turn: 0,
+            text: String::new(),
+            usage: Some(
+                crate::stream::Usage::new(1_000, 100)
+                    .with_cached_input(400)
+                    .with_cache_write(50)
+                    .with_reasoning(10),
+            ),
+        });
+        observer.on_run_end(&RunEndContext {
+            success: true,
+            paused_at: Some(1),
+            error: None,
+            total_turns: 1,
+            duration_ms: 9,
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            calibration_ratio_bp: None,
+            context_figure: None,
+            unfinished_input: None,
+        });
+
+        let record = &observer.records()[0];
+        assert_eq!(record.turns.len(), 1);
+        assert_eq!(
+            figures(&record.turns[0]),
+            (1_000, 100, 400, 50, 10),
+            "a turn that never ended carries what its response reported, not zeros"
+        );
+        assert_eq!(
+            record.turns[0].duration_ms, 0,
+            "while its duration stays the end event's to tell"
+        );
+    }
+
+    #[test]
+    fn a_turn_s_end_replaces_the_usage_its_response_reported() {
+        let observer = TrajectoryObserver::in_memory();
+        observer.on_run_start(&RunStartContext {
+            session_id: uuid::Uuid::new_v4(),
+        });
+        // An ordinary turn: the response's figures stand in, then the
+        // end event's replace every one of them.
+        observer.on_turn_start(&TurnStartContext {
+            turn: 0,
+            query: "work".to_string(),
+        });
+        observer.on_response(&ResponseContext {
+            turn: 0,
+            text: "done".to_string(),
+            usage: Some(crate::stream::Usage::new(1_000, 100)),
+        });
+        observer.on_turn_end(&TurnEndContext {
+            prior_run: false,
+            paused: false,
+            turn: 0,
+            success: true,
+            error: None,
+            duration_ms: 7,
+            input_tokens: 7,
+            output_tokens: 3,
+            cached_input_tokens: 1,
+            cache_write_tokens: 2,
+            reasoning_tokens: 1,
+            stop_reason: crate::stream::StreamStopReason::EndTurn,
+            context_tokens: 0,
+            context_window: None,
+            history: std::sync::Arc::new(Vec::new()),
+        });
+        // A response reaching its turn after that turn closed (emitted
+        // out of order) still patches the text — and nothing else: the
+        // end event's figures are the turn's.
+        observer.on_response(&ResponseContext {
+            turn: 0,
+            text: "done, late".to_string(),
+            usage: Some(crate::stream::Usage::new(9_999, 999)),
+        });
+        observer.on_run_end(&RunEndContext {
+            success: true,
+            paused_at: None,
+            error: None,
+            total_turns: 1,
+            duration_ms: 7,
+            input_tokens: 7,
+            output_tokens: 3,
+            cached_input_tokens: 1,
+            cache_write_tokens: 2,
+            reasoning_tokens: 1,
+            calibration_ratio_bp: None,
+            context_figure: None,
+            unfinished_input: None,
+        });
+
+        let record = &observer.records()[0];
+        assert_eq!(
+            figures(&record.turns[0]),
+            (7, 3, 1, 2, 1),
+            "the end event's figures replace the response's provisional ones"
+        );
+        assert_eq!(record.turns[0].response_text, "done, late");
+    }
+
+    #[test]
     fn a_run_started_mid_run_replaces_the_orphaned_record() {
         let observer = TrajectoryObserver::in_memory();
         let first = RunStartContext {
@@ -1706,6 +1998,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 1,
             duration_ms: 5,
@@ -1736,6 +2029,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 0,
             duration_ms: 0,
@@ -1776,6 +2070,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 1,
             duration_ms: 1,
@@ -1808,6 +2103,7 @@ mod tests {
         });
         empty.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 1,
             duration_ms: 1,
@@ -1844,11 +2140,14 @@ mod tests {
             usage: None,
         });
         observer.on_tool_pre(&ToolPreContext {
+            prior_run: false,
             turn: 0,
             tool: "t".to_string(),
             tool_call_id: "call_o".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            paused: false,
+            prior_run: false,
             turn: 0,
             success: true,
             error: None,
@@ -1865,6 +2164,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 1,
             duration_ms: 1,
@@ -1911,6 +2211,7 @@ mod tests {
         tracing::subscriber::with_default(sink, || {
             observer.on_run_end(&RunEndContext {
                 success: true,
+                paused_at: None,
                 error: None,
                 total_turns: 1,
                 duration_ms: 1,
@@ -1958,12 +2259,14 @@ mod tests {
         });
         // Mid-run attach: a dispatch on turn 5 with no turn ever opened.
         observer.on_tool_pre(&ToolPreContext {
+            prior_run: false,
             turn: 5,
             tool: "slow".to_string(),
             tool_call_id: "call_late".to_string(),
         });
         observer.on_run_end(&RunEndContext {
             success: false,
+            paused_at: None,
             error: None,
             total_turns: 6,
             duration_ms: 40,
@@ -2006,6 +2309,8 @@ mod tests {
             usage: None,
         });
         observer.on_turn_end(&TurnEndContext {
+            paused: false,
+            prior_run: false,
             turn: 3,
             success: true,
             error: None,
@@ -2022,6 +2327,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 5,
             duration_ms: 60,
@@ -2073,6 +2379,8 @@ mod tests {
             query: "first to close".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            paused: false,
+            prior_run: false,
             turn: 4,
             success: true,
             error: None,
@@ -2092,6 +2400,8 @@ mod tests {
             query: "second to close".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            paused: false,
+            prior_run: false,
             turn: 5,
             success: true,
             error: None,
@@ -2108,6 +2418,8 @@ mod tests {
         });
         // Turn 3's end arrives only after two later turns have closed.
         observer.on_turn_end(&TurnEndContext {
+            paused: false,
+            prior_run: false,
             turn: 3,
             success: true,
             error: None,
@@ -2124,6 +2436,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 6,
             duration_ms: 90,
@@ -2166,6 +2479,8 @@ mod tests {
         });
         // Only the end event is ever observed for this turn.
         observer.on_turn_end(&TurnEndContext {
+            paused: false,
+            prior_run: false,
             turn: 2,
             success: true,
             error: None,
@@ -2187,6 +2502,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 4,
             duration_ms: 50,
@@ -2227,6 +2543,8 @@ mod tests {
             query: "tool turn".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            paused: false,
+            prior_run: false,
             turn: 0,
             success: true,
             error: None,
@@ -2242,6 +2560,8 @@ mod tests {
             history: std::sync::Arc::new(Vec::new()),
         });
         observer.on_turn_end(&TurnEndContext {
+            paused: false,
+            prior_run: false,
             turn: 0,
             success: true,
             error: None,
@@ -2258,6 +2578,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 1,
             duration_ms: 50,
@@ -2336,11 +2657,13 @@ mod tests {
                 usage: None,
             }),
             Event::ToolPre(turn, id) => observer.on_tool_pre(&ToolPreContext {
+                prior_run: false,
                 turn: *turn,
                 tool: "t".to_string(),
                 tool_call_id: id.clone(),
             }),
             Event::ToolPost(turn, id, ok) => observer.on_tool_post(&ToolPostContext {
+                prior_run: false,
                 tool_call_id: id.clone(),
                 turn: *turn,
                 tool: "t".to_string(),
@@ -2351,6 +2674,8 @@ mod tests {
             }),
             Event::TurnEnd(turn, success, input, output, duration) => {
                 observer.on_turn_end(&TurnEndContext {
+                    paused: false,
+                    prior_run: false,
                     turn: *turn,
                     success: *success,
                     error: None,
@@ -2380,11 +2705,13 @@ mod tests {
             query: "retry me".to_string(),
         });
         observer.on_tool_pre(&ToolPreContext {
+            prior_run: false,
             turn: 0,
             tool: "flaky".to_string(),
             tool_call_id: "call_r".to_string(),
         });
         observer.on_tool_post(&ToolPostContext {
+            prior_run: false,
             tool_call_id: "call_r".to_string(),
             turn: 0,
             tool: "flaky".to_string(),
@@ -2394,11 +2721,13 @@ mod tests {
             display_hint: None,
         });
         observer.on_tool_pre(&ToolPreContext {
+            prior_run: false,
             turn: 0,
             tool: "flaky".to_string(),
             tool_call_id: "call_r".to_string(),
         });
         observer.on_tool_post(&ToolPostContext {
+            prior_run: false,
             tool_call_id: "call_r".to_string(),
             turn: 0,
             tool: "flaky".to_string(),
@@ -2409,6 +2738,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 1,
             duration_ms: 12,
@@ -2458,6 +2788,8 @@ mod tests {
             usage: None,
         });
         observer.on_turn_end(&TurnEndContext {
+            paused: false,
+            prior_run: false,
             turn: 1,
             success: true,
             error: None,
@@ -2484,6 +2816,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 3,
             duration_ms: 30,
@@ -2518,11 +2851,14 @@ mod tests {
             query: "dispatched here".to_string(),
         });
         observer.on_tool_pre(&ToolPreContext {
+            prior_run: false,
             turn: 0,
             tool: "slow".to_string(),
             tool_call_id: "call_late".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            paused: false,
+            prior_run: false,
             turn: 0,
             success: true,
             error: None,
@@ -2543,6 +2879,7 @@ mod tests {
         });
 
         observer.on_tool_post(&ToolPostContext {
+            prior_run: false,
             tool_call_id: "call_late".to_string(),
             turn: 0,
             tool: "slow".to_string(),
@@ -2553,6 +2890,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 2,
             duration_ms: 20,
@@ -2585,11 +2923,14 @@ mod tests {
             query: "dispatch turn".to_string(),
         });
         observer.on_tool_pre(&ToolPreContext {
+            prior_run: false,
             turn: 7,
             tool: "slow".to_string(),
             tool_call_id: "call_never".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            paused: false,
+            prior_run: false,
             turn: 7,
             success: true,
             error: None,
@@ -2610,6 +2951,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: false,
+            paused_at: None,
             error: Some("cancelled".to_string()),
             total_turns: 9,
             duration_ms: 25,
@@ -2682,6 +3024,7 @@ mod tests {
             }
             observer.on_run_end(&RunEndContext {
                 success: run_success,
+                paused_at: None,
                 error: None,
                 total_turns: 6,
                 duration_ms: 10,
@@ -2853,6 +3196,7 @@ mod tests {
             session_id: uuid::Uuid::new_v4(),
         });
         observer.on_tool_post(&ToolPostContext {
+            prior_run: false,
             tool_call_id: "call_first".to_string(),
             turn: 2,
             tool: "t".to_string(),
@@ -2867,6 +3211,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 3,
             duration_ms: 12,
@@ -2898,6 +3243,8 @@ mod tests {
             query: "first phase".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            paused: false,
+            prior_run: false,
             turn: 3,
             success: true,
             error: None,
@@ -2917,6 +3264,8 @@ mod tests {
             query: "later".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            paused: false,
+            prior_run: false,
             turn: 4,
             success: true,
             error: None,
@@ -2936,6 +3285,8 @@ mod tests {
             query: "reopened".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            paused: false,
+            prior_run: false,
             turn: 3,
             success: true,
             error: None,
@@ -2952,6 +3303,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 5,
             duration_ms: 10,
@@ -2999,6 +3351,8 @@ mod tests {
             query: "first attempt".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            paused: false,
+            prior_run: false,
             turn: 0,
             success: false,
             error: Some("salvaged".to_string()),
@@ -3019,6 +3373,7 @@ mod tests {
         });
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 1,
             duration_ms: 10,

@@ -8,7 +8,10 @@
 //! rollup stamp, and the error legs of the status transform. One test
 //! function, one deterministic sequence — tracing caches per-callsite
 //! interest process-wide, exactly as the engine's own span suite
-//! documents.
+//! documents. The recorder is built with nothing withheld, so the turn
+//! span's `query` is exported here as the bridge exported it before
+//! `withheld_fields` existed; the shipped default withholds it, which
+//! `export_withheld_fields` pins.
 
 #![allow(
     clippy::arithmetic_side_effects,
@@ -170,7 +173,7 @@ async fn the_collector_sees_genai_shaped_spans() {
     let store = Arc::new(MetricsRegistry::default());
 
     let provider = SdkTracerProvider::builder()
-        .with_simple_exporter(SpecExporter::new(RecordingExporter))
+        .with_simple_exporter(SpecExporter::new(RecordingExporter, Vec::new()))
         .build();
     let otel = OtelTracingLayer::new(
         tracing_opentelemetry::layer().with_tracer(provider.tracer("test")),

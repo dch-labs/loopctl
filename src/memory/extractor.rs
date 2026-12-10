@@ -2585,6 +2585,7 @@ mod tests {
         let observer = ExtractionObserver::new("/nonexistent/trajectory.jsonl", store);
         observer.on_run_end(&RunEndContext {
             success: true,
+            paused_at: None,
             error: None,
             total_turns: 3,
             duration_ms: 100,

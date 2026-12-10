@@ -143,6 +143,110 @@ impl Default for CancelSignal {
     }
 }
 
+/// Cooperative pause signal for agent loops: a request to stop cleanly at
+/// the next step boundary and resume later.
+///
+/// The same token machinery as [`CancelSignal`], with the opposite
+/// meaning: a cancelled run is terminal, a paused one is not — the loop
+/// finishes the step in flight, parks its machine
+/// ([`MachineState::Paused`](crate::engine::core::MachineState::Paused)),
+/// and returns the run as paused rather than as an error. Re-armed with
+/// [`reset`](Self::reset), so a loop resumed from a checkpoint starts
+/// with no pause pending.
+///
+/// # Example
+///
+/// ```
+/// use loopctl::cancel::PauseSignal;
+///
+/// let signal = PauseSignal::new();
+/// assert!(!signal.is_pause_requested());
+/// signal.pause();
+/// assert!(signal.is_pause_requested());
+/// signal.reset();
+/// assert!(!signal.is_pause_requested(), "re-armed: a resumed run is not paused on arrival");
+/// ```
+#[derive(Debug, Default)]
+pub struct PauseSignal {
+    /// The token a pause cancels and [`reset`](Self::reset) replaces.
+    ///
+    /// Read with the opposite meaning of a cancellation: cancelled while a
+    /// pause is pending, so [`is_pause_requested`](Self::is_pause_requested)
+    /// is the token's `is_cancelled`. Behind a mutex because a reset
+    /// installs a fresh token rather than reviving the spent one — a waiter
+    /// takes a clone under the lock and awaits that, never a reference
+    /// across the swap.
+    inner: Mutex<CancellationToken>,
+}
+
+impl PauseSignal {
+    /// A signal no run has paused on.
+    ///
+    /// The state every loop starts in and every
+    /// [`reset`](Self::reset) returns to: a request on it has not yet
+    /// been made, so a run reading it goes on.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(CancellationToken::new()),
+        }
+    }
+
+    /// Ask the loop to pause at its next step boundary.
+    ///
+    /// Idempotent: a run that is already parked, or already finished,
+    /// simply has nothing to pause, and a second request changes nothing
+    /// the first did not.
+    pub fn pause(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cancel();
+    }
+
+    /// Whether a pause has been requested since the last
+    /// [`reset`](Self::reset).
+    ///
+    /// A pure read with no wake-up: a loop polls it at each step
+    /// boundary, and a host that wants to wait for the request uses
+    /// [`notified`](Self::notified) instead.
+    #[must_use]
+    pub fn is_pause_requested(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_cancelled()
+    }
+
+    /// Resolve once a pause is requested — already resolved when one is.
+    ///
+    /// What a turn in flight races on to stop mid-stream without
+    /// committing its partial deltas, the way it races on cancellation.
+    pub async fn notified(&self) {
+        let token = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        token.cancelled().await;
+    }
+
+    /// Re-arm the signal so no pause is pending.
+    ///
+    /// A loop built from a checkpoint starts with a fresh signal, so it
+    /// never needs this. A host that re-arms a live loop's signal by hand
+    /// should know a task already awaiting [`notified`](Self::notified)
+    /// holds a clone of the previous token, which no later
+    /// [`pause`](Self::pause) can reach: that waiter never resolves. Only
+    /// a resumed loop, with a fresh signal and no waiters, re-arms cleanly.
+    pub fn reset(&self) {
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = CancellationToken::new();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

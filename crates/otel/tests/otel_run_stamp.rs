@@ -131,7 +131,7 @@ async fn a_run_failing_at_manager_reset_stamps_its_own_rollup() {
     let observer = Arc::new(MetricsObserver::new());
 
     let provider = SdkTracerProvider::builder()
-        .with_simple_exporter(SpecExporter::new(RecordingExporter))
+        .with_simple_exporter(SpecExporter::new(RecordingExporter, Vec::new()))
         .build();
     let otel = OtelTracingLayer::new(
         tracing_opentelemetry::layer().with_tracer(provider.tracer("test")),

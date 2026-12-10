@@ -269,6 +269,68 @@ async fn demo(
 }
 ```
 
+### Pause and resume
+
+A cancelled run is terminal; a *paused* one is not. Ask the loop to stop cleanly at its next
+step boundary and continue later:
+
+```rust,no_run
+use loopctl::budget::{BudgetGate, BudgetLimits};
+use loopctl::engine::BareLoop;
+use loopctl::engine::core::Loop;
+# use loopctl::testing::MockApiClient;
+# use loopctl::tool::ToolRegistry;
+# use loopctl::config::SessionConfig;
+# use loopctl::managers::LoopManagers;
+# let client = std::sync::Arc::new(MockApiClient::new("test-model"));
+# let registry = ToolRegistry::new();
+# let config = SessionConfig::default();
+let mut agent = BareLoop::new(std::sync::Arc::clone(&client), registry, config)
+    .with_budget_gate(BudgetGate::new(BudgetLimits::default()));
+let signal = agent.pause_signal();
+// From another task, before or while the run is going:
+signal.pause();
+let run = agent.run("work", &Default::default()).await?;
+// run.stop_reason is None and run.paused_at is Some(0): the run parked at its
+// first step boundary, before any model call, and returned cleanly.
+let checkpoint = agent.checkpoint().expect("parked between steps");
+// Later, possibly in another process after serializing the checkpoint. The
+// checkpoint carries the gate's tallies, never the gate or its policy — attach
+// one again before the first run, and the tallies are counted into it:
+let mut resumed = BareLoop::resume(checkpoint, SessionConfig::default(), client, ToolRegistry::new(), LoopManagers::new())?
+    .with_budget_gate(BudgetGate::new(BudgetLimits::default()));
+let run = resumed.run("continue", &Default::default()).await?;
+```
+
+The step in flight finishes before the pause lands; a model call in progress is cut the way a
+cancellation cuts it — its partial deltas are never committed — and the machine parks with the
+step the pause pre-empted (`MachineState::Paused`). `checkpoint()` hands back everything a fresh
+construction would zero — the machine and its history, the run record, the usage anchor and
+estimate calibration, the budget gate's tallies, steering not yet drained — and is `None` while a
+run is in flight, once the machine has reached a terminal state, or on a loop with no run record
+to carry (a loop resumed but not yet run hands back the checkpoint it was resumed from). `resume`
+un-parks the machine to that step and restores all of it; the run you start on the resumed loop is
+a new run over the committed history, so the model's first resumed call sees what the pre-empted
+one would have, plus the new input — and tool calls the pause left owed are dispatched and answered
+before that input is taken, unless a pause is already pending when that run starts, in which case
+the owed step is parked again with its calls unanswered. The checkpoint carries the gate's
+tallies, never the gate or its policy: attach a gate again with `with_budget_gate(..)` before
+the first `run()`, and the tallies are counted into it the moment it is attached — without one the
+resumed run is unbudgeted. The wall-clock line is the exception: measured from each run's own
+start, it begins afresh. The loop takes configuration until that first run. A managers bundle that
+is default by `LoopManagers::is_default` — no pipeline, observers or memory — gets the default
+profile (the goal reminder and middleware); one that is not keeps its shape, and a custom clock or
+context manager alone still counts as default, so it receives them too. Hooks see
+`RunEndReason::Paused` and observers get `RunEndContext::paused_at` — unless a cancellation
+arrives after the loop parks and before the run-end hook runs, which reads
+`RunEndReason::Cancelled`, since cancellation is checked first — including while finalization
+awaits memory consolidation. A paused run is not offered a follow-up turn, and `run()` on a parked
+loop is refused (`LoopError::InvalidInput`) — resume it from a checkpoint. A run dropped while the
+resumed loop is settling its owed calls leaves that loop refused the same way, and its `checkpoint()`
+is `None` too: the way on is the checkpoint it was resumed from, which still carries the owed calls,
+so the next run dispatches them again — reconcile whatever the abandoned run's tools completed, or
+let only idempotent tools settle that step, before resuming from it.
+
 ## Feature Flags
 
 | Feature | Default | Depends on | Description |

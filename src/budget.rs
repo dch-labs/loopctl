@@ -318,6 +318,48 @@ pub struct BudgetWarn {
     pub limit: u64,
 }
 
+/// A budget gate's running tallies at a point in time, for a checkpoint.
+///
+/// The three counters the gate has counted since
+/// [`begin`](BudgetGate::begin) — tokens spent, cost spent in micro-USD,
+/// and turns ended — with the one refusal latch the `usd` line can raise,
+/// read by [`BudgetGate::tallies`] and put back by
+/// [`BudgetGate::restore_tallies`], so a run resumed from a checkpoint is
+/// budgeted, and refused, where the paused one left off. Time is not
+/// carried: the wall-clock line is measured from each run's own `begin`
+/// instant ([`BudgetLimits::duration`](BudgetLimits::duration)), so a
+/// resumed run starts that line afresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BudgetTallies {
+    /// Input plus output tokens the gate has counted.
+    ///
+    /// The sum behind the token limit, in tokens.
+    pub spent_tokens: u64,
+
+    /// Cost the gate has counted, in millionths of a US dollar.
+    ///
+    /// The sum behind the cost limit, in micro-dollars; `0` when no
+    /// price table priced a usage.
+    pub spent_usd_micro: u64,
+
+    /// Turns the gate has seen end.
+    ///
+    /// The count behind the turn limit, one per completed turn.
+    pub turns: u64,
+
+    /// Whether the `usd` line's unpriced-spend refusal is latched.
+    ///
+    /// Raised when the run reported usage on a model the price table
+    /// does not price while a `usd` limit is configured: from then on
+    /// every [`pre_request`](BudgetGate::pre_request) refuses regardless
+    /// of the priced spend, because spend the table cannot price is
+    /// spend the line cannot certify. Carried so a resumed run refuses as
+    /// the paused one would have; a checkpoint written before the field
+    /// existed reads it as not latched.
+    #[serde(default)]
+    pub unpriced_usd: bool,
+}
+
 /// The accumulator and threshold evaluator for one budget set.
 ///
 /// The engine begins a run (`begin` with the clock's now), feeds it
@@ -492,6 +534,64 @@ impl BudgetGate {
     pub fn begin(&self) {
         if let Ok(mut state) = self.state.lock() {
             *state = GateState::default();
+        }
+    }
+
+    /// The gate's running tallies, for a checkpoint to carry.
+    ///
+    /// What the gate has counted since [`begin`](Self::begin): the tokens
+    /// and the cost spent, the turns ended, and whether the `usd` line's
+    /// unpriced-spend refusal is latched. The warning latches are not part
+    /// of it — a resumed run may hear a warning again, which is the safe
+    /// direction — where the refusal latch is: a resumed run that stopped
+    /// refusing would spend past a budget the paused run could not
+    /// certify.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use loopctl::budget::{BudgetGate, BudgetLimits};
+    /// let gate = BudgetGate::new(BudgetLimits::default());
+    /// gate.observe_usage(10, 5);
+    /// assert_eq!(gate.tallies().spent_tokens, 15);
+    /// ```
+    #[must_use]
+    pub fn tallies(&self) -> BudgetTallies {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        BudgetTallies {
+            spent_tokens: state.spent_tokens,
+            spent_usd_micro: state.spent_usd_micro,
+            turns: state.turns,
+            unpriced_usd: state.unpriced_usd,
+        }
+    }
+
+    /// Restore tallies a checkpoint carried, so a resumed run is budgeted
+    /// from where the paused one left off rather than from zero.
+    ///
+    /// Sets the three counters and the unpriced-spend refusal latch, and
+    /// nothing else: the warning latches stay as they are, so a warning
+    /// the paused run already heard may sound once more, which is the safe
+    /// direction.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use loopctl::budget::{BudgetGate, BudgetLimits, BudgetTallies};
+    /// let gate = BudgetGate::new(BudgetLimits::default());
+    /// gate.restore_tallies(BudgetTallies { spent_tokens: 100, spent_usd_micro: 0, turns: 2, unpriced_usd: false });
+    /// gate.observe_usage(1, 0);
+    /// assert_eq!(gate.tallies().spent_tokens, 101, "counted on from the restored figure");
+    /// ```
+    pub fn restore_tallies(&self, tallies: BudgetTallies) {
+        if let Ok(mut state) = self.state.lock() {
+            state.spent_tokens = tallies.spent_tokens;
+            state.spent_usd_micro = tallies.spent_usd_micro;
+            state.turns = tallies.turns;
+            state.unpriced_usd = tallies.unpriced_usd;
         }
     }
 
@@ -1270,6 +1370,36 @@ mod tests {
             "the next run starts certifiable — the latch died with the \
              run's other state: {warns:?} {hard:?}"
         );
+    }
+
+    #[test]
+    fn tallies_carry_the_unpriced_usd_refusal_across_a_checkpoint() {
+        let limits = || BudgetLimits {
+            usd: Some(0.01),
+            ..BudgetLimits::new()
+        };
+        let paused = BudgetGate::new(limits()).with_price_table(fresh_gpt_table());
+        paused.begin();
+        let report = crate::stream::Usage::new(1_000_000, 1_000_000);
+        paused.observe_cost("my-fine-tune-9000", Some(&report));
+        let carried = paused.tallies();
+        assert!(
+            carried.unpriced_usd,
+            "the refusal latch rides the tallies a checkpoint carries"
+        );
+
+        let resumed = BudgetGate::new(limits()).with_price_table(fresh_gpt_table());
+        resumed.begin();
+        resumed.restore_tallies(carried);
+        assert!(
+            resumed.pre_request(Duration::ZERO).1.is_some(),
+            "the resumed run refuses its next request as the paused one would have"
+        );
+
+        let legacy: BudgetTallies =
+            serde_json::from_str(r#"{"spent_tokens":5,"spent_usd_micro":0,"turns":1}"#)
+                .expect("a checkpoint written before the latch existed still parses");
+        assert!(!legacy.unpriced_usd, "an absent latch reads as not latched");
     }
 
     #[cfg(feature = "manifest")]

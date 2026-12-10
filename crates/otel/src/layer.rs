@@ -206,12 +206,19 @@ pub struct SpecExporter<E> {
     /// reimplemented, so batching and the resource stay the inner
     /// exporter's.
     inner: E,
+
+    /// Attribute names dropped from every span before the transform.
+    ///
+    /// The configured [`OtelConfig::withheld_fields`](crate::OtelConfig::withheld_fields),
+    /// kept by value so the export path never reads the config.
+    withheld: Vec<String>,
 }
 
 impl<E: std::fmt::Debug> std::fmt::Debug for SpecExporter<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SpecExporter")
             .field("inner", &self.inner)
+            .field("withheld_fields", &self.withheld)
             .finish()
     }
 }
@@ -221,11 +228,13 @@ impl<E> SpecExporter<E> {
     /// to every exported span.
     ///
     /// Loopctl-named spans leave with their `GenAI` names and `OTel`
-    /// statuses; spans outside the vocabulary pass through untouched.
-    /// The run rollup is not this exporter's to add — see
+    /// statuses; spans outside the vocabulary pass through otherwise
+    /// untouched. Every attribute named in `withheld` is dropped from
+    /// every span first, whatever its name; an empty list withholds
+    /// nothing. The run rollup is not this exporter's to add — see
     /// [`OtelTracingLayer::with_stamper`].
-    pub fn new(inner: E) -> Self {
-        Self { inner }
+    pub fn new(inner: E, withheld: Vec<String>) -> Self {
+        Self { inner, withheld }
     }
 }
 
@@ -237,7 +246,7 @@ impl<E: opentelemetry_sdk::trace::SpanExporter> opentelemetry_sdk::trace::SpanEx
         mut batch: Vec<SpanData>,
     ) -> impl std::future::Future<Output = OTelSdkResult> + Send {
         for data in &mut batch {
-            transform(data);
+            transform(data, &self.withheld);
         }
         self.inner.export(batch)
     }
@@ -255,13 +264,20 @@ impl<E: opentelemetry_sdk::trace::SpanExporter> opentelemetry_sdk::trace::SpanEx
     }
 }
 
-/// Rename, re-kind, and set status on one exported span.
+/// Withhold, rename, re-kind, and set status on one exported span.
 ///
-/// Loopctl-named spans get their `GenAI` name and kind, and their
+/// Every attribute named in `withheld` is dropped first, from any span,
+/// and a withheld `gen_ai.system` is not derived back; a withheld tool
+/// name is gone before the span's `GenAI` name is derived from it too.
+/// Loopctl-named spans then get their `GenAI` name and kind, and their
 /// `OTel` status derives from the recorded `outcome`/`error.type`
 /// fields. The run span additionally gains the derived `gen_ai.system`.
-/// Spans outside the loopctl vocabulary return untouched.
-fn transform(data: &mut SpanData) {
+/// Spans outside the loopctl vocabulary return otherwise untouched.
+fn transform(data: &mut SpanData, withheld: &[String]) {
+    if !withheld.is_empty() {
+        data.attributes
+            .retain(|attr| !withheld.iter().any(|name| name == attr.key.as_str()));
+    }
     let raw_name = data.name.to_string();
     if !mapping::is_loopctl_span(&raw_name) {
         return;
@@ -290,6 +306,7 @@ fn transform(data: &mut SpanData) {
     if raw_name == mapping::AGENT_RUN
         && let Some(model) = string_attr(&data.attributes, mapping::REQUEST_MODEL_KEY)
         && string_attr(&data.attributes, mapping::GEN_AI_SYSTEM).is_none()
+        && !withheld.iter().any(|name| name == mapping::GEN_AI_SYSTEM)
     {
         data.attributes.push(KeyValue::new(
             mapping::GEN_AI_SYSTEM,
@@ -881,7 +898,7 @@ mod tests {
 
         let spy = ResourceSpy::default();
         let seen = std::sync::Arc::clone(&spy.seen);
-        let mut exporter = SpecExporter::new(spy);
+        let mut exporter = SpecExporter::new(spy, Vec::new());
         exporter.set_resource(&Resource::builder().with_service_name("loopctl").build());
         assert_eq!(
             seen.lock().expect("an uncontested spy").as_deref(),

@@ -1,0 +1,264 @@
+//! A run's complete state at a pause, so the run can be resumed later.
+//!
+//! [`Checkpoint`] is what [`BareLoop::checkpoint`](crate::engine::BareLoop::checkpoint)
+//! hands back and [`BareLoop::resume`](crate::engine::BareLoop::resume)
+//! takes: the parked machine with its history, the run record with the
+//! turns it completed, the session it belongs to, and everything a fresh
+//! construction would have started at zero — the usage anchor and the
+//! estimate calibration, the budget gate's tallies, and any steering the
+//! run had not drained yet. A loop resumed from a checkpoint is un-parked
+//! to the step the pause pre-empted and is budgeted and calibrated as
+//! though it had never stopped; the run its host starts on it is a new
+//! run over the committed history.
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::lifecycle::{Run, ToolCall};
+use super::machine::LoopMachine;
+
+/// A run's complete state at a pause.
+///
+/// Built by [`BareLoop::checkpoint`](crate::engine::BareLoop::checkpoint)
+/// and consumed by [`BareLoop::resume`](crate::engine::BareLoop::resume);
+/// serialized whole, so a checkpoint can be written out and resumed in
+/// another process — except the run record's clock instants, which do not
+/// serialize: a restored run's duration reads zero and its end is unset.
+/// The machine is parked
+/// ([`MachineState::Paused`](super::MachineState::Paused)) — `resume`
+/// refuses a checkpoint whose machine is not.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Checkpoint {
+    /// The parked machine, with the conversation history and the step to
+    /// resume from.
+    ///
+    /// Cloned from the loop at the pause, pending buffer included as the
+    /// driver committed it; `resume` refuses a checkpoint whose machine is
+    /// not [`Paused`](super::MachineState::Paused).
+    pub machine: LoopMachine,
+
+    /// The session the run belongs to.
+    ///
+    /// Restored onto the resumed loop, so observers and trajectory see
+    /// the continued run under the id the paused one had.
+    pub session_id: Uuid,
+
+    /// The run record, with the turns it completed and `paused_at` set.
+    ///
+    /// Reinstated as the resumed session's current run, so a host reading
+    /// the session sees the paused run's turns until the resumed run
+    /// starts its own record.
+    pub run: Run,
+
+    /// The budget gate's tallies at the pause, when a gate is configured.
+    ///
+    /// `None` when the paused loop had no gate; otherwise what
+    /// [`BudgetGate::tallies`](crate::budget::BudgetGate::tallies) read at
+    /// the pause, counted into the resumed loop's gate whenever one is
+    /// attached and again after that run's
+    /// [`begin`](crate::budget::BudgetGate::begin) resets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_tallies: Option<crate::budget::BudgetTallies>,
+
+    /// An ask still waiting for the host's answer, when one is pending.
+    ///
+    /// Always `None` from [`BareLoop::checkpoint`](crate::engine::BareLoop::checkpoint):
+    /// a pause lands at a step boundary, where no ask is in flight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_ask: Option<DurableAsk>,
+
+    /// Steering offered during the run and not yet drained into the
+    /// machine.
+    ///
+    /// The slot's contents at the pause, drained by
+    /// [`checkpoint`](crate::engine::BareLoop::checkpoint) so a resumed
+    /// run receives each message exactly once: at its first turn
+    /// boundary, where the slot's own drain would have landed them.
+    /// Steering an earlier checkpoint carried and still undelivered comes
+    /// first, so a loop paused again before that boundary hands it on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steering_leftovers: Vec<crate::message::Message>,
+
+    /// The usage anchor at the pause, when one was set.
+    ///
+    /// Restored onto the resumed loop, so its first context estimate is
+    /// anchored as the paused run's last one was — kept while the
+    /// advertised tool surface is the one the paused loop last sent, and
+    /// dropped at the first turn when the checkpoint carried steering, whose
+    /// injection re-measures the context as it would have in the paused run.
+    /// Crate-private: the anchor is an engine detail, carried for the
+    /// resume and not for the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) anchor: Option<crate::engine::bare::UsageAnchor>,
+
+    /// The estimate calibration at the pause.
+    ///
+    /// Restored onto the resumed loop, so its estimates continue the
+    /// correction the paused run had learned. Crate-private for the same
+    /// reason as the anchor.
+    pub(crate) calibration: crate::engine::bare::EstimateCalibration,
+
+    /// The tool surface the paused loop last advertised, when it
+    /// advertised one.
+    ///
+    /// Restored onto the resumed loop, so its first prepared turn compares
+    /// the advertised surface against the one the paused run sent and
+    /// keeps the restored anchor when the tools are the same.
+    /// Crate-private like the anchor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_advertised_surface: Option<String>,
+}
+
+/// An ask still waiting for the host when the run paused, in the form a
+/// checkpoint carries it.
+///
+/// The ask's identity, the call it concerns, the schema an answer must
+/// satisfy, and the policy named for a timeout. No engine path constructs
+/// one — [`Checkpoint::pending_ask`] is always `None` — so the type is the
+/// shape a checkpoint carries an ask in, not a value a loop hands out.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DurableAsk {
+    /// The ask's id, as the host saw it.
+    ///
+    /// Carried so a checkpoint that holds an ask names the one the host
+    /// was shown.
+    pub id: Uuid,
+
+    /// The tool call the ask is about.
+    ///
+    /// Carried whole, with its id, name, and input.
+    pub call: ToolCall,
+
+    /// The JSON schema an answer must satisfy.
+    ///
+    /// Verbatim from the original ask; validated when the answer arrives,
+    /// never here.
+    pub response_schema: serde_json::Value,
+
+    /// What the run does if the ask times out.
+    ///
+    /// Carried verbatim; [`AskTimeoutPolicy`] says what each name means.
+    pub on_timeout: AskTimeoutPolicy,
+}
+
+/// What a run does with an ask that times out.
+///
+/// Carried on a [`DurableAsk`] and read by nothing in this crate: every
+/// timed-out ask is denied — the tool call refused, the model told so —
+/// whichever variant the checkpoint carries. The variants are the
+/// policy's vocabulary, named for a host that records a choice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AskTimeoutPolicy {
+    /// Deny the call: the tool call is refused and the model is told so.
+    ///
+    /// The default, and what every timed-out ask gets.
+    #[default]
+    Deny,
+
+    /// Deny the call as skipped and let the turn continue.
+    ///
+    /// A policy name only — no engine path tells it from [`Deny`](Self::Deny).
+    Skip,
+
+    /// Fail the run with `LoopError::UserInputRequired`.
+    ///
+    /// A policy name only — no engine path tells it from [`Deny`](Self::Deny).
+    Fail,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::bare::EstimateCalibration;
+    use crate::engine::core::RunConfig;
+    use crate::message::Message;
+
+    fn parked_machine() -> LoopMachine {
+        let mut machine = LoopMachine::from_history(Vec::new());
+        machine.accept_input("look it up");
+        assert!(machine.park(), "the fixture parks a machine between steps");
+        machine
+    }
+
+    #[test]
+    fn a_checkpoint_round_trips_through_serde() {
+        let checkpoint = Checkpoint {
+            machine: parked_machine(),
+            session_id: Uuid::new_v4(),
+            run: Run::new("look it up", &RunConfig::default()),
+            budget_tallies: Some(crate::budget::BudgetTallies {
+                spent_tokens: 120,
+                spent_usd_micro: 3,
+                turns: 1,
+                unpriced_usd: true,
+            }),
+            pending_ask: None,
+            steering_leftovers: vec![Message::user("the file is generated")],
+            anchor: None,
+            calibration: EstimateCalibration::identity(),
+            last_advertised_surface: Some(r#"[{"tool":"lookup"}]"#.into()),
+        };
+        let json = serde_json::to_string(&checkpoint).expect("serializes");
+        let back: Checkpoint = serde_json::from_str(&json).expect("deserializes");
+        assert_eq!(back.run.input, "look it up");
+        assert_eq!(back.budget_tallies.map(|t| t.spent_tokens), Some(120));
+        assert_eq!(
+            back.budget_tallies.map(|t| t.unpriced_usd),
+            Some(true),
+            "the unpriced-spend refusal latch survives the round trip"
+        );
+        assert_eq!(
+            back.steering_leftovers.len(),
+            1,
+            "undrained steering survives the round trip"
+        );
+        assert_eq!(
+            serde_json::to_value(&back.calibration).expect("calibration serializes"),
+            serde_json::to_value(&checkpoint.calibration).expect("calibration serializes"),
+            "the calibration survives the round trip"
+        );
+        assert_eq!(
+            back.last_advertised_surface.as_deref(),
+            Some(r#"[{"tool":"lookup"}]"#),
+            "the advertised surface survives the round trip"
+        );
+        assert!(
+            back.machine.is_paused(),
+            "the parked machine round-trips parked"
+        );
+        assert!(json.contains("\"spent_tokens\":120"));
+        assert!(
+            !json.contains("\"pending_ask\""),
+            "an absent ask is absent from the wire"
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_written_without_the_optional_fields_still_deserializes() {
+        let older = serde_json::json!({
+            "machine": serde_json::to_value(parked_machine()).expect("machine serializes"),
+            "session_id": Uuid::new_v4(),
+            "run": serde_json::to_value(Run::new("look it up", &RunConfig::default()))
+                .expect("run serializes"),
+            "calibration": serde_json::to_value(EstimateCalibration::identity())
+                .expect("calibration serializes"),
+        });
+        let back: Checkpoint = serde_json::from_value(older)
+            .expect("a checkpoint written without the optional fields still reads");
+        assert_eq!(back.budget_tallies, None, "no tallies is the default");
+        assert!(back.pending_ask.is_none(), "no ask is the default");
+        assert!(
+            back.steering_leftovers.is_empty(),
+            "no leftovers is the default"
+        );
+        assert!(back.anchor.is_none(), "no anchor is the default");
+        assert!(
+            back.last_advertised_surface.is_none(),
+            "no advertised surface is the default"
+        );
+        assert_eq!(
+            back.run.paused_at, None,
+            "a run record written without paused_at reads as unpaused"
+        );
+    }
+}

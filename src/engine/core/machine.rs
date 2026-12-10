@@ -201,6 +201,27 @@ pub enum MachineOutcome {
     /// to report.
     Cancelled,
 
+    /// The run paused at a step boundary, to be resumed later.
+    ///
+    /// Not a failure and not an end: the machine is parked in
+    /// [`Paused`](MachineState::Paused) with the step it stopped before,
+    /// a checkpoint can carry it, and an un-parked machine reads that
+    /// step next — the crate's driver resumes it as a new run over the
+    /// committed history (see
+    /// [`BareLoop::resume`](crate::engine::BareLoop::resume)).
+    /// `to_loop_error` maps it to `None` — a paused run returns
+    /// from the driver as `Ok`, with the run's `paused_at` saying where.
+    /// A driver that finds a parked machine reports this outcome without
+    /// touching the state.
+    Paused {
+        /// The number of turns the run had completed when it paused.
+        ///
+        /// Counted as the machine counts: a turn is complete once its tool
+        /// phase has settled. The same figure the run record's
+        /// `paused_at` carries.
+        after_turn: usize,
+    },
+
     /// The run failed with an error.
     ///
     /// A driver-side failure the machine was told about (for example a tool
@@ -272,6 +293,26 @@ pub enum MachineState {
     /// The wrapped [`MachineOutcome`] describes how it ended. Once in this
     /// state, the machine accepts no further input.
     Terminal(MachineOutcome),
+
+    /// The run is parked between steps, holding the step it stopped before.
+    ///
+    /// Set by [`park`](LoopMachine::park) and undone by
+    /// [`unpark`](LoopMachine::unpark): the prior state is restored
+    /// verbatim, so the next step a driver reads after un-parking is
+    /// exactly the one the pause pre-empted. Not terminal — the history
+    /// and the turn count are exactly as they were when it parked, and so
+    /// is the pending buffer, which the crate's driver commits before
+    /// `run()` returns with a pause, so a checkpoint of a parked loop
+    /// carries it as history.
+    Paused {
+        /// The state the machine was in when it parked.
+        ///
+        /// Restored verbatim by [`unpark`](LoopMachine::unpark), so the
+        /// next step a driver reads after it is exactly the one the pause
+        /// pre-empted; boxed so the enum's size does not grow with its own
+        /// recursion.
+        prior: Box<MachineState>,
+    },
 }
 
 /// Policy inputs passed to [`LoopMachine::next_step`] on each call.
@@ -571,8 +612,15 @@ impl LoopMachine {
     /// # Cancellation
     ///
     /// If [`Self::cancel`] has been called, the next call returns
-    /// [`MachineStep::Done`] with [`MachineOutcome::Cancelled`].
+    /// [`MachineStep::Done`] with [`MachineOutcome::Cancelled`]. A parked
+    /// machine is asked first: it answers [`Paused`](MachineOutcome::Paused)
+    /// whatever the cancelled flag says, until it is un-parked.
     pub fn next_step(&mut self, policy: MachinePolicy) -> MachineStep {
+        if matches!(self.state, MachineState::Paused { .. }) {
+            return MachineStep::Done(MachineOutcome::Paused {
+                after_turn: self.turns_taken,
+            });
+        }
         if let MachineState::Terminal(outcome) = &self.state {
             let outcome = outcome.clone();
             return MachineStep::Done(outcome);
@@ -599,6 +647,9 @@ impl LoopMachine {
             }
             MachineState::AwaitingCompaction { reason } => MachineStep::Compact { reason },
             MachineState::Terminal(outcome) => MachineStep::Done(outcome),
+            MachineState::Paused { .. } => MachineStep::Done(MachineOutcome::Paused {
+                after_turn: self.turns_taken,
+            }),
         }
     }
 
@@ -895,7 +946,9 @@ impl LoopMachine {
     /// Mark the run as cancelled.
     ///
     /// The next [`Self::next_step`] returns [`MachineStep::Done`] with
-    /// [`MachineOutcome::Cancelled`]. This is the state-correctness half of
+    /// [`MachineOutcome::Cancelled`] — unless the machine is parked, which
+    /// answers [`Paused`](MachineOutcome::Paused) until it is un-parked.
+    /// This is the state-correctness half of
     /// cancellation: a driver that aborts an in-flight step calls this so the
     /// machine's state reflects the abort rather than resuming the partial step.
     pub fn cancel(&mut self) {
@@ -1322,6 +1375,50 @@ impl LoopMachine {
     #[must_use]
     pub fn state(&self) -> MachineState {
         self.state.clone()
+    }
+
+    /// Park the machine where it stands, so a run can resume from this step.
+    ///
+    /// Only a machine between steps can park: one that is neither
+    /// terminal nor already parked. The prior state is kept whole in
+    /// [`Paused`](MachineState::Paused); nothing else moves — the history,
+    /// the pending buffer, and the turn count stay as they were. Returns
+    /// whether the machine was parked.
+    pub fn park(&mut self) -> bool {
+        if matches!(
+            self.state,
+            MachineState::Terminal(_) | MachineState::Paused { .. }
+        ) {
+            return false;
+        }
+        self.state = MachineState::Paused {
+            prior: Box::new(self.state.clone()),
+        };
+        true
+    }
+
+    /// Undo [`park`](Self::park): restore the step the machine stopped
+    /// before.
+    ///
+    /// Returns whether a parked machine was restored; a machine that was
+    /// not parked is left untouched.
+    pub fn unpark(&mut self) -> bool {
+        if let MachineState::Paused { prior } = self.state.clone() {
+            self.state = *prior;
+            return true;
+        }
+        false
+    }
+
+    /// Whether the machine is parked between steps.
+    ///
+    /// `true` after [`park`](Self::park) and until
+    /// [`unpark`](Self::unpark); a parked machine is not terminal, and
+    /// [`next_step`](Self::next_step) on one reports
+    /// [`Paused`](MachineOutcome::Paused) without touching the state.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        matches!(self.state, MachineState::Paused { .. })
     }
 
     /// Number of turns completed so far.
@@ -3266,6 +3363,110 @@ mod tests {
         assert!(
             matches!(after_feed, MachineStep::CallLLM { .. }),
             "tool_results consumes the pending calls — the next step advances, got {after_feed:?}"
+        );
+    }
+
+    #[test]
+    fn unpark_restores_the_exact_state_the_machine_parked_from() {
+        let mut machine = small_machine();
+        machine.accept_input("look it up");
+        machine.set_context_tokens(190_000);
+        assert!(
+            matches!(
+                machine.next_step(test_policy(5)),
+                MachineStep::Compact { .. }
+            ),
+            "the fixture stands on a step a reset to Start could not reproduce"
+        );
+        let prior = machine.state();
+        assert!(
+            matches!(prior, MachineState::AwaitingCompaction { .. }),
+            "namely the one waiting on compaction: {prior:?}"
+        );
+
+        assert!(machine.park(), "a machine between steps parks");
+        assert!(machine.is_paused(), "and reads as parked");
+        assert!(!machine.is_terminal(), "parked is not terminal");
+        assert_eq!(machine.turns_taken(), 0, "the turn count stays as it was");
+        let parked = machine.state();
+        assert!(
+            matches!(
+                machine.next_step(test_policy(5)),
+                MachineStep::Done(MachineOutcome::Paused { after_turn: 0 })
+            ),
+            "a parked machine reports the pause"
+        );
+        assert_eq!(
+            machine.state(),
+            parked,
+            "next_step on a parked machine leaves the state alone"
+        );
+
+        assert!(machine.unpark(), "un-parking restores");
+        assert!(!machine.is_paused());
+        assert_eq!(
+            machine.state(),
+            prior,
+            "to exactly the state it parked from"
+        );
+        assert!(
+            matches!(
+                machine.next_step(test_policy(5)),
+                MachineStep::Compact { .. }
+            ),
+            "so the step a driver reads after un-parking is the one the pause pre-empted"
+        );
+    }
+
+    #[test]
+    fn park_refuses_a_terminal_or_parked_machine_and_unpark_leaves_a_running_one_alone() {
+        let mut machine = small_machine();
+        machine.accept_input("look it up");
+        assert!(
+            !machine.unpark(),
+            "un-parking a machine that was not parked does nothing"
+        );
+        assert_eq!(
+            machine.state(),
+            MachineState::Start,
+            "and leaves it where it was"
+        );
+
+        assert!(machine.park());
+        let parked = machine.state();
+        assert!(!machine.park(), "a parked machine does not park twice");
+        assert_eq!(machine.state(), parked);
+
+        machine.unpark();
+        machine.fail(crate::error::LoopError::Api("wire down".into()));
+        assert!(machine.is_terminal());
+        assert!(!machine.park(), "a terminal machine does not park");
+    }
+
+    #[test]
+    fn a_parked_machine_answers_paused_whatever_the_cancelled_flag_says() {
+        let mut machine = small_machine();
+        machine.accept_input("look it up");
+        assert!(machine.park());
+        machine.cancel();
+        assert!(
+            matches!(
+                machine.next_step(test_policy(5)),
+                MachineStep::Done(MachineOutcome::Paused { after_turn: 0 })
+            ),
+            "a parked machine is not cancelled through next_step"
+        );
+        assert!(
+            machine.is_paused(),
+            "it stays parked until a driver un-parks it"
+        );
+        assert!(machine.unpark());
+        assert!(
+            matches!(
+                machine.next_step(test_policy(5)),
+                MachineStep::Done(MachineOutcome::Cancelled)
+            ),
+            "un-parked, the cancellation it was carrying lands"
         );
     }
 }

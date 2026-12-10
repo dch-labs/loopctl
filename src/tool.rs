@@ -1401,10 +1401,11 @@ pub struct ToolContext {
     /// Path to the session's temporary directory.
     ///
     /// **Per-session when the context is built by
-    /// [`BareLoop`](crate::engine::BareLoop):** each session gets a
-    /// fresh `loopctl-{session_id}/` subdir, isolated from other
-    /// sessions and removed when the `BareLoop` that owns it is
-    /// dropped. By default the subdir lives under the OS temp
+    /// [`BareLoop`](crate::engine::BareLoop):** each session gets its
+    /// own `loopctl-{session_id}/` subdir, isolated from other sessions
+    /// and shared by every loop of that session — a loop resumed from a
+    /// checkpoint writes beside the paused one — and removed when the
+    /// last of them is dropped. By default the subdir lives under the OS temp
     /// (`{std::env::temp_dir()}/loopctl-{session_id}/`);
     /// [`with_temp_dir`](crate::engine::BareLoop::with_temp_dir) moves
     /// it under a caller-supplied base, and

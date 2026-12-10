@@ -35,6 +35,22 @@ use std::sync::Arc;
 /// positional arguments. The wall-clock [`Duration`] is converted to
 /// milliseconds when the observer context is built.
 pub(super) struct TurnEnd<'a> {
+    /// Whether this end completes a turn of the run a checkpoint carried.
+    ///
+    /// `true` only for the tool phase the first run resumed from a
+    /// checkpoint settles: that turn belongs to the prior run, so its
+    /// index is the prior run's, and the new run's own turn of that index
+    /// is still to come.
+    pub prior_run: bool,
+
+    /// Whether a pause cut this turn short.
+    ///
+    /// `true` when the turn's failure is the pause landing on a model call
+    /// in flight — stopped the way a cancellation stops it, nothing partial
+    /// committed — so the end is reported as a cut rather than as a failure
+    /// of the turn; the run parks right after it.
+    pub paused: bool,
+
     /// The 0-indexed turn that ended, matching the `turn` field the machine
     /// emitted on the [`MachineStep::CallLLM`](crate::engine::core::MachineStep::CallLLM)
     /// that began this turn.
@@ -322,7 +338,8 @@ impl<C: ApiClient> BareLoop<C> {
     /// Notify hooks and observers that a run has ended.
     ///
     /// Carries the finished run, its duration, and the terminal error
-    /// when the run failed.
+    /// when the run failed — or, for a paused run, the turn it stopped
+    /// after as `paused_at`, with no error.
     pub(super) fn notify_run_end(
         &self,
         result: &Run,
@@ -347,6 +364,7 @@ impl<C: ApiClient> BareLoop<C> {
         let usage = Self::run_usage_totals(result);
         self.managers.observers().on_run_end(&RunEndContext {
             success: error.is_none(),
+            paused_at: result.paused_at,
             error: error.map(std::string::ToString::to_string),
             total_turns: result.turn_count(),
             duration_ms: Self::millis_u64(duration),
@@ -410,6 +428,8 @@ impl<C: ApiClient> BareLoop<C> {
         self.settle_turn_span(data);
         self.managers.observers().on_turn_end(&TurnEndContext {
             turn: data.turn,
+            prior_run: data.prior_run,
+            paused: data.paused,
             success: data.success,
             error: data.error.map(str::to_owned),
             duration_ms: Self::millis_u64(data.duration),
@@ -443,6 +463,7 @@ impl<C: ApiClient> BareLoop<C> {
             .take_if(|(turn, _)| *turn == data.turn);
         let settlement = crate::tracing_spans::TurnSettlement {
             success: data.success,
+            paused: data.paused,
             duration_ms: Self::millis_u64(data.duration),
             input_tokens: data.input_tokens,
             output_tokens: data.output_tokens,
@@ -810,7 +831,9 @@ impl<C: ApiClient> BareLoop<C> {
     /// Derive the structured [`RunEndReason`] from the terminal error.
     ///
     /// Cancellation (signalled or carried by [`LoopError::Cancelled`]) takes
-    /// precedence; then the context-overflow family —
+    /// precedence, then a paused run (its record carries `paused_at`)
+    /// reads [`Paused`](RunEndReason::Paused) whatever the error; then the
+    /// context-overflow family —
     /// [`LoopError::ContextExceeded`], [`LoopError::CompactionFailed`],
     /// [`LoopError::CompactionStalled`] — maps to
     /// [`ContextOverflow`](RunEndReason::ContextOverflow),
@@ -822,6 +845,13 @@ impl<C: ApiClient> BareLoop<C> {
     pub(crate) fn run_end_reason(&self, error: Option<&LoopError>) -> RunEndReason {
         if self.is_cancelled() {
             return RunEndReason::Cancelled;
+        }
+        if self
+            .session
+            .current_run()
+            .is_some_and(|run| run.paused_at.is_some())
+        {
+            return RunEndReason::Paused;
         }
         match error {
             None => RunEndReason::Complete,

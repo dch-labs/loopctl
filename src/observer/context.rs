@@ -129,6 +129,14 @@ pub struct RunEndContext {
     /// [`output_tokens`](Self::output_tokens), never additional to it.
     /// `0` means no turn reported a reasoning share.
     pub reasoning_tokens: u64,
+
+    /// The turn a paused run stopped after, when the run paused.
+    ///
+    /// `None` for a run that ended — completed, failed, or cancelled;
+    /// `Some(turn)` for a run that returned cleanly to resume later, in
+    /// which case [`success`](Self::success) is `true` and
+    /// [`error`](Self::error) is `None`, since a pause is neither.
+    pub paused_at: Option<usize>,
 }
 
 impl RunEndContext {
@@ -155,6 +163,7 @@ impl RunEndContext {
     #[must_use]
     pub fn new(success: bool, error: Option<String>, total_turns: usize, duration_ms: u64) -> Self {
         Self {
+            paused_at: None,
             success,
             error,
             total_turns,
@@ -226,6 +235,27 @@ impl RunEndContext {
     #[must_use]
     pub fn with_calibration_ratio(mut self, ratio_bp: Option<u64>) -> Self {
         self.calibration_ratio_bp = ratio_bp;
+        self
+    }
+
+    /// Attach the turn a paused run stopped after.
+    ///
+    /// `None` for a run that ended; the field says what a pause carries.
+    /// The engine fills it from the run's own `paused_at`; this builder
+    /// exists for observers exercising their run-end handling against a
+    /// paused context.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use loopctl::observer::RunEndContext;
+    ///
+    /// let ctx = RunEndContext::new(true, None, 1, 40).with_paused_at(Some(1));
+    /// assert_eq!(ctx.paused_at, Some(1));
+    /// ```
+    #[must_use]
+    pub fn with_paused_at(mut self, paused_at: Option<usize>) -> Self {
+        self.paused_at = paused_at;
         self
     }
 
@@ -387,6 +417,25 @@ pub struct TurnStartContext {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct TurnEndContext {
+    /// Whether this end completes a turn of the run a checkpoint carried.
+    ///
+    /// `true` only for the tool phase the first run resumed from a
+    /// checkpoint settles: the pause landed before that turn's tools ran,
+    /// and the resumed run reports its completion with the prior run's
+    /// turn index — the new run's own turn of that index is still to come,
+    /// so observers can tell the two apart.
+    pub prior_run: bool,
+
+    /// Whether a pause cut this turn short.
+    ///
+    /// `true` when the turn ended because a pause landed on a model call in
+    /// flight: the call was stopped the way a cancellation stops it and
+    /// nothing partial was committed, so `success` reads `false` and
+    /// `error` names the cancellation while the turn is not a failure — the
+    /// run parks right after it and reports the pause at its own end, as
+    /// [`RunEndContext::paused_at`](RunEndContext::paused_at).
+    pub paused: bool,
+
     /// Turn number.
     ///
     /// Matches the value passed to the corresponding
@@ -948,6 +997,14 @@ pub struct ToolCallReceivedContext {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ToolPreContext {
+    /// Whether this call belongs to the turn a checkpoint carried.
+    ///
+    /// `true` only for the dispatch the first run resumed from a checkpoint
+    /// settles: the call is the prior run's, reported under the prior run's
+    /// turn index while the new run's own turn of that index is still to
+    /// come, so observers can keep it out of the new run's record.
+    pub prior_run: bool,
+
     /// Turn number.
     ///
     /// Identifies which turn this tool call belongs to.
@@ -972,6 +1029,13 @@ pub struct ToolPreContext {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ToolPostContext {
+    /// Whether this call belongs to the turn a checkpoint carried.
+    ///
+    /// `true` exactly when its [`ToolPreContext::prior_run`] was: the
+    /// restored dispatch's result is the prior run's, under the prior run's
+    /// turn index.
+    pub prior_run: bool,
+
     /// The model-issued call id this result answers.
     ///
     /// Mirrors [`ToolPreContext::tool_call_id`](crate::observer::ToolPreContext::tool_call_id)

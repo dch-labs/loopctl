@@ -18,7 +18,8 @@ impl MachineOutcome {
     /// driver propagates from `run()`.
     ///
     /// Returns `None` for [`Completed`](MachineOutcome::Completed) — a clean
-    /// completion is not an error. `max_turns` is the run's configured turn
+    /// completion is not an error — and for [`Paused`](MachineOutcome::Paused),
+    /// a run that stopped cleanly to resume later. `max_turns` is the run's configured turn
     /// ceiling, needed to build [`LoopError::MaxTurnsExceeded`]; pass it from
     /// the [`RunConfig`](crate::engine::core::RunConfig) that started the run.
     ///
@@ -27,12 +28,31 @@ impl MachineOutcome {
     #[must_use]
     pub fn to_loop_error(&self, max_turns: usize) -> Option<LoopError> {
         match self {
-            MachineOutcome::Completed { .. } => None,
+            MachineOutcome::Completed { .. } | MachineOutcome::Paused { .. } => None,
             MachineOutcome::MaxTurnsExceeded => {
                 Some(LoopError::MaxTurnsExceeded { max: max_turns })
             }
             MachineOutcome::Cancelled => Some(LoopError::Cancelled),
             MachineOutcome::Failed { error } => Some(error.clone()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pause_is_not_an_error() {
+        assert_eq!(
+            MachineOutcome::Paused { after_turn: 3 }.to_loop_error(10),
+            None,
+            "a paused run returns from the driver as Ok"
+        );
+        assert_eq!(
+            MachineOutcome::Cancelled.to_loop_error(10),
+            Some(LoopError::Cancelled),
+            "while a cancellation still is one"
+        );
     }
 }

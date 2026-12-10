@@ -76,7 +76,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_timeout(std::time::Duration::from_secs(10))
         .build()?;
     let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
-        .with_batch_exporter(SpecExporter::new(exporter))
+        .with_batch_exporter(SpecExporter::new(
+            exporter,
+            loopctl_otel::OtelConfig::default().withheld_fields,
+        ))
         .with_resource(
             opentelemetry_sdk::Resource::builder()
                 .with_service_name("loopctl-example")

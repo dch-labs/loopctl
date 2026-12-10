@@ -207,6 +207,21 @@ pub struct OtelConfig {
     /// on either transport; over gRPC the pairs ride as metadata. Empty by
     /// default, which sends exactly what was sent before this field existed.
     pub headers: Vec<(String, String)>,
+
+    /// Span fields the bridge leaves out of the export, by attribute
+    /// name. Default: the turn span's `query` alone.
+    ///
+    /// The bridge copies every recorded field as an attribute under its
+    /// own name, and `query` is the assembled prompt — the turn's input
+    /// with every steering injection — which a host enables `DEBUG` to get
+    /// the span tree and may still not want leaving the process, as
+    /// `loopctl-langfuse` withholds it on its own route. A named field is
+    /// dropped from every span that carries it, loopctl's or the host's
+    /// own; nothing else moves, so a withheld turn span keeps its index,
+    /// usage, and conversation id. Clear the list to export the prompt,
+    /// which is what this bridge did before the field existed; add a name
+    /// to withhold more. An empty or whitespace-only name is ignored.
+    pub withheld_fields: Vec<String>,
 }
 
 impl Default for OtelConfig {
@@ -220,6 +235,7 @@ impl Default for OtelConfig {
             observer: None,
             registry: None,
             headers: Vec::new(),
+            withheld_fields: vec![loopctl::tracing_spans::fields::QUERY.to_string()],
         }
     }
 }
@@ -248,14 +264,23 @@ impl std::fmt::Debug for OtelConfig {
                     .map(|(name, _)| name.as_str())
                     .collect::<Vec<_>>(),
             )
+            .field("withheld_fields", &self.withheld_fields)
             .finish()
     }
 }
 
-/// The OTLP/HTTP path a traces request is delivered at.
+/// The `OTLP`/HTTP path a traces request is delivered at.
+///
+/// Appended to the configured endpoint by [`OtelConfig::traces_endpoint`],
+/// where a signal URL given whole is re-pathed to it; the SDK appends it
+/// itself only to an endpoint it resolved from the environment.
 const TRACES_PATH: &str = "/v1/traces";
 
-/// The OTLP/HTTP path a metrics request is delivered at.
+/// The `OTLP`/HTTP path a metrics request is delivered at.
+///
+/// Appended to the configured endpoint by [`OtelConfig::metrics_endpoint`],
+/// the metrics twin of [`TRACES_PATH`]; gRPC takes the endpoint verbatim
+/// instead, its service path belonging to the protocol.
 const METRICS_PATH: &str = "/v1/metrics";
 
 /// The URL traces are delivered to, for a collector base.
@@ -608,7 +633,7 @@ fn build_providers(
         )))
     };
     let tracer_provider = SdkTracerProvider::builder()
-        .with_batch_exporter(SpecExporter::new(exporter))
+        .with_batch_exporter(SpecExporter::new(exporter, config.withheld_fields.clone()))
         .with_sampler(sampler)
         .with_resource(resource)
         .build();

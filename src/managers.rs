@@ -325,6 +325,47 @@ impl LoopManagers {
         }
     }
 
+    /// Whether the bundle is a default one: none of the seams that mark a
+    /// host's choice is configured.
+    ///
+    /// What the default-profile wiring in [`BareLoop`](crate::engine::BareLoop)
+    /// reads to decide whether a loop built over a non-`Start` machine — one
+    /// resumed from a checkpoint — gets the default profile a fresh
+    /// construction would: a host that configured nothing gets the
+    /// default, one who brought a pipeline, hooks, observers, memory, or a
+    /// health registry kept the shape they chose. The context manager does
+    /// not count — every construction seeds a default one when the host
+    /// brought none, so it never marks a bundle as the host's — and neither
+    /// do the clock, the id generator, the fallback manager, the stream
+    /// handler, the ask resolver, or the demotion sink: the default profile
+    /// composes with whatever the host installed there.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use loopctl::managers::LoopManagers;
+    /// # use loopctl::observer::{LoopObserver, RunEndContext};
+    /// let plain = LoopManagers::new();
+    /// assert!(plain.is_default());
+    /// struct Mark;
+    /// impl LoopObserver for Mark {
+    /// #     fn name(&self) -> &'static str { "mark" }
+    /// #     fn on_run_end(&self, _ctx: &RunEndContext) {}
+    /// # }
+    /// let configured = LoopManagers::new().with_observer(std::sync::Arc::new(Mark));
+    /// assert!(!configured.is_default(), "an observer is the host's shape");
+    /// ```
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        let default =
+            self.tool_pipeline.is_none() && self.observer_host.is_empty() && self.memory.is_none();
+        #[cfg(feature = "hooks")]
+        let default = default && self.hook_executor.is_none();
+        #[cfg(feature = "tool_health")]
+        let default = default && self.health_registry.is_none();
+        default
+    }
+
     /// Replace the fallback manager with a custom instance.
     ///
     /// # Example

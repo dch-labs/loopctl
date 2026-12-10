@@ -643,11 +643,15 @@ impl<C: ApiClient> BareLoop<C> {
         tc: ToolCall,
         turn_idx: usize,
     ) -> Result<ToolDispatchResult, LoopError> {
-        let span = crate::tracing_spans::tool_span(&crate::observer::ToolPreContext {
-            turn: turn_idx,
-            tool: tc.tool.clone(),
-            tool_call_id: tc.id.clone(),
-        });
+        let span = crate::tracing_spans::tool_span(
+            &crate::observer::ToolPreContext {
+                prior_run: self.resumed_phase == super::ResumedPhase::Settling,
+                turn: turn_idx,
+                tool: tc.tool.clone(),
+                tool_call_id: tc.id.clone(),
+            },
+            self.session.id,
+        );
         let settled = self
             .execute_tool_call_inner(tc, turn_idx)
             .instrument(span.clone())
@@ -822,6 +826,7 @@ impl<C: ApiClient> BareLoop<C> {
     /// first, regardless of whether the call is later blocked or retried.
     fn notify_tool_pre(&self, turn_idx: usize, tc: &ToolCall) {
         self.managers.observers().on_tool_pre(&ToolPreContext {
+            prior_run: self.resumed_phase == super::ResumedPhase::Settling,
             turn: turn_idx,
             tool: tc.tool.clone(),
             tool_call_id: tc.id.clone(),
@@ -839,6 +844,7 @@ impl<C: ApiClient> BareLoop<C> {
     /// cancelled stays unpaired; pair those against the run-end event.
     fn notify_tool_post(&self, turn_idx: usize, tc: &ToolCall, result: &ToolDispatchResult) {
         self.managers.observers().on_tool_post(&ToolPostContext {
+            prior_run: self.resumed_phase == super::ResumedPhase::Settling,
             turn: turn_idx,
             tool_call_id: result.tool_call_id.clone(),
             tool: tc.tool.clone(),

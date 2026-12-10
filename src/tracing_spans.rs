@@ -206,11 +206,13 @@ pub mod fields {
     /// limited reason code, safe as a metric label downstream.
     pub const ERROR_TYPE: &str = "error.type";
 
-    /// Loopctl-neutral rollup key: `"ok"` or `"error"`.
+    /// Loopctl-neutral rollup key: `"ok"`, `"error"`, or `"paused"`.
     ///
     /// Recorded on every span that reaches an outcome, so dashboards
     /// group by result without parsing the `OTel` fields; a span without
     /// the field was interrupted before any outcome was knowable.
+    /// `paused` is a turn's alone: the pause cut its model call short,
+    /// which is the host's doing and not a failure of the turn.
     pub const OUTCOME: &str = "outcome";
 
     /// Wall-clock milliseconds, loopctl-neutral extra.
@@ -394,9 +396,12 @@ pub fn agent_run_span(session_id: uuid::Uuid, model: &str) -> tracing::Span {
 
 /// Creates the `agent.turn` span for one model-call turn.
 ///
-/// Carries the turn index and — because the span is DEBUG, an explicit
-/// host opt-in for content capture — the input text, which opens unset
-/// and arrives through [`record_turn_query`] once the turn is assembled.
+/// Carries the turn index, the conversation id — `session_id`, the same
+/// [`fields::CONVERSATION_ID`] the run span records, so a backend groups
+/// the turn under the conversation from the span's own attributes — and,
+/// because the span is DEBUG, an explicit host opt-in for content capture,
+/// the input text, which opens unset and arrives through
+/// [`record_turn_query`] once the turn is assembled.
 /// It opens unset rather than empty for the same reason every other
 /// late-filled field here does: a recorded `tracing` field is *added* to
 /// the `OTel` attribute list, not swapped in, so an opening value ships
@@ -406,12 +411,13 @@ pub fn agent_run_span(session_id: uuid::Uuid, model: &str) -> tracing::Span {
 /// chain can change it mid-run, so the run span's model is only the
 /// starting one) at the turn's boundaries before the handle closes.
 #[must_use = "the Span must be entered or recorded to take effect"]
-pub fn turn_span(ctx: &TurnStartContext) -> tracing::Span {
+pub fn turn_span(ctx: &TurnStartContext, session_id: uuid::Uuid) -> tracing::Span {
     tracing::span!(
         target: TARGET,
         Level::DEBUG,
         TURN_SPAN,
         "turn" = ctx.turn,
+        "gen_ai.conversation.id" = %session_id,
         "query" = tracing::field::Empty,
         "gen_ai.request.model" = tracing::field::Empty,
         "outcome" = tracing::field::Empty,
@@ -427,15 +433,17 @@ pub fn turn_span(ctx: &TurnStartContext) -> tracing::Span {
 /// Creates the `agent.tool` span for one dispatch attempt.
 ///
 /// Carries the `GenAI` `execute_tool` shape — name and provider-assigned
-/// call id — with [`fields::OUTCOME`], [`fields::DURATION_MS`], and
-/// [`fields::ERROR_TYPE`] declared empty for the post-settle record.
+/// call id — the conversation id as `session_id` (see [`turn_span`]), and
+/// [`fields::OUTCOME`], [`fields::DURATION_MS`], and [`fields::ERROR_TYPE`]
+/// declared empty for the post-settle record.
 #[must_use = "the Span must be entered or recorded to take effect"]
-pub fn tool_span(ctx: &ToolPreContext) -> tracing::Span {
+pub fn tool_span(ctx: &ToolPreContext, session_id: uuid::Uuid) -> tracing::Span {
     tracing::span!(
         target: TARGET,
         Level::DEBUG,
         TOOL_SPAN,
         "gen_ai.operation.name" = "execute_tool",
+        "gen_ai.conversation.id" = %session_id,
         "gen_ai.tool.name" = ctx.tool.as_str(),
         "gen_ai.tool.call.id" = ctx.tool_call_id.as_str(),
         "outcome" = tracing::field::Empty,
@@ -650,6 +658,14 @@ pub struct TurnSettlement {
     /// stay `true`.
     pub success: bool,
 
+    /// Whether a pause cut the turn short, which is not a failure.
+    ///
+    /// `true` for the turn a pause stopped mid-call: `success` reads
+    /// `false` for it, and the outcome records [`fields::OUTCOME`]'s
+    /// `paused` rather than `error`, so an exporter files the turn as
+    /// interrupted by the host, not as broken.
+    pub paused: bool,
+
     /// Wall-clock duration of the settled attempt, in milliseconds.
     ///
     /// Measured by the engine from the attempt's start — the model call
@@ -719,6 +735,7 @@ pub fn record_turn_end(settlement: TurnSettlement) {
 pub fn record_turn_end_on(span: &tracing::Span, settlement: TurnSettlement) {
     let TurnSettlement {
         success,
+        paused,
         duration_ms,
         input_tokens,
         output_tokens,
@@ -729,7 +746,16 @@ pub fn record_turn_end_on(span: &tracing::Span, settlement: TurnSettlement) {
     if span.metadata().is_none_or(|meta| meta.name() != TURN_SPAN) {
         return;
     }
-    span.record(fields::OUTCOME, if success { "ok" } else { "error" });
+    span.record(
+        fields::OUTCOME,
+        if paused {
+            "paused"
+        } else if success {
+            "ok"
+        } else {
+            "error"
+        },
+    );
     span.record(fields::DURATION_MS, duration_ms);
     span.record(fields::USAGE_INPUT_TOKENS, input_tokens);
     span.record(fields::USAGE_OUTPUT_TOKENS, output_tokens);
@@ -888,10 +914,13 @@ mod tests {
             seen: Arc::clone(&collector.seen),
         });
         let guard = tracing::subscriber::set_default(subscriber);
-        let span = turn_span(&TurnStartContext {
-            turn: 0,
-            query: String::new(),
-        });
+        let span = turn_span(
+            &TurnStartContext {
+                turn: 0,
+                query: String::new(),
+            },
+            uuid::Uuid::nil(),
+        );
         let entered = span.enter();
         record(&span);
         drop(entered);
@@ -925,6 +954,32 @@ mod tests {
             off,
             vec!["outcome=ok".to_string()],
             "an off switch keeps the prompt off the span while the span still records everything else"
+        );
+    }
+
+    #[test]
+    fn a_paused_settlement_records_the_paused_outcome() {
+        use super::{TurnSettlement, record_turn_end_on};
+
+        let settlement = |paused: bool| TurnSettlement {
+            success: false,
+            paused,
+            duration_ms: 5,
+            input_tokens: 1,
+            output_tokens: 1,
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+        };
+        let cut = recorded_on_a_turn_span(|span| record_turn_end_on(span, settlement(true)));
+        assert!(
+            cut.contains(&format!("{}=paused", fields::OUTCOME)),
+            "a turn a pause cut short settles as paused, not as an error: {cut:?}"
+        );
+        let failed = recorded_on_a_turn_span(|span| record_turn_end_on(span, settlement(false)));
+        assert!(
+            failed.contains(&format!("{}=error", fields::OUTCOME)),
+            "an ordinary failure still settles as an error: {failed:?}"
         );
     }
 

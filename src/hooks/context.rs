@@ -358,7 +358,8 @@ impl CompactResult {
 /// the terminal condition. The variants cover the four ways a run
 /// can stop — normal completion, cancellation, an unrecoverable error,
 /// hitting a turn cap — plus context overflow when compaction could not
-/// recover. Use this for outcome-specific logging and cleanup.
+/// recover, and a pause, which is not an end. Use this for
+/// outcome-specific logging and cleanup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RunEndReason {
     /// The agent finished normally.
@@ -374,6 +375,18 @@ pub enum RunEndReason {
     /// cancellation — stopped the loop. The run may have partial
     /// results available in its state at the time of interruption.
     Cancelled,
+
+    /// The run paused at a step boundary and will resume later.
+    ///
+    /// Not an end the host must clean up after: the machine is parked
+    /// with its history intact, and a loop resumed from the run's
+    /// checkpoint continues from the step the pause pre-empted. A paused
+    /// end is not offered a follow-up turn: `on_run_followup` is not
+    /// consulted for it. Cancellation takes precedence: a cancel signalled
+    /// before the run-end hook runs — while finalization still awaits, for
+    /// instance — is read as [`Cancelled`](RunEndReason::Cancelled) for a
+    /// run that parked.
+    Paused,
 
     /// The agent hit an unrecoverable error.
     ///

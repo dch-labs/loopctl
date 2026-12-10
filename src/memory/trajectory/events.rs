@@ -38,9 +38,9 @@
 //! | kind | `turn` | `data` |
 //! |------|--------|--------|
 //! | `run.started` | `null` | `{}` |
-//! | `run.ended` | `null` | `{success, error, total_turns, duration_ms}` |
+//! | `run.ended` | `null` | `{success, error, total_turns, duration_ms, paused_at}` |
 //! | `turn.started` | number | `{query}` — truncated to the observer's capture limit (default 2,000 characters) |
-//! | `turn.ended` | number | `{success, error, duration_ms, input_tokens, output_tokens, stop_reason}` |
+//! | `turn.ended` | number | `{success, error, duration_ms, input_tokens, output_tokens, stop_reason, prior_run, paused}` |
 //! | `compaction` | `null` | `{tokens_before, tokens_after, tokens_saved, evicted_messages, reason}` |
 //! | `fallback` | `null` | `{from, to}` |
 //! | `model.switched` | `null` | `{from, to}` |
@@ -48,6 +48,16 @@
 //! | `tool.call` | number | `{tool_call_id, tool}` |
 //! | `tool.result` | number | `{tool_call_id, tool, result_hash, is_error, duration_ms}` |
 //! | `gate.decision` | number | `{tool, args_digest, verdict, rule_id, rule_source, matched_pattern, reason, ts, call_id}` — the permission gate's verdict; joins the dispatch's `tool.call`/`tool.result` rows on `call_id`, which carries the same value their `tool_call_id` does |
+//!
+//! Two fields tell a pause and its resumption apart from an ordinary end:
+//! `run.ended`'s `paused_at` is `null` for every end but a pause, where it
+//! names the turn the run stopped after; `turn.ended`'s `prior_run` is
+//! `true` only for the restored completion a run resumed from a checkpoint
+//! settles — the prior run's turn, reported with the prior run's index;
+//! and `turn.ended`'s `paused` is `true` only for a turn a pause cut short,
+//! whose `success` reads `false` and whose `error` names the cancellation
+//! although the turn is not a failure — the run's own `paused_at` tells
+//! the two ends apart.
 //!
 //! # Numbering and correlation
 //!
@@ -725,13 +735,15 @@ fn run_started_data() -> Value {
 
 /// The `run.ended` payload from the run-end context.
 ///
-/// The context's four facts, verbatim.
+/// The context's facts, verbatim: the run's success, error, turn count,
+/// duration, and the turn it paused after — `null` for every other end.
 fn run_ended_data(ctx: &RunEndContext) -> Value {
     serde_json::json!({
         "success": ctx.success,
         "error": ctx.error,
         "total_turns": ctx.total_turns,
         "duration_ms": ctx.duration_ms,
+        "paused_at": ctx.paused_at,
     })
 }
 
@@ -757,6 +769,8 @@ fn turn_ended_data(ctx: &TurnEndContext) -> Value {
         "input_tokens": ctx.input_tokens,
         "output_tokens": ctx.output_tokens,
         "stop_reason": ctx.stop_reason,
+        "prior_run": ctx.prior_run,
+        "paused": ctx.paused,
     })
 }
 
@@ -1006,12 +1020,15 @@ mod tests {
                 "input_tokens": 10,
                 "output_tokens": 5,
                 "stop_reason": "EndTurn",
+                "prior_run": false,
+                "paused": false,
             }),
             serde_json::json!({
                 "success": true,
                 "error": null,
                 "total_turns": 1,
                 "duration_ms": 5,
+                "paused_at": null,
             }),
             serde_json::json!({}),
             serde_json::json!({
@@ -1019,6 +1036,7 @@ mod tests {
                 "error": null,
                 "total_turns": 0,
                 "duration_ms": 1,
+                "paused_at": null,
             }),
         ]
     }
@@ -1035,6 +1053,7 @@ mod tests {
             query: "fix the bug".to_string(),
         });
         observer.on_tool_pre(&ToolPreContext {
+            prior_run: false,
             turn: 0,
             tool: "echo".to_string(),
             tool_call_id: "call_a".to_string(),
@@ -1051,6 +1070,7 @@ mod tests {
             .for_args(&serde_json::json!({"path": "/tmp/x", "limit": 10})),
         });
         observer.on_tool_post(&ToolPostContext {
+            prior_run: false,
             tool_call_id: "call_a".to_string(),
             turn: 0,
             tool: "echo".to_string(),
@@ -1084,6 +1104,8 @@ mod tests {
             action: "stop".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            paused: false,
+            prior_run: false,
             turn: 0,
             success: true,
             error: None,
@@ -1435,6 +1457,7 @@ mod tests {
             query: "fix the bug".to_string(),
         });
         observer.on_tool_pre(&ToolPreContext {
+            prior_run: false,
             turn: 0,
             tool: "echo".to_string(),
             tool_call_id: "call_a".to_string(),
@@ -1450,6 +1473,7 @@ mod tests {
             ),
         });
         observer.on_tool_post(&ToolPostContext {
+            prior_run: false,
             tool_call_id: "call_a".to_string(),
             turn: 0,
             tool: "echo".to_string(),
@@ -1483,6 +1507,8 @@ mod tests {
             action: "stop".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            paused: false,
+            prior_run: false,
             turn: 0,
             success: true,
             error: None,
@@ -1578,6 +1604,8 @@ mod tests {
                 session_id: uuid::Uuid::new_v4(),
             });
             observer.on_turn_end(&TurnEndContext {
+                paused: false,
+                prior_run: false,
                 turn: 0,
                 success: true,
                 error: None,
@@ -1668,6 +1696,8 @@ mod tests {
         cache_write: u64,
     ) -> TurnEndContext {
         TurnEndContext {
+            paused: false,
+            prior_run: false,
             turn,
             success: true,
             error: None,
@@ -1896,5 +1926,56 @@ mod tests {
             Some("no served model recorded for this turn")
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_paused_run_end_and_a_restored_turn_end_are_told_apart_in_the_payloads() {
+        use crate::observer::{RunEndContext, TurnEndContext};
+        use crate::stream::StreamStopReason;
+        use std::sync::Arc;
+
+        let paused = RunEndContext {
+            paused_at: Some(1),
+            ..RunEndContext::new(true, None, 1, 5)
+        };
+        assert_eq!(
+            run_ended_data(&paused)["paused_at"],
+            serde_json::json!(1),
+            "a paused end names the turn it stopped after"
+        );
+        let ordinary = RunEndContext::new(true, None, 1, 5);
+        assert_eq!(
+            run_ended_data(&ordinary)["paused_at"],
+            serde_json::json!(null),
+            "an ordinary end does not"
+        );
+
+        let restored = TurnEndContext {
+            paused: true,
+            prior_run: true,
+            turn: 0,
+            success: true,
+            error: None,
+            duration_ms: 1,
+            input_tokens: 5,
+            output_tokens: 5,
+            stop_reason: StreamStopReason::ToolCall,
+            context_tokens: 0,
+            context_window: None,
+            history: Arc::new(Vec::new()),
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+        };
+        assert_eq!(
+            turn_ended_data(&restored)["prior_run"],
+            serde_json::json!(true),
+            "the restored completion is flagged in the stream"
+        );
+        assert_eq!(
+            turn_ended_data(&restored)["paused"],
+            serde_json::json!(true),
+            "and a turn a pause cut short is flagged in the stream beside its success and error"
+        );
     }
 }

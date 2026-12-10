@@ -325,18 +325,20 @@ impl LoopManagers {
         }
     }
 
-    /// Whether the bundle is a default one: every seam a host would
-    /// configure still vacant.
+    /// Whether the bundle is a default one: none of the seams that mark a
+    /// host's choice is configured.
     ///
     /// What the default-profile wiring in [`BareLoop`](crate::engine::BareLoop)
     /// reads to decide whether a loop built over a non-`Start` machine — one
     /// resumed from a checkpoint — gets the default profile a fresh
     /// construction would: a host that configured nothing gets the
     /// default, one who brought a pipeline, hooks, observers, memory, or a
-    /// health registry kept the shape they chose. The context manager
-    /// does not count either way — every construction seeds a default one
-    /// when the host brought none, so it never marks a bundle as the
-    /// host's.
+    /// health registry kept the shape they chose. The context manager does
+    /// not count — every construction seeds a default one when the host
+    /// brought none, so it never marks a bundle as the host's — and neither
+    /// do the clock, the id generator, the fallback manager, the stream
+    /// handler, the ask resolver, or the demotion sink: the default profile
+    /// composes with whatever the host installed there.
     ///
     /// # Example
     ///

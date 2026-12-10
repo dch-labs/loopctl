@@ -40,7 +40,7 @@
 //! | `run.started` | `null` | `{}` |
 //! | `run.ended` | `null` | `{success, error, total_turns, duration_ms, paused_at}` |
 //! | `turn.started` | number | `{query}` — truncated to the observer's capture limit (default 2,000 characters) |
-//! | `turn.ended` | number | `{success, error, duration_ms, input_tokens, output_tokens, stop_reason, prior_run}` |
+//! | `turn.ended` | number | `{success, error, duration_ms, input_tokens, output_tokens, stop_reason, prior_run, paused}` |
 //! | `compaction` | `null` | `{tokens_before, tokens_after, tokens_saved, evicted_messages, reason}` |
 //! | `fallback` | `null` | `{from, to}` |
 //! | `model.switched` | `null` | `{from, to}` |
@@ -53,7 +53,11 @@
 //! `run.ended`'s `paused_at` is `null` for every end but a pause, where it
 //! names the turn the run stopped after; `turn.ended`'s `prior_run` is
 //! `true` only for the restored completion a run resumed from a checkpoint
-//! settles — the prior run's turn, reported with the prior run's index.
+//! settles — the prior run's turn, reported with the prior run's index;
+//! and `turn.ended`'s `paused` is `true` only for a turn a pause cut short,
+//! whose `success` reads `false` and whose `error` names the cancellation
+//! although the turn is not a failure — the run's own `paused_at` tells
+//! the two ends apart.
 //!
 //! # Numbering and correlation
 //!
@@ -731,7 +735,8 @@ fn run_started_data() -> Value {
 
 /// The `run.ended` payload from the run-end context.
 ///
-/// The context's four facts, verbatim.
+/// The context's facts, verbatim: the run's success, error, turn count,
+/// duration, and the turn it paused after — `null` for every other end.
 fn run_ended_data(ctx: &RunEndContext) -> Value {
     serde_json::json!({
         "success": ctx.success,
@@ -765,6 +770,7 @@ fn turn_ended_data(ctx: &TurnEndContext) -> Value {
         "output_tokens": ctx.output_tokens,
         "stop_reason": ctx.stop_reason,
         "prior_run": ctx.prior_run,
+        "paused": ctx.paused,
     })
 }
 
@@ -1015,6 +1021,7 @@ mod tests {
                 "output_tokens": 5,
                 "stop_reason": "EndTurn",
                 "prior_run": false,
+                "paused": false,
             }),
             serde_json::json!({
                 "success": true,
@@ -1095,6 +1102,7 @@ mod tests {
             action: "stop".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            paused: false,
             prior_run: false,
             turn: 0,
             success: true,
@@ -1495,6 +1503,7 @@ mod tests {
             action: "stop".to_string(),
         });
         observer.on_turn_end(&TurnEndContext {
+            paused: false,
             prior_run: false,
             turn: 0,
             success: true,
@@ -1591,6 +1600,7 @@ mod tests {
                 session_id: uuid::Uuid::new_v4(),
             });
             observer.on_turn_end(&TurnEndContext {
+                paused: false,
                 prior_run: false,
                 turn: 0,
                 success: true,
@@ -1682,6 +1692,7 @@ mod tests {
         cache_write: u64,
     ) -> TurnEndContext {
         TurnEndContext {
+            paused: false,
             prior_run: false,
             turn,
             success: true,
@@ -1936,6 +1947,7 @@ mod tests {
         );
 
         let restored = TurnEndContext {
+            paused: true,
             prior_run: true,
             turn: 0,
             success: true,
@@ -1955,6 +1967,11 @@ mod tests {
             turn_ended_data(&restored)["prior_run"],
             serde_json::json!(true),
             "the restored completion is flagged in the stream"
+        );
+        assert_eq!(
+            turn_ended_data(&restored)["paused"],
+            serde_json::json!(true),
+            "and a turn a pause cut short is flagged in the stream beside its success and error"
         );
     }
 }

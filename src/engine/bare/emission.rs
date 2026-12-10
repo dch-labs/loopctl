@@ -43,6 +43,14 @@ pub(super) struct TurnEnd<'a> {
     /// is still to come.
     pub prior_run: bool,
 
+    /// Whether a pause cut this turn short.
+    ///
+    /// `true` when the turn's failure is the pause landing on a model call
+    /// in flight — stopped the way a cancellation stops it, nothing partial
+    /// committed — so the end is reported as a cut rather than as a failure
+    /// of the turn; the run parks right after it.
+    pub paused: bool,
+
     /// The 0-indexed turn that ended, matching the `turn` field the machine
     /// emitted on the [`MachineStep::CallLLM`](crate::engine::core::MachineStep::CallLLM)
     /// that began this turn.
@@ -421,6 +429,7 @@ impl<C: ApiClient> BareLoop<C> {
         self.managers.observers().on_turn_end(&TurnEndContext {
             turn: data.turn,
             prior_run: data.prior_run,
+            paused: data.paused,
             success: data.success,
             error: data.error.map(str::to_owned),
             duration_ms: Self::millis_u64(data.duration),
@@ -454,6 +463,7 @@ impl<C: ApiClient> BareLoop<C> {
             .take_if(|(turn, _)| *turn == data.turn);
         let settlement = crate::tracing_spans::TurnSettlement {
             success: data.success,
+            paused: data.paused,
             duration_ms: Self::millis_u64(data.duration),
             input_tokens: data.input_tokens,
             output_tokens: data.output_tokens,

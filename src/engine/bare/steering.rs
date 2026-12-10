@@ -178,6 +178,19 @@ impl Steering {
         let mut slot = crate::error::recover_guard(self.inner.lock());
         std::mem::take(&mut slot.waiting)
     }
+
+    /// Copy what the current run's next boundary would deliver, leaving it
+    /// in place.
+    ///
+    /// The checkpoint's read: a parked loop never runs again, so taking
+    /// would only make a second checkpoint of it poorer than the first;
+    /// as a copy, every checkpoint of one parked loop carries the same
+    /// undelivered guidance, in arrival order.
+    pub(crate) fn waiting(&self) -> Vec<Message> {
+        crate::error::recover_guard(self.inner.lock())
+            .waiting
+            .clone()
+    }
 }
 
 /// Closes a [`Steering`] slot when the owning run future is dropped.

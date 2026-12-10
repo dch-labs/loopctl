@@ -236,9 +236,9 @@ impl PauseSignal {
     /// A loop built from a checkpoint starts with a fresh signal, so it
     /// never needs this. A host that re-arms a live loop's signal by hand
     /// should know a task already awaiting [`notified`](Self::notified)
-    /// holds a clone of the previous token: it resolves against that
-    /// token when a pause is requested on it, never against the one
-    /// installed here.
+    /// holds a clone of the previous token, which no later
+    /// [`pause`](Self::pause) can reach: that waiter never resolves. Only
+    /// a resumed loop, with a fresh signal and no waiters, re-arms cleanly.
     pub fn reset(&self) {
         *self
             .inner

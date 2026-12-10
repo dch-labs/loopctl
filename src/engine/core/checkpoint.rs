@@ -21,14 +21,20 @@ use super::machine::LoopMachine;
 ///
 /// Built by [`BareLoop::checkpoint`](crate::engine::BareLoop::checkpoint)
 /// and consumed by [`BareLoop::resume`](crate::engine::BareLoop::resume);
-/// serializable in full, so a checkpoint can be written out and resumed
-/// in another process. The machine is parked
+/// serialized whole, so a checkpoint can be written out and resumed in
+/// another process — except the run record's clock instants, which do not
+/// serialize: a restored run's duration reads zero and its end is unset.
+/// The machine is parked
 /// ([`MachineState::Paused`](super::MachineState::Paused)) — `resume`
 /// refuses a checkpoint whose machine is not.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Checkpoint {
     /// The parked machine, with the conversation history and the step to
     /// resume from.
+    ///
+    /// Cloned from the loop at the pause, pending buffer included as the
+    /// driver committed it; `resume` refuses a checkpoint whose machine is
+    /// not [`Paused`](super::MachineState::Paused).
     pub machine: LoopMachine,
 
     /// The session the run belongs to.
@@ -77,7 +83,9 @@ pub struct Checkpoint {
     ///
     /// Restored onto the resumed loop, so its first context estimate is
     /// anchored as the paused run's last one was — kept while the
-    /// advertised tool surface is the one the paused loop last sent.
+    /// advertised tool surface is the one the paused loop last sent, and
+    /// dropped at the first turn when the checkpoint carried steering, whose
+    /// injection re-measures the context as it would have in the paused run.
     /// Crate-private: the anchor is an engine detail, carried for the
     /// resume and not for the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -734,6 +734,7 @@ mod tests {
             action: "stop".to_string(),
         });
         hub.on_turn_end(&TurnEndContext {
+            paused: false,
             prior_run: false,
             turn: 0,
             success: true,
@@ -808,6 +809,7 @@ mod tests {
         let hub = EventHub::new(16);
         let mut receiver = hub.subscribe();
         hub.on_turn_end(&TurnEndContext {
+            paused: false,
             prior_run: false,
             turn: 0,
             success: true,

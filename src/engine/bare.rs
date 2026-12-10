@@ -142,12 +142,19 @@ enum ResumedPhase {
     /// that attempt ended.
     No,
 
-    /// Resumed, and the first run has not started: the loop stands on the
-    /// restored step, free to be configured or checkpointed.
+    /// Resumed, and the first run has not started.
+    ///
+    /// The loop stands on the restored step, free to be configured, and a
+    /// checkpoint of it is the one it was resumed from; the phase ends the
+    /// moment the first run pushes its own record.
     BeforeFirstRun,
 
     /// Resumed, the first run has started, and the restored step is not
-    /// settled yet — a run in flight, even where that run is abandoned.
+    /// settled yet.
+    ///
+    /// A run in flight for [`checkpoint`](BareLoop::checkpoint), even where
+    /// that run is abandoned before the settle completes: the owed calls
+    /// are half a step, not a state to resume from.
     Settling,
 }
 
@@ -2419,7 +2426,10 @@ impl<C: ApiClient> BareLoop<C> {
     /// cancellation without committing its partial deltas — and `run()`
     /// returns the run as paused rather than as an error:
     /// `stop_reason` is `None` and `paused_at` names the turn it stopped
-    /// after. The signal is never re-armed by `run()`: a loop that was
+    /// after. The cut turn's own end reports `paused` — stopped as a
+    /// cancellation would stop it, nothing committed — and is never a
+    /// failure; the run's end is where the pause is told apart. The signal
+    /// is never re-armed by `run()`: a loop that was
     /// asked to pause stays asked until it is resumed from a checkpoint,
     /// and a `run()` on the parked loop is refused rather than run.
     ///
@@ -2481,7 +2491,11 @@ impl<C: ApiClient> BareLoop<C> {
     /// before any run parks that run at its first step boundary, before
     /// any model call. The request is never dropped: it stays pending until
     /// the loop is resumed from a checkpoint, and `run()` on the parked
-    /// loop is refused rather than run.
+    /// loop is refused rather than run. A paused run finalizes like a
+    /// successful one in every respect but its end: the pending buffer is
+    /// committed and the memory manager's consolidation runs over the
+    /// conversation as it stands — a consolidation a resumed loop built
+    /// over a different manager never sees.
     ///
     /// # Example
     ///
@@ -2552,30 +2566,23 @@ impl<C: ApiClient> BareLoop<C> {
     /// The run's state as a [`Checkpoint`](crate::engine::core::Checkpoint),
     /// to resume it later with [`resume`](Self::resume).
     ///
-    /// `None` while a run is in flight — the machine is mid-step, and a
-    /// checkpoint of a half-finished step would resume into it — though a
-    /// restored run record is not a run in flight: one that crossed a
-    /// serialization carries no end, and still checkpoints — until the
-    /// first run starts, after which an unsettled restore is in flight
-    /// like any other. `None`
-    /// once the machine has reached a terminal state, since there is
-    /// nothing left to resume, and `None` on a loop with no run record to
-    /// carry. A loop resumed from a checkpoint but not yet run is not
-    /// parked: its clone is parked on the step it stands on, so the
-    /// checkpoint is the one it was resumed from, with anything offered
-    /// since. Otherwise it carries the machine (parked, after
-    /// [`pause`](Self::pause), with the step the pause pre-empted), the
-    /// run record, the session id, the usage anchor and estimate
-    /// calibration, the budget gate's tallies (or, with no gate attached,
-    /// the ones a checkpoint brought this loop, so they ride on), and
-    /// steering not yet drained — which it drains, so a resumed run receives it exactly
-    /// once: a new run's start clears the machine's pending buffer, so the
-    /// leftovers are held on the loop and delivered at the first resumed
-    /// turn's boundary, where the slot's own drain lands. Steering an
-    /// earlier checkpoint carried that this loop has not delivered yet
-    /// rides along ahead of the slot's, so a loop paused again before its
-    /// first resumed turn hands it on undelivered. An ask is never
-    /// pending at a step boundary, so `pending_ask` is always `None`.
+    /// `None` while a run is in flight or unsettled — the machine is
+    /// mid-step, and a checkpoint of a half-finished step would resume into
+    /// it; a restored run record is not one, so a loop resumed but not yet
+    /// run checkpoints, its clone parked on the step it stands on. `None`
+    /// once the machine has reached a terminal state, nothing being left to
+    /// resume, and `None` on a loop with no run record to carry.
+    ///
+    /// Otherwise it carries the parked machine with the step the pause
+    /// pre-empted, the run record, the session id, the usage anchor and
+    /// estimate calibration, the budget gate's tallies (or, with no gate
+    /// attached, the ones a checkpoint brought this loop), and steering not
+    /// yet drained — as a copy, not a take: every checkpoint of one parked
+    /// loop carries the same undelivered steering, and a run resumed from
+    /// any of them receives each message exactly once at its first turn's
+    /// boundary, since a new run's start clears the machine's pending
+    /// buffer. An ask is never pending at a step boundary, so `pending_ask`
+    /// is always `None`.
     ///
     /// # Example
     ///
@@ -2643,7 +2650,7 @@ impl<C: ApiClient> BareLoop<C> {
                 .deferred_steering
                 .iter()
                 .cloned()
-                .chain(self.steering.drain_waiting())
+                .chain(self.steering.waiting())
                 .collect(),
             anchor: self.anchor.clone(),
             calibration: self.calibration.clone(),
@@ -2656,37 +2663,37 @@ impl<C: ApiClient> BareLoop<C> {
     ///
     /// The machine is un-parked to the step the pause pre-empted — what a
     /// driver reading [`next_step`](crate::engine::core::LoopMachine::next_step)
-    /// on it sees — the run record reinstated as the session's current
-    /// run, the session id restored, and everything a fresh construction
-    /// would zero restored from the checkpoint: the usage anchor (kept
-    /// while the advertised tool surface is the one the paused loop last
-    /// sent), the estimate calibration, the budget gate's tallies —
-    /// counted into a gate whenever one is attached, and again after the
-    /// first run's `begin` resets it, so the resumed run is budgeted from
-    /// where the paused one left off on every line but the wall-clock, which
-    /// is measured from each run's own `begin` and starts afresh — and any
-    /// steering the paused run had
-    /// not drained, delivered through the first resumed turn's boundary so
-    /// it rides that request exactly once. The pause signal is fresh, so
-    /// no pause is pending. A managers bundle that is default by
-    /// [`LoopManagers::is_default`](crate::managers::LoopManagers::is_default)
-    /// gets the default profile, so a resumed run matches a fresh one; one
-    /// that is not keeps its shape — though a custom clock or context
-    /// manager alone still counts as default, and receives it.
+    /// on it sees — the run record reinstated as the session's current run,
+    /// the session id and the temp directory keyed by it restored, and
+    /// everything a fresh construction would zero taken from the checkpoint:
+    /// the usage anchor (kept while the advertised tool surface is the one
+    /// the paused loop last sent, and dropped at the first turn when the
+    /// checkpoint carried steering, whose injection re-measures the context),
+    /// the estimate calibration, the budget gate's tallies — counted into a
+    /// gate whenever one is attached and again after the first run's `begin`
+    /// resets it, on every line but the wall-clock, which is measured from
+    /// each run's own `begin` and starts afresh — and any steering the paused
+    /// run had not drained, delivered through the first resumed turn's
+    /// boundary so it rides that request exactly once, ahead of anything
+    /// offered since. The pause signal is fresh, so no pause is pending.
     ///
     /// The run the host starts on the resumed loop is a new run over the
-    /// committed history: the paused run's pending buffer was committed
-    /// when it parked, the host's input is appended as the next user
-    /// message, and the turn counter restarts — so the first resumed model
-    /// call sees exactly what the pre-empted one would have, plus that
-    /// input. A pause that landed between a tool-call response and its
-    /// dispatch leaves those calls owed: the first run dispatches them and
-    /// commits their results before it takes the prompt, so the model's
-    /// next request answers its own tool call. A pause already pending when
-    /// that run starts parks the owed step again instead, the calls
-    /// unanswered until a later resume; a dispatch that fails hard answers
-    /// each still-owed call with an interruption result before the run
-    /// ends, so the history keeps no unanswered call.
+    /// committed history: the paused run's pending buffer was committed when
+    /// it parked, the host's input is appended as the next user message, and
+    /// the turn counter restarts — so the first resumed model call sees what
+    /// the pre-empted one would have, plus that input. A pause that landed
+    /// between a tool-call response and its dispatch leaves those calls owed:
+    /// the first run dispatches them and commits their results before it
+    /// takes the prompt; a pause already pending when it starts parks the
+    /// owed step again with the calls unanswered, and a dispatch that fails
+    /// hard answers each still-owed call with an interruption result, so the
+    /// history keeps no unanswered call.
+    ///
+    /// A managers bundle that is default by
+    /// [`LoopManagers::is_default`](crate::managers::LoopManagers::is_default)
+    /// gets the default profile, so a resumed run matches a fresh one; one
+    /// that is not keeps its shape — though a custom clock or context manager
+    /// alone still counts as default, and receives it.
     ///
     /// # Errors
     ///
@@ -2761,6 +2768,7 @@ impl<C: ApiClient> BareLoop<C> {
         );
         agent.machine.unpark();
         agent.session.id = session_id;
+        agent.session_temp_dir = Some(Self::session_temp_subdir(&std::env::temp_dir(), session_id));
         agent.session.runs.push(run);
         agent.anchor = checkpoint.anchor.clone();
         agent.calibration = checkpoint.calibration.clone();
@@ -2991,6 +2999,7 @@ impl<C: ApiClient> BareLoop<C> {
                 self.notify_turn_end(&TurnEnd {
                     turn,
                     prior_run: self.resumed_phase == ResumedPhase::Settling,
+                    paused: false,
                     success: false,
                     error: Some(&err_str),
                     duration: turn_duration,
@@ -3287,6 +3296,9 @@ impl<C: ApiClient> BareLoop<C> {
         self.notify_turn_end(&TurnEnd {
             turn,
             prior_run: false,
+            paused: self
+                .paused_mid_turn
+                .load(std::sync::atomic::Ordering::Relaxed),
             success: false,
             error: Some(error),
             duration: self.managers.clock().elapsed_since(turn_start),
@@ -3503,6 +3515,7 @@ impl<C: ApiClient> BareLoop<C> {
             self.notify_turn_end(&TurnEnd {
                 turn,
                 prior_run: false,
+                paused: false,
                 success: true,
                 error: None,
                 duration,
@@ -3835,6 +3848,7 @@ impl<C: ApiClient> BareLoop<C> {
         self.notify_turn_end(&TurnEnd {
             turn,
             prior_run: self.resumed_phase == ResumedPhase::Settling,
+            paused: false,
             success: true,
             error: None,
             duration: turn_duration,

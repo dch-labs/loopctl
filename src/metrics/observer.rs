@@ -145,17 +145,22 @@ impl LoopObserver for MetricsObserver {
         m.run_duration_ms = ctx.duration_ms;
     }
 
+    /// Count a turn end, leaving out the two ends that are not this run's
+    /// to judge as failures.
+    ///
     /// A restored completion — the turn a checkpoint carried, settled by
-    /// the first run resumed from it — is not this run's turn: its tokens
-    /// and latency belong to the prior run, while the budget gate's
-    /// increment for the settled turn is the engine's to keep.
+    /// the first run resumed from it — is not this run's turn at all: its
+    /// tokens and latency belong to the prior run, while the budget gate's
+    /// increment for the settled turn is the engine's to keep. A turn a
+    /// pause cut short is this run's turn but not a failed one: it is
+    /// counted with whatever it reported, and never among the failures.
     fn on_turn_end(&self, ctx: &TurnEndContext) {
         if ctx.prior_run {
             return;
         }
         let mut m = lock(&self.metrics);
         bump(&mut m.total_turns);
-        if !ctx.success {
+        if !ctx.success && !ctx.paused {
             bump(&mut m.failed_turns);
         }
         m.turn_latency.record(ctx.duration_ms);
@@ -234,6 +239,7 @@ mod tests {
         output: u64,
     ) -> TurnEndContext {
         TurnEndContext {
+            paused: false,
             prior_run: false,
             turn,
             success,
@@ -352,6 +358,23 @@ mod tests {
         assert_eq!(
             m.tokens.input, 7,
             "a current-run completion is counted as before"
+        );
+    }
+
+    #[test]
+    fn a_paused_cut_counts_as_a_turn_never_as_a_failure() {
+        let observer = MetricsObserver::new();
+        let mut cut = turn(0, false, 100, 0, 0);
+        cut.paused = true;
+        cut.error = Some("Agent cancelled".to_string());
+        observer.on_turn_end(&cut);
+        observer.on_turn_end(&turn(1, false, 50, 3, 1));
+
+        let m = observer.snapshot();
+        assert_eq!(m.total_turns, 2, "the cut turn is a turn of this run");
+        assert_eq!(
+            m.failed_turns, 1,
+            "and only the turn that failed for real is a failure"
         );
     }
 

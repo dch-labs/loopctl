@@ -205,8 +205,11 @@ pub enum MachineOutcome {
     ///
     /// Not a failure and not an end: the machine is parked in
     /// [`Paused`](MachineState::Paused) with the step it stopped before,
-    /// a checkpoint can carry it, and a driver that resumes the loop
-    /// continues from that step. `to_loop_error` maps it to `None` — a paused run returns
+    /// a checkpoint can carry it, and an un-parked machine reads that
+    /// step next — the crate's driver resumes it as a new run over the
+    /// committed history (see
+    /// [`BareLoop::resume`](crate::engine::BareLoop::resume)).
+    /// `to_loop_error` maps it to `None` — a paused run returns
     /// from the driver as `Ok`, with the run's `paused_at` saying where.
     /// A driver that finds a parked machine reports this outcome without
     /// touching the state.
@@ -296,9 +299,11 @@ pub enum MachineState {
     /// Set by [`park`](LoopMachine::park) and undone by
     /// [`unpark`](LoopMachine::unpark): the prior state is restored
     /// verbatim, so the next step a driver reads after un-parking is
-    /// exactly the one the pause pre-empted. Not terminal — the history,
-    /// the pending buffer, and the turn count are exactly as they were
-    /// when it parked.
+    /// exactly the one the pause pre-empted. Not terminal — the history
+    /// and the turn count are exactly as they were when it parked, and so
+    /// is the pending buffer, which the crate's driver commits before
+    /// `run()` returns with a pause, so a checkpoint of a parked loop
+    /// carries it as history.
     Paused {
         /// The state the machine was in when it parked.
         ///

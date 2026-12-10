@@ -426,6 +426,16 @@ pub struct TurnEndContext {
     /// so observers can tell the two apart.
     pub prior_run: bool,
 
+    /// Whether a pause cut this turn short.
+    ///
+    /// `true` when the turn ended because a pause landed on a model call in
+    /// flight: the call was stopped the way a cancellation stops it and
+    /// nothing partial was committed, so `success` reads `false` and
+    /// `error` names the cancellation while the turn is not a failure — the
+    /// run parks right after it and reports the pause at its own end, as
+    /// [`RunEndContext::paused_at`](RunEndContext::paused_at).
+    pub paused: bool,
+
     /// Turn number.
     ///
     /// Matches the value passed to the corresponding

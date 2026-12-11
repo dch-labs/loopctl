@@ -515,6 +515,123 @@ pub struct Turn {
     pub transport_fallback: bool,
 }
 
+/// Where a fork branches from its parent.
+///
+/// The three ways a host can name the conversation a forked run starts
+/// from: a turn of the parent's current run, an exact history length, or
+/// the end of one of its recorded runs. The first and the third resolve
+/// to a history length through
+/// [`history_len_at_turn`](crate::engine::core::LoopMachine::history_len_at_turn)
+/// and [`Run::history_end`](Run::history_end); the realized cut can
+/// differ from the request when the conversation no longer holds the
+/// point asked for — a compaction, a rewind, or a salvage may have taken
+/// it.
+///
+/// # Examples
+///
+/// ```
+/// use loopctl::engine::core::ForkPoint;
+///
+/// let asked_for = ForkPoint::Turn(3);
+/// assert_eq!(asked_for, ForkPoint::Turn(3), "a branch point is a plain value a host can compare");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ForkPoint {
+    /// The start of committed turn `n`.
+    ///
+    /// The boundary of the parent's current run at which turn `n` was
+    /// first requested, resolved through
+    /// [`history_len_at_turn`](crate::engine::core::LoopMachine::history_len_at_turn).
+    /// It is a boundary, not the request's exact content: steering drained
+    /// for that call, and tool output a reclamation pass has since
+    /// cleared, both lie outside what it promises.
+    Turn(usize),
+
+    /// An exact history length the host chose.
+    ///
+    /// Taken as a length of the parent's committed
+    /// [`history`](crate::engine::core::LoopMachine::history). It is what
+    /// a host that observed one passes to
+    /// [`rewind_to`](crate::engine::core::LoopMachine::rewind_to).
+    HistoryLen(usize),
+
+    /// The end of a recorded run of the parent session.
+    ///
+    /// The index is a position in [`Session::runs`]. The point is that
+    /// run's [`history_end`](Run::history_end): the conversation as the
+    /// run left it.
+    RunEnd(usize),
+}
+
+/// A run's or a session's parent, when it was forked rather than started fresh.
+///
+/// The record a fork leaves on the child: which session it continues,
+/// which of that session's runs was in flight when the fork was taken,
+/// and the branch point that was asked for. The realized cut can differ
+/// from [`at`](Self::at) — see [`ForkPoint`].
+///
+/// # Examples
+///
+/// ```
+/// use loopctl::engine::core::{ForkPoint, Lineage};
+///
+/// let parent = "6f1c1b2e-0d3a-4e5f-8a9b-0c1d2e3f4a5b".parse().expect("a session id");
+/// let lineage = Lineage::new(parent, None, ForkPoint::HistoryLen(12));
+/// assert_eq!(lineage.parent_session, parent);
+/// assert_eq!(lineage.at, ForkPoint::HistoryLen(12));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Lineage {
+    /// The parent session's id.
+    ///
+    /// The session whose conversation the fork continues. Every run of
+    /// the forked session descends from it.
+    pub parent_session: Uuid,
+
+    /// The parent run's id, when the fork happened inside a run.
+    ///
+    /// `None` for a fork taken between runs or after the parent session
+    /// ended. `Some` names the run that was in flight.
+    pub parent_run: Option<Uuid>,
+
+    /// The branch point that was asked for.
+    ///
+    /// The realized cut can differ from it. A compaction, a rewind, or a
+    /// salvage may have taken the point — see [`ForkPoint`].
+    pub at: ForkPoint,
+}
+
+impl Lineage {
+    /// A lineage record for a fork of `parent_session`, taken `at`.
+    ///
+    /// `parent_run` names the parent's run that was in flight when the
+    /// fork was taken, or is `None` between runs. The record is a plain
+    /// value: a fork builds it once and the child's session and first
+    /// run carry it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use loopctl::engine::core::{ForkPoint, Lineage};
+    ///
+    /// let parent = "6f1c1b2e-0d3a-4e5f-8a9b-0c1d2e3f4a5b".parse().expect("a session id");
+    /// let in_flight = "0b7f0c4a-9f3e-4b2a-8c1d-5e6f7a8b9c0d".parse().expect("a run id");
+    /// let lineage = Lineage::new(parent, Some(in_flight), ForkPoint::RunEnd(2));
+    /// assert_eq!(lineage.parent_run, Some(in_flight));
+    /// assert_eq!(lineage.at, ForkPoint::RunEnd(2));
+    /// ```
+    #[must_use]
+    pub fn new(parent_session: Uuid, parent_run: Option<Uuid>, at: ForkPoint) -> Self {
+        Self {
+            parent_session,
+            parent_run,
+            at,
+        }
+    }
+}
+
 /// One prompt → loop → final answer.
 ///
 /// Owned by a [`Session`]; a session accumulates one `Run` per `run()` call.
@@ -629,6 +746,30 @@ pub struct Run {
     /// over the committed history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_at: Option<usize>,
+
+    /// The length of the conversation when this run ended, once it has.
+    ///
+    /// The full history's length as the driver's finalize leaves it —
+    /// every message the run committed or salvaged, and nothing it
+    /// dropped — so it is the address behind
+    /// [`ForkPoint::RunEnd`]: rewinding to it leaves the conversation as
+    /// this run left it, for as long as the conversation has not since
+    /// been rewritten. The figure is a record rather than a live address:
+    /// a later rewind or compaction leaves it naming where the run ended,
+    /// not what stands there now. `None` while the run is in flight, and
+    /// on a record written before the field existed. Serialized only when
+    /// set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_end: Option<usize>,
+
+    /// The run this one was forked from, when it was forked rather than started.
+    ///
+    /// `None` on every run the engine starts. A `Some` record names the
+    /// parent beside [`Session::forked_from`], which names the session,
+    /// so a run record says whose work it continues. Serialized only when
+    /// set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<Lineage>,
 }
 
 impl Run {
@@ -658,6 +799,7 @@ impl Run {
     /// assert_eq!(run.input, "Hello, agent!");
     /// assert_eq!(run.turn_count(), 0);
     /// assert!(run.end.is_none());
+    /// assert!(run.history_end.is_none(), "an in-flight run records no end");
     /// ```
     #[must_use]
     pub fn new(input: impl Into<String>, config: &RunConfig) -> Self {
@@ -672,6 +814,8 @@ impl Run {
             stop_reason: None,
             followup_origin: None,
             paused_at: None,
+            history_end: None,
+            forked_from: None,
         }
     }
 
@@ -811,6 +955,16 @@ pub struct Session {
     /// announces observer start and end events but is not pushed here —
     /// it failed before a run record existed to keep.
     pub runs: Vec<Run>,
+
+    /// The session this one was forked from, when it was.
+    ///
+    /// `None` on every session a constructor builds. A `Some` record
+    /// carries the parent's identity, and a forked session's first run
+    /// carries the run that was in flight in [`Run::forked_from`], so a
+    /// record says whose conversation it continues. Serialized only when
+    /// set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<Lineage>,
 }
 
 impl Session {
@@ -830,6 +984,7 @@ impl Session {
             config,
             session_start: None,
             runs: Vec::new(),
+            forked_from: None,
         }
     }
 
@@ -999,7 +1154,8 @@ pub trait Loop: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use super::RunConfig;
+    use super::{ForkPoint, Lineage, Run, RunConfig, Session};
+    use uuid::Uuid;
 
     #[test]
     fn a_config_missing_the_knob_field_deserializes_to_exclusion() {
@@ -1024,6 +1180,58 @@ mod tests {
         assert!(
             round_tripped.memory_include_provider_derived,
             "an opted-in knob must survive serialization"
+        );
+    }
+
+    #[test]
+    fn run_and_session_records_carry_the_new_fields_and_read_old_ones() {
+        let mut run = Run::new("first", &RunConfig::default());
+        assert!(run.history_end.is_none(), "in flight");
+        assert!(run.forked_from.is_none(), "started fresh");
+        let record = serde_json::to_value(&run).expect("serialize");
+        let object = record
+            .as_object()
+            .expect("a Run serializes to a JSON object");
+        assert!(
+            object.get("history_end").is_none() && object.get("forked_from").is_none(),
+            "an unset field is left out of the record: nothing new is written until it is set"
+        );
+        let unset: Run = serde_json::from_value(record.clone()).unwrap();
+        assert!(
+            unset.history_end.is_none() && unset.forked_from.is_none(),
+            "a record carrying neither field — one written before they existed — reads both as unset"
+        );
+
+        run.history_end = Some(6);
+        run.forked_from = Some(Lineage::new(Uuid::new_v4(), None, ForkPoint::RunEnd(1)));
+        let back: Run =
+            serde_json::from_value(serde_json::to_value(&run).expect("serialize")).unwrap();
+        assert_eq!(back.history_end, Some(6), "the end rides the record");
+        assert_eq!(back.forked_from, run.forked_from, "and so does the lineage");
+
+        let mut session = Session::new(crate::config::SessionConfig::default());
+        assert!(
+            session.forked_from.is_none(),
+            "a constructed session has no parent"
+        );
+        session.forked_from = Some(Lineage::new(
+            Uuid::new_v4(),
+            Some(Uuid::new_v4()),
+            ForkPoint::Turn(3),
+        ));
+        let mut record = serde_json::to_value(&session).expect("serialize");
+        let back: Session = serde_json::from_value(record.clone()).unwrap();
+        assert_eq!(back.forked_from, session.forked_from);
+
+        // A record written before the fields existed.
+        record
+            .as_object_mut()
+            .expect("a Session serializes to a JSON object")
+            .remove("forked_from");
+        let restored: Session = serde_json::from_value(record).unwrap();
+        assert!(
+            restored.forked_from.is_none(),
+            "a pre-field record reads as unforked — the pre-field semantic"
         );
     }
 }

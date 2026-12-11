@@ -472,6 +472,22 @@ pub struct LoopMachine {
     /// existed deserialize to exactly the pre-change semantic.
     #[serde(default)]
     deferred_compaction: bool,
+
+    /// Where each turn of the current run was requested, in turn order.
+    ///
+    /// One slot per turn this run has asked the model for. `Some(len)`
+    /// is the length of [`full_history`](Self::full_history) at the
+    /// moment [`next_step`](Self::next_step) first emitted
+    /// [`MachineStep::CallLLM`] for that turn — its input included, but
+    /// not any steering the driver drains for the call — and `None` marks
+    /// a turn whose address a later shrinking of the history evicted
+    /// ([`history_len_at_turn`](Self::history_len_at_turn)). The record
+    /// is the current run's alone: [`accept_input`](Self::accept_input)
+    /// clears it, because a new run numbers its turns from zero. Empty
+    /// on a snapshot written before the field existed, and left out of
+    /// one that has recorded nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    turn_starts: Vec<Option<usize>>,
 }
 
 impl LoopMachine {
@@ -497,14 +513,16 @@ impl LoopMachine {
             cancelled: false,
             pending_tools: Vec::new(),
             deferred_compaction: false,
+            turn_starts: Vec::new(),
         }
     }
 
     /// Begin a new run on this machine, preserving the accumulated history.
     ///
     /// Pushes the user's input message onto the history, then resets the
-    /// per-run state (turn counter, context tokens, cancellation flag,
-    /// pending tools, state machine position) so the machine is ready for
+    /// per-run state (turn counter and the turn starts it indexes,
+    /// context tokens, cancellation flag, pending tools, state machine
+    /// position) so the machine is ready for
     /// a fresh `CallLLM` → tool → ... → `Done` cycle. The conversation
     /// history from previous runs is kept whole, reasoning included:
     /// the request prefix stays byte-stable across runs so
@@ -522,6 +540,7 @@ impl LoopMachine {
         self.cancelled = false;
         self.pending_tools.clear();
         self.deferred_compaction = false;
+        self.turn_starts.clear();
     }
 
     /// Reopen a cleanly completed machine for one continuation turn.
@@ -676,7 +695,25 @@ impl LoopMachine {
             return MachineStep::Compact { reason };
         }
         self.state = MachineState::AwaitingModel { turn };
+        self.note_turn_start(turn);
         MachineStep::CallLLM { turn }
+    }
+
+    /// Record where `turn` was requested, once.
+    ///
+    /// One slot per turn, in turn order. A turn requested again keeps the
+    /// boundary of its first request, unless a compaction evicted that
+    /// slot in between — then the new request is the one that is recorded.
+    fn note_turn_start(&mut self, turn: usize) {
+        if turn >= self.turn_starts.len() {
+            self.turn_starts.resize(turn.saturating_add(1), None);
+        }
+        let requested_at = self.full_history_len();
+        if let Some(start) = self.turn_starts.get_mut(turn)
+            && start.is_none()
+        {
+            *start = Some(requested_at);
+        }
     }
 
     /// Decide whether the current context size warrants a compaction pass.
@@ -771,15 +808,27 @@ impl LoopMachine {
     /// started from. The context figure is not touched — the driver
     /// re-feeds it after re-counting the pruned feed. No effect once
     /// the machine is terminal.
+    ///
+    /// The recorded turn starts
+    /// ([`turn_starts`](Self::turn_starts)) survive a rewrite that keeps
+    /// the conversation's length, as the reclamation pass does — it
+    /// clears a tool result's content where it lies and moves no message
+    /// boundary, so every start still addresses its turn. A rewrite of
+    /// another length clears them: they would address a conversation
+    /// they were never measured against.
     pub fn adopt_pruned(&mut self, messages: Vec<Message>, history_len: usize) {
         if self.is_terminal() {
             return;
         }
+        let boundaries_kept = messages.len() == self.full_history_len();
         let split = history_len.min(messages.len());
         let mut history = messages;
         let pending = history.split_off(split);
         self.history = history;
         self.pending = pending;
+        if !boundaries_kept {
+            self.turn_starts.clear();
+        }
     }
 
     /// Feed tool-result messages back into the machine.
@@ -844,7 +893,10 @@ impl LoopMachine {
     /// guard — `tokens_after` at or above `tokens_before` — failed the
     /// run with [`LoopError::CompactionStalled`] instead of adopting.
     /// A caller narrating the pass settles on this return value, never
-    /// on the compactor's own success.
+    /// on the compactor's own success. The recorded turn starts go with
+    /// the history they addressed — none names a boundary of the
+    /// compacted conversation — so the record is cleared, and the turns
+    /// requested after the pass start it again.
     pub fn compaction_result(
         &mut self,
         compacted: Vec<Message>,
@@ -859,6 +911,7 @@ impl LoopMachine {
         }
         self.history = crate::message::coalesce_adjacent_assistants(compacted);
         self.pending.clear();
+        self.turn_starts.clear();
         self.context_tokens = tokens_after;
         self.state = MachineState::Start;
         true
@@ -1015,6 +1068,29 @@ impl LoopMachine {
         merged
     }
 
+    /// The length [`full_history`](Self::full_history) would have, without building it.
+    ///
+    /// Committed plus pending — the measure every turn start is recorded
+    /// against. A plain sum, so recording a turn never clones the
+    /// conversation just to count it.
+    fn full_history_len(&self) -> usize {
+        self.history.len().saturating_add(self.pending.len())
+    }
+
+    /// Evict every recorded turn start past `len`.
+    ///
+    /// Called whenever the conversation shrinks — a rewind, a salvage, a
+    /// discard — so that no start names a length beyond the history that
+    /// remains. A start exactly at `len` stays: the history is then
+    /// exactly what that turn was requested on.
+    fn evict_turn_starts_past(&mut self, len: usize) {
+        for start in &mut self.turn_starts {
+            if start.is_some_and(|recorded| recorded > len) {
+                *start = None;
+            }
+        }
+    }
+
     /// Move the current run's pending messages into the committed history.
     ///
     /// Called by the driver on successful run completion. After this,
@@ -1046,7 +1122,10 @@ impl LoopMachine {
     /// path when the conversation itself cannot fit the context window.
     ///
     /// The dropped tail is returned rather than dropped silently, so a
-    /// caller that needs to account for the lost turn can.
+    /// caller that needs to account for the lost turn can. A recorded
+    /// turn start that addressed the dropped tail is evicted with it, so
+    /// [`history_len_at_turn`](Self::history_len_at_turn) never names a
+    /// length past the committed history.
     ///
     /// ```
     /// use loopctl::engine::core::LoopMachine;
@@ -1078,6 +1157,7 @@ impl LoopMachine {
         let keep = Self::last_coherent_len(&self.pending);
         let dropped = self.pending.split_off(keep);
         self.history.append(&mut self.pending);
+        self.evict_turn_starts_past(self.history.len());
         dropped
     }
 
@@ -1147,7 +1227,10 @@ impl LoopMachine {
     /// per-run figures the next `accept_input` resets, and the
     /// driver's opening estimate re-feeds the token count against the
     /// pruned history — the compaction threshold therefore re-arms
-    /// naturally on the next run. Whatever the host keeps outside
+    /// naturally on the next run. A recorded turn start past the cut is
+    /// evicted with the messages it addressed; one exactly at the cut
+    /// stays, since the history is then exactly what that turn was
+    /// requested on. Whatever the host keeps outside
     /// `history()` (the session's system prompt, run records) is not
     /// the machine's to touch and survives untouched.
     ///
@@ -1155,7 +1238,9 @@ impl LoopMachine {
     ///
     /// [`LoopError::InvalidInput`] when a turn is in flight
     /// (`AwaitingModel`, `AwaitingTools`, or `AwaitingCompaction`) —
-    /// cancel the run and let it resolve first.
+    /// cancel the run and let it resolve first — and when the machine is
+    /// parked ([`MachineState::Paused`]), whatever it holds: a parked
+    /// machine takes no rewind until it is resumed.
     ///
     /// # Example
     ///
@@ -1185,6 +1270,7 @@ impl LoopMachine {
             return Ok(0);
         }
         self.history.truncate(cut);
+        self.evict_turn_starts_past(cut);
         self.deferred_compaction = false;
         Ok(removed)
     }
@@ -1309,7 +1395,9 @@ impl LoopMachine {
     /// share. Like
     /// [`rewind_to`](Self::rewind_to), a stale `deferred_compaction`
     /// latch is cleared: the shortened feed must re-arm the threshold
-    /// check naturally.
+    /// check naturally. The recorded turn starts are cleared as well, as
+    /// every wholesale rewrite clears them: none names a boundary of the
+    /// feed the pass installs.
     ///
     /// # Errors
     ///
@@ -1344,6 +1432,7 @@ impl LoopMachine {
         let pending = history.split_off(split);
         self.history = crate::message::coalesce_adjacent_assistants(history);
         self.pending = pending;
+        self.turn_starts.clear();
         self.context_tokens = context_tokens;
         self.deferred_compaction = false;
         Ok(())
@@ -1362,9 +1451,11 @@ impl LoopMachine {
     /// into the committed history are the exception (see
     /// [`compaction_result`](Self::compaction_result)): a run that
     /// compacts and then fails leaves its compacted trace behind, the
-    /// same commit-point property compaction has always had.
+    /// same commit-point property compaction has always had. A recorded
+    /// turn start that addressed the discarded buffer is evicted with it.
     pub fn discard_pending(&mut self) {
         self.pending.clear();
+        self.evict_turn_starts_past(self.history.len());
     }
 
     /// The current state of the step protocol.
@@ -1429,6 +1520,99 @@ impl LoopMachine {
     #[must_use]
     pub fn turns_taken(&self) -> usize {
         self.turns_taken
+    }
+
+    /// The recorded turn starts, in turn order.
+    ///
+    /// One entry per turn the current run has requested: `Some(len)`
+    /// where [`full_history`](Self::full_history) stood at `len`
+    /// messages when [`next_step`](Self::next_step) first emitted
+    /// [`MachineStep::CallLLM`] for that turn, and `None` for a turn
+    /// whose address a rewind or a salvage has since evicted. The record
+    /// is the current run's alone — [`accept_input`](Self::accept_input)
+    /// clears it — and empty on a machine that has not requested a turn
+    /// or on a snapshot written before the field existed. Each start is a
+    /// boundary rather than the request's content — see
+    /// [`history_len_at_turn`](Self::history_len_at_turn).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use loopctl::engine::core::{LoopMachine, MachinePolicy, MachineStep};
+    ///
+    /// let policy = MachinePolicy { max_turns: 5, context_window: 0, compact_threshold: 0, auto_compact: false };
+    /// let mut machine = LoopMachine::from_history(Vec::new());
+    /// machine.accept_input("first");
+    /// assert!(matches!(machine.next_step(policy), MachineStep::CallLLM { turn: 0 }));
+    /// assert_eq!(machine.turn_starts(), &[Some(1)], "turn 0 is requested on its prompt alone");
+    /// // Polling the same step again records nothing twice.
+    /// let _ = machine.next_step(policy);
+    /// assert_eq!(machine.turn_starts(), &[Some(1)]);
+    /// ```
+    #[must_use]
+    pub fn turn_starts(&self) -> &[Option<usize>] {
+        &self.turn_starts
+    }
+
+    /// The history length at which `turn` was first requested, or `None`.
+    ///
+    /// `Some(len)` is a boundary: the rewind target that restores the
+    /// conversation to where the machine stood when it first requested
+    /// the turn. It is not the request's exact content. Steering the
+    /// driver drains for that call is injected after the length is
+    /// recorded and lies past the boundary, and after a tool-output
+    /// reclamation pass the boundary survives while the content under it
+    /// has been cleared to a marker.
+    ///
+    /// Applying the target is two steps for a caller driving the machine
+    /// directly. Settle the pending buffer first — commit, salvage, or
+    /// discard it — because a start counts the pending messages of its
+    /// moment while [`rewind_to`](Self::rewind_to) truncates the committed
+    /// history alone; then rewind, with the machine at rest or finished,
+    /// since a parked machine refuses the cut however settled its buffer
+    /// is. A salvage can evict the boundary, so read the target again
+    /// once the buffer is settled rather than before. The engine's driver
+    /// settles the buffer while finalizing a run, so on a loop at rest
+    /// the target applies as it stands.
+    ///
+    /// `None` is answered for a turn the current run never requested, and
+    /// for one whose address a rewind, a salvage, or a compaction evicted:
+    /// a length that no longer names where that conversation began is
+    /// never handed out. A compaction is the one rewrite that leaves
+    /// nothing addressable, so after one only the turns requested later in
+    /// the same run have a start.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use loopctl::engine::core::{LoopMachine, MachinePolicy, MachineStep};
+    /// use loopctl::message::Message;
+    ///
+    /// let policy = MachinePolicy { max_turns: 5, context_window: 0, compact_threshold: 0, auto_compact: false };
+    /// let mut machine = LoopMachine::from_history(vec![
+    ///     Message::user("first"),
+    ///     Message::assistant("done"),
+    /// ]);
+    /// machine.accept_input("second");
+    /// assert!(matches!(machine.next_step(policy), MachineStep::CallLLM { turn: 0 }));
+    /// assert_eq!(machine.history_len_at_turn(0), Some(3), "two committed messages and this run's prompt");
+    /// assert_eq!(machine.history_len_at_turn(1), None, "no second turn was requested");
+    ///
+    /// // The turn is answered and the run ends with its messages still pending.
+    /// machine.inject(Message::assistant("a draft answer"));
+    /// machine.cancel();
+    /// let _ = machine.next_step(policy);
+    /// // A caller driving the machine directly settles the buffer before
+    /// // rewinding, and reads the boundary again once it is settled.
+    /// machine.salvage_pending();
+    /// let start = machine.history_len_at_turn(0).expect("settling kept turn 0's boundary");
+    /// assert_eq!(start, 3);
+    /// assert_eq!(machine.rewind_to(start).expect("the machine rests"), 1);
+    /// assert_eq!(machine.full_history().len(), start, "the conversation stands where turn 0 was requested");
+    /// ```
+    #[must_use]
+    pub fn history_len_at_turn(&self, turn: usize) -> Option<usize> {
+        self.turn_starts.get(turn).and_then(|start| *start)
     }
 
     /// Whether the machine has reached a terminal outcome.
@@ -1828,6 +2012,333 @@ mod tests {
     }
 
     #[test]
+    fn turn_starts_records_full_history_length_when_the_turn_is_requested() {
+        let policy = test_policy(5);
+        let mut machine =
+            LoopMachine::from_history(vec![Message::user("earlier"), Message::assistant("kept")]);
+        machine.accept_input("work");
+        let mut observed = Vec::new();
+        for turn in 0..3 {
+            assert!(
+                matches!(machine.next_step(policy), MachineStep::CallLLM { turn: requested } if requested == turn),
+                "turn {turn} is the one requested"
+            );
+            observed.push(machine.full_history().len());
+            if turn == 0 {
+                // A second poll of the same step is the same request: it
+                // records nothing twice.
+                assert!(matches!(
+                    machine.next_step(policy),
+                    MachineStep::CallLLM { turn: 0 }
+                ));
+            }
+            if turn < 2 {
+                machine.model_response(tool_response("echo", &["echo"], 0), 0);
+                assert!(matches!(
+                    machine.next_step(policy),
+                    MachineStep::CallTools { .. }
+                ));
+                feed_tool_result(&mut machine, "call_1", "echo");
+            } else {
+                machine.model_response(text_response("done", 0, 0), 0);
+            }
+        }
+        assert_eq!(
+            observed,
+            [3, 5, 7],
+            "each turn is requested on the whole conversation so far, its input included"
+        );
+        assert_eq!(
+            machine.turn_starts(),
+            &[Some(3), Some(5), Some(7)],
+            "one start per requested turn, in turn order, each the length observed at the request"
+        );
+        assert_eq!(machine.history_len_at_turn(1), Some(5));
+        assert_eq!(
+            machine.history_len_at_turn(3),
+            None,
+            "no fourth turn was requested"
+        );
+    }
+
+    #[test]
+    fn a_turn_requested_again_keeps_the_start_of_its_first_request() {
+        let policy = test_policy(5);
+        let mut machine = LoopMachine::from_history(Vec::new());
+        machine.accept_input("work");
+        assert!(matches!(
+            machine.next_step(policy),
+            MachineStep::CallLLM { turn: 0 }
+        ));
+        assert_eq!(machine.turn_starts(), &[Some(1)]);
+        // A message joins the conversation before the turn is re-requested.
+        machine.inject(Message::user("a steering note"));
+        assert_eq!(machine.full_history().len(), 2);
+        assert!(matches!(
+            machine.next_step(policy),
+            MachineStep::CallLLM { turn: 0 }
+        ));
+        assert_eq!(
+            machine.turn_starts(),
+            &[Some(1)],
+            "the turn keeps the start of its first request, not of the later one"
+        );
+    }
+
+    #[test]
+    fn turn_starts_survive_a_rewind_without_duplicates() {
+        let policy = test_policy(5);
+        let mut machine = LoopMachine::from_history(Vec::new());
+        machine.accept_input("first");
+        for turn in 0..3 {
+            assert!(
+                matches!(machine.next_step(policy), MachineStep::CallLLM { turn: requested } if requested == turn),
+                "turn {turn} is the one requested"
+            );
+            machine.model_response(text_response("answer", 0, 0), 0);
+            if turn < 2 {
+                machine.accept_followup("next");
+            }
+        }
+        assert_eq!(
+            machine.turn_starts(),
+            &[Some(1), Some(3), Some(5)],
+            "a follow-up turn continues the run's numbering, so the run's three turns are recorded in order"
+        );
+        machine.commit_pending();
+        assert_eq!(machine.history().len(), 6);
+
+        // The host takes back the last two turns: rewind to where turn 1
+        // was requested.
+        let cut = machine
+            .history_len_at_turn(1)
+            .expect("turn 1 was requested");
+        assert_eq!(cut, 3);
+        assert_eq!(machine.rewind_to(cut).expect("the machine rests"), 3);
+        assert_eq!(
+            machine.turn_starts(),
+            &[Some(1), Some(3), None],
+            "turn 2's start addressed dropped messages and is evicted; turn 1's is the cut itself, and stays"
+        );
+
+        // A run started there numbers its turns from zero again and
+        // records its own first start once.
+        machine.accept_input("second");
+        assert!(matches!(
+            machine.next_step(policy),
+            MachineStep::CallLLM { turn: 0 }
+        ));
+        assert_eq!(
+            machine.turn_starts(),
+            &[Some(4)],
+            "the new run's turn 0 starts on the three kept messages and its own prompt"
+        );
+    }
+
+    #[test]
+    fn a_compaction_evicts_the_turn_starts_recorded_before_it() {
+        let policy = test_policy(5);
+        let mut machine = LoopMachine::from_history(Vec::new());
+        machine.accept_input("work");
+        let _ = machine.next_step(policy);
+        machine.model_response(tool_response("echo", &["echo"], 0), 0);
+        let _ = machine.next_step(policy);
+        feed_tool_result(&mut machine, "call_1", "echo");
+        assert!(matches!(
+            machine.next_step(policy),
+            MachineStep::CallLLM { turn: 1 }
+        ));
+        assert_eq!(machine.turn_starts(), &[Some(1), Some(3)]);
+
+        // Mid-run, the compacted conversation replaces the history whole.
+        assert!(
+            machine.compaction_result(vec![Message::user("a summary of the work")], 900, 100),
+            "the pass is adopted"
+        );
+        assert!(
+            machine.turn_starts().is_empty(),
+            "no recorded start addresses the conversation that was just replaced"
+        );
+        assert_eq!(machine.history_len_at_turn(0), None);
+
+        // The turn the pass interrupted is requested again, on the
+        // compacted conversation.
+        assert!(matches!(
+            machine.next_step(policy),
+            MachineStep::CallLLM { turn: 1 }
+        ));
+        assert_eq!(
+            machine.turn_starts(),
+            &[None, Some(1)],
+            "the turn requested after the compaction records its start against it; the earlier turn stays evicted"
+        );
+
+        // At rest, the host's manual pass is the same kind of rewrite.
+        machine.cancel();
+        let _ = machine.next_step(policy);
+        machine
+            .install_manual_compaction(vec![Message::user("a shorter telling")], 1, 5)
+            .expect("a resting machine installs the compacted feed");
+        assert!(
+            machine.turn_starts().is_empty(),
+            "a manual pass clears the record like every wholesale rewrite"
+        );
+    }
+
+    #[test]
+    fn a_rewrite_of_the_same_length_keeps_the_turn_starts() {
+        let policy = test_policy(5);
+        let mut machine = LoopMachine::from_history(Vec::new());
+        machine.accept_input("work");
+        let _ = machine.next_step(policy);
+        machine.model_response(tool_response("echo", &["echo"], 0), 0);
+        let _ = machine.next_step(policy);
+        feed_tool_result(&mut machine, "call_1", "echo");
+        let _ = machine.next_step(policy);
+        assert_eq!(machine.turn_starts(), &[Some(1), Some(3)]);
+
+        // Any rewrite of the same length: the same messages at the same
+        // boundaries.
+        let mut reclaimed = machine.full_history();
+        *reclaimed.last_mut().expect("the conversation is not empty") =
+            Message::user("[reclaimed]");
+        machine.adopt_pruned(reclaimed, machine.history().len());
+        assert_eq!(
+            machine.turn_starts(),
+            &[Some(1), Some(3)],
+            "unmoved boundaries keep their addresses"
+        );
+
+        // A rewrite of another length is not that pass.
+        machine.adopt_pruned(vec![Message::user("a different conversation")], 0);
+        assert!(
+            machine.turn_starts().is_empty(),
+            "starts measured against a conversation of another length address nothing"
+        );
+    }
+
+    #[test]
+    fn a_salvage_keeps_the_starts_that_still_address_committed_turns() {
+        let policy = test_policy(5);
+        let mut machine = LoopMachine::from_history(Vec::new());
+        machine.accept_input("work");
+        let _ = machine.next_step(policy);
+        machine.model_response(tool_response("echo", &["echo"], 0), 0);
+        let _ = machine.next_step(policy);
+        machine.inject(Message::user("a steering note"));
+        feed_tool_result(&mut machine, "call_1", "echo");
+        assert!(matches!(
+            machine.next_step(policy),
+            MachineStep::CallLLM { turn: 1 }
+        ));
+        assert_eq!(machine.turn_starts(), &[Some(1), Some(4)]);
+        // The run is interrupted with turn 1's call unanswered.
+        machine.model_response(tool_response("echo", &["echo"], 0), 0);
+
+        let dropped = machine.salvage_pending();
+        assert_eq!(dropped.len(), 1, "only the unanswered call is dropped");
+        assert_eq!(machine.history().len(), 4);
+        assert_eq!(
+            machine.turn_starts(),
+            &[Some(1), Some(4)],
+            "a start at the committed length is the cut itself: the history is exactly what turn 1 was requested on"
+        );
+    }
+
+    #[test]
+    fn a_salvage_evicts_a_start_that_addressed_the_dropped_tail() {
+        let policy = test_policy(5);
+        let mut machine = LoopMachine::from_history(Vec::new());
+        // A driver that staged an unanswered call before asking for a turn.
+        machine.inject(Message::new(
+            Role::Assistant,
+            vec![MessagePart::tool_call(
+                "call_x",
+                "echo",
+                serde_json::json!({}),
+            )],
+        ));
+        assert!(matches!(
+            machine.next_step(policy),
+            MachineStep::CallLLM { turn: 0 }
+        ));
+        assert_eq!(
+            machine.turn_starts(),
+            &[Some(1)],
+            "turn 0 is requested behind the staged call"
+        );
+        machine.model_response(text_response("done", 0, 0), 0);
+
+        let dropped = machine.salvage_pending();
+        assert_eq!(
+            dropped.len(),
+            2,
+            "the open call takes everything after it with it"
+        );
+        assert!(machine.history().is_empty());
+        assert_eq!(
+            machine.turn_starts(),
+            &[None],
+            "the start addressed a message the salvage dropped"
+        );
+        assert_eq!(machine.history_len_at_turn(0), None);
+    }
+
+    #[test]
+    fn a_discard_evicts_the_starts_that_addressed_the_discarded_buffer() {
+        let policy = test_policy(5);
+        let mut machine = LoopMachine::from_history(Vec::new());
+        machine.accept_input("work");
+        let _ = machine.next_step(policy);
+        assert_eq!(machine.turn_starts(), &[Some(1)]);
+
+        machine.discard_pending();
+        assert_eq!(
+            machine.turn_starts(),
+            &[None],
+            "the start addressed a buffer that is gone"
+        );
+        assert_eq!(machine.history_len_at_turn(0), None);
+    }
+
+    #[test]
+    fn old_snapshots_without_turn_starts_deserialize() {
+        let mut machine = LoopMachine::from_history(Vec::new());
+        let fresh = serde_json::to_value(&machine).expect("serialize");
+        assert!(
+            fresh
+                .as_object()
+                .expect("machine serializes as a JSON object")
+                .get("turn_starts")
+                .is_none(),
+            "a machine that has recorded nothing serializes without the field"
+        );
+        machine.accept_input("work");
+        let _ = machine.next_step(test_policy(5));
+
+        let snapshot = serde_json::to_value(&machine).expect("serialize");
+        let again: LoopMachine = serde_json::from_value(snapshot.clone()).expect("deserialize");
+        assert_eq!(
+            again.turn_starts(),
+            &[Some(1)],
+            "a recorded start rides the snapshot"
+        );
+
+        let mut pre_field = snapshot;
+        pre_field
+            .as_object_mut()
+            .expect("machine serializes as a JSON object")
+            .remove("turn_starts");
+        let restored: LoopMachine = serde_json::from_value(pre_field)
+            .expect("a snapshot written before the field existed deserializes");
+        assert!(
+            restored.turn_starts().is_empty(),
+            "with no recorded start — the pre-field semantic"
+        );
+        assert_eq!(restored.history_len_at_turn(0), None);
+    }
+
+    #[test]
     fn machine_api_has_no_async_no_tokio_no_apiclient() {
         let mut machine = LoopMachine::from_history(vec![Message::user("hello")]);
         assert!(matches!(
@@ -2090,6 +2601,33 @@ mod tests {
             machine.history().len(),
             1,
             "an refused rewind touches nothing"
+        );
+    }
+
+    #[test]
+    fn rewind_to_refuses_a_parked_machine() {
+        let mut machine = small_machine();
+        machine.accept_input("go");
+        assert!(matches!(
+            machine.next_step(test_policy(3)),
+            MachineStep::CallLLM { .. }
+        ));
+        assert!(machine.park(), "a machine between steps parks");
+        let error = machine
+            .rewind_to(0)
+            .expect_err("a parked machine refuses the rewind");
+        assert!(
+            matches!(&error, LoopError::InvalidInput(_)),
+            "refused by name: {error}"
+        );
+        assert_eq!(
+            machine.history().len(),
+            1,
+            "the refused rewind touches nothing"
+        );
+        assert!(
+            machine.is_paused(),
+            "and leaves the park exactly where it was"
         );
     }
 

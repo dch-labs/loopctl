@@ -4248,7 +4248,9 @@ impl<C: ApiClient> crate::engine::core::Loop for BareLoop<C> {
     /// `conversation_cannot_fit` predicate). Once retention has settled
     /// the history, the run's [`history_end`](Run::history_end) records
     /// its length: where the run left the conversation and where the next
-    /// run starts.
+    /// run starts. It is recorded before the run's memory consolidation
+    /// is awaited, so a run dropped during that consolidation still
+    /// carries its end.
     fn finalize<'a>(
         &'a mut self,
         error: Option<&'a LoopError>,
@@ -4265,11 +4267,6 @@ impl<C: ApiClient> crate::engine::core::Loop for BareLoop<C> {
 
             if error.is_none() {
                 self.machine.commit_pending();
-                if let Some(memory) = self.managers.memory()
-                    && let Err(e) = memory.consolidate().await
-                {
-                    tracing::warn!(error = %e, "memory consolidate failed");
-                }
             } else if error.is_some_and(conversation_cannot_fit) {
                 self.machine.discard_pending();
             } else {
@@ -4283,6 +4280,12 @@ impl<C: ApiClient> crate::engine::core::Loop for BareLoop<C> {
             }
             if let Some(run) = self.session.current_run_mut() {
                 run.history_end = Some(self.machine.history().len());
+            }
+            if error.is_none()
+                && let Some(memory) = self.managers.memory()
+                && let Err(e) = memory.consolidate().await
+            {
+                tracing::warn!(error = %e, "memory consolidate failed");
             }
 
             self.managers.detection().consume_pending_loop_stop();

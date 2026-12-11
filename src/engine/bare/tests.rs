@@ -24164,6 +24164,104 @@ async fn test_history_end_is_recorded_for_a_cancelled_run_and_a_resumed_loop_s_f
     );
 }
 
+/// A memory whose consolidation never answers, so a clean run stalls in
+/// its finalization.
+#[cfg(feature = "testing")]
+struct StallingConsolidation {
+    /// Set once the consolidation is entered, so the test knows when to
+    /// let go of the run.
+    entered: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "testing")]
+impl crate::memory::LoopMemory for StallingConsolidation {
+    fn store(
+        &self,
+        _entry: crate::memory::MemoryEntry,
+    ) -> Pin<Box<dyn Future<Output = Result<(), LoopError>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn retrieve<'a>(
+        &'a self,
+        _query: &'a str,
+        _limit: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<crate::memory::MemoryEntry>, LoopError>> + Send + 'a>>
+    {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn consolidate(
+        &self,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<crate::memory::ConsolidationStats, LoopError>> + Send + '_>,
+    > {
+        Box::pin(async {
+            self.entered.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+            Ok(crate::memory::ConsolidationStats::default())
+        })
+    }
+
+    fn len(&self) -> usize {
+        0
+    }
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_history_end_is_recorded_before_the_run_s_consolidation_awaits() {
+    use crate::testing::MockApiClient;
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let client = MockApiClient::new("test-model").with_text_response("done");
+    let mut agent = BareLoop::new_with_managers(
+        Arc::new(client),
+        ToolRegistry::new(),
+        make_config(),
+        LoopManagers::new().with_memory(Arc::new(StallingConsolidation {
+            entered: Arc::clone(&entered),
+        })),
+    );
+    let run_config = RunConfig::default();
+    let mut run = Box::pin(agent.run("work", &run_config));
+    let consolidating = async {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !entered.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "the run never reached its consolidation"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = consolidating => {}
+        outcome = &mut run => panic!(
+            "the run came back instead of stalling in its consolidation: {outcome:?}"
+        ),
+    }
+
+    // The host lets go of the run while it is consolidating.
+    drop(run);
+    let run = agent.session.current_run().expect("the run record exists");
+    assert!(
+        run.end.is_some(),
+        "the run had ended before the consolidation"
+    );
+    assert_eq!(
+        run.history_end,
+        Some(2),
+        "the end is on record before the consolidation is awaited: the prompt and the answer, committed"
+    );
+    assert_eq!(
+        agent.machine.history().len(),
+        2,
+        "the clean run's buffer was committed first, as for every clean run"
+    );
+}
+
 #[cfg(feature = "testing")]
 #[tokio::test]
 async fn test_history_end_names_where_a_run_ended_even_after_a_rewind() {

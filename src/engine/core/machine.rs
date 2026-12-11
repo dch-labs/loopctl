@@ -1562,6 +1562,15 @@ impl LoopMachine {
     /// reclamation pass the boundary survives while the content under it
     /// has been cleared to a marker.
     ///
+    /// Applying the target is two steps for a caller driving the machine
+    /// directly. Settle the pending buffer first — commit, salvage, or
+    /// discard it — because a start counts the pending messages of its
+    /// moment while [`rewind_to`](Self::rewind_to) truncates the committed
+    /// history alone; then rewind. A salvage can evict the boundary, so
+    /// read the target again once the buffer is settled rather than
+    /// before. The engine's driver settles the buffer while finalizing a
+    /// run, so on a loop at rest the target applies as it stands.
+    ///
     /// `None` is answered for a turn the current run never requested, and
     /// for one whose address a rewind, a salvage, or a compaction evicted:
     /// a length that no longer names where that conversation began is
@@ -1585,11 +1594,17 @@ impl LoopMachine {
     /// assert_eq!(machine.history_len_at_turn(0), Some(3), "two committed messages and this run's prompt");
     /// assert_eq!(machine.history_len_at_turn(1), None, "no second turn was requested");
     ///
+    /// // The turn is answered and the run ends with its messages still pending.
+    /// machine.inject(Message::assistant("a draft answer"));
     /// machine.cancel();
     /// let _ = machine.next_step(policy);
-    /// // A rewind past a turn's start evicts it: the length no longer names where that conversation begins.
-    /// let _ = machine.rewind_to(0).expect("the machine rests");
-    /// assert_eq!(machine.history_len_at_turn(0), None);
+    /// // A caller driving the machine directly settles the buffer before
+    /// // rewinding, and reads the boundary again once it is settled.
+    /// machine.salvage_pending();
+    /// let start = machine.history_len_at_turn(0).expect("settling kept turn 0's boundary");
+    /// assert_eq!(start, 3);
+    /// assert_eq!(machine.rewind_to(start).expect("the machine rests"), 1);
+    /// assert_eq!(machine.full_history().len(), start, "the conversation stands where turn 0 was requested");
     /// ```
     #[must_use]
     pub fn history_len_at_turn(&self, turn: usize) -> Option<usize> {

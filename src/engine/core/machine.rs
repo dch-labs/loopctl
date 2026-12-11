@@ -870,8 +870,11 @@ impl LoopMachine {
     /// the batch is committed the same way instead: each result lands under
     /// the call it answers and joins the ones already committed in one user
     /// message in call order, and a message that answers no call still owed
-    /// is appended as given. Either way the machine returns to
-    /// [`Start`](MachineState::Start). Has no effect once the machine is
+    /// is appended as given. Either way the phase is over and the machine
+    /// stands on [`Start`](MachineState::Start) — a parked one stays parked,
+    /// holding `Start` in place of the tool step, and answers
+    /// [`Paused`](MachineOutcome::Paused) to [`next_step`](Self::next_step)
+    /// until a driver un-parks it. Has no effect once the machine is
     /// terminal.
     ///
     /// # Examples
@@ -993,11 +996,14 @@ impl LoopMachine {
     /// [`tool_result`](Self::tool_result), carrying the parts that stayed with
     /// its result — in the order of the calls they answer, however the results
     /// arrived. The iterator is empty once the phase completes, because its
-    /// results have then moved into the pending buffer; empty on a machine
-    /// that is not in a tool phase or whose snapshot predates any committed
-    /// result; and empty on a machine whose run ended with the phase in
-    /// flight, since the salvage or discard that drops the phase's request
-    /// drops its results with it.
+    /// results have then moved into the pending buffer, and on a machine that
+    /// is not in a tool phase or whose snapshot predates any committed
+    /// result. Ending a run empties it only when the cleanup drops the
+    /// phase's request: a [`salvage_pending`](Self::salvage_pending) or
+    /// [`discard_pending`](Self::discard_pending) that removes that message
+    /// drops the results with it. A salvage that keeps the request — one
+    /// already in the committed history — leaves the results in place for
+    /// the settle still owed.
     ///
     /// # Examples
     ///
@@ -1507,10 +1513,10 @@ impl LoopMachine {
     /// ```
     pub fn salvage_pending(&mut self) -> Vec<Message> {
         let keep = Self::last_coherent_len(&self.pending);
+        self.drop_results_of_an_abandoned_phase(keep);
         let dropped = self.pending.split_off(keep);
         self.history.append(&mut self.pending);
         self.evict_turn_starts_past(self.history.len());
-        self.drop_results_of_an_abandoned_phase(&dropped);
         dropped
     }
 
@@ -1810,40 +1816,67 @@ impl LoopMachine {
     /// the results [`tool_result`](Self::tool_result) committed for it the
     /// same way a salvage's dropped tail does.
     pub fn discard_pending(&mut self) {
-        let discarded = std::mem::take(&mut self.pending);
-        self.drop_results_of_an_abandoned_phase(&discarded);
+        self.drop_results_of_an_abandoned_phase(0);
+        self.pending.clear();
         self.evict_turn_starts_past(self.history.len());
     }
 
-    /// Drop the results committed for a tool phase whose request just left
-    /// the pending buffer.
+    /// Drop the results committed for a tool phase whose request is about to
+    /// leave the pending buffer.
     ///
-    /// `removed` are the messages that left it — a salvage's dropped tail or
-    /// a discarded buffer. When one of them is the assistant request that
-    /// opened the current tool phase, the phase went with it: its results
-    /// could reach the history only beside that request, so they are cleared
-    /// rather than left for [`committed_tool_results`](Self::committed_tool_results)
-    /// to report and a snapshot to carry. The phase's calls stay listed as
-    /// they were; the next run's [`accept_input`](Self::accept_input) clears
-    /// them.
-    fn drop_results_of_an_abandoned_phase(&mut self, removed: &[Message]) {
-        if self.holds_phase_request(removed) {
+    /// `from` is where the removal starts — a salvage's coherent cut, or zero
+    /// for a discard — and is read while the buffer is still whole. When the
+    /// message that opened the current tool phase sits at or past it, the
+    /// phase goes with the buffer: its results could reach the history only
+    /// beside that request, so they are cleared rather than left for
+    /// [`committed_tool_results`](Self::committed_tool_results) to report and
+    /// a snapshot to carry. The phase's calls stay listed as they were; the
+    /// next run's [`accept_input`](Self::accept_input) clears them.
+    fn drop_results_of_an_abandoned_phase(&mut self, from: usize) {
+        if self
+            .phase_request_position()
+            .is_some_and(|position| position >= from)
+        {
             self.committed_results.clear();
         }
     }
 
-    /// Whether `messages` carry the request that opened the tool phase.
+    /// Where in the pending buffer the message that opened the tool phase
+    /// sits.
     ///
-    /// The assistant message is recognized by the calls it makes: one that
-    /// names a call the phase still lists is that request or a replay of it.
-    fn holds_phase_request(&self, messages: &[Message]) -> bool {
-        messages.iter().any(|message| {
-            message.tool_call_parts().into_iter().any(|(id, ..)| {
-                self.pending_tools
-                    .iter()
-                    .any(|pending| pending.call.id == id)
-            })
-        })
+    /// `None` while no phase is open, and once the request has left the
+    /// buffer for the committed history — as on a machine restored in the
+    /// middle of its phase. The request is known as a whole message rather
+    /// than by one of its call ids: the first message whose tool calls are
+    /// exactly the phase's calls, id, name, and input in order. A message
+    /// injected beside it that merely repeats a call id is therefore no
+    /// request, and the real request precedes any copy of it, since nothing
+    /// can repeat the model's calls before the model made them.
+    fn phase_request_position(&self) -> Option<usize> {
+        if self.pending_tools.is_empty() {
+            return None;
+        }
+        self.pending
+            .iter()
+            .position(|message| Self::carries_exactly(message, &self.pending_tools))
+    }
+
+    /// Whether the tool calls of `message` are exactly `calls`, in order.
+    ///
+    /// Id, name, and input are compared, so the message the phase was opened
+    /// by matches and a message carrying only some of the same calls does
+    /// not.
+    fn carries_exactly(message: &Message, calls: &[PendingToolCall]) -> bool {
+        let parts = message.tool_call_parts();
+        parts.len() == calls.len()
+            && parts
+                .into_iter()
+                .zip(calls)
+                .all(|((id, tool, input), pending)| {
+                    id == pending.call.id
+                        && tool == pending.call.tool
+                        && *input == pending.call.input
+                })
     }
 
     /// The current state of the step protocol.
@@ -2735,6 +2768,116 @@ mod tests {
             machine.committed_tool_results().count(),
             1,
             "the request is history, so the phase still has a result to settle"
+        );
+    }
+
+    #[test]
+    fn an_injected_call_reusing_a_phase_call_id_names_no_request() {
+        let injected = || {
+            Message::new(
+                Role::Assistant,
+                vec![MessagePart::tool_call(
+                    "call-2",
+                    "echo",
+                    Value::Object(serde_json::Map::new()),
+                )],
+            )
+        };
+        let mut machine = open_phase(&["call-1", "call-2"]);
+        machine.tool_result(result_message("call-1", "first"));
+        machine.commit_pending();
+        machine.inject(injected());
+
+        let dropped = machine.salvage_pending();
+
+        assert_eq!(dropped.len(), 1, "the injected call is the incoherent tail");
+        assert_eq!(
+            machine.committed_tool_results().count(),
+            1,
+            "a call id the phase lists does not make an injected message the request, which is history"
+        );
+
+        let mut machine = open_phase(&["call-1", "call-2"]);
+        machine.tool_result(result_message("call-1", "first"));
+        machine.commit_pending();
+        machine.inject(injected());
+
+        machine.discard_pending();
+
+        assert_eq!(
+            machine.committed_tool_results().count(),
+            1,
+            "nor does a discarded buffer holding only that injected call"
+        );
+    }
+
+    #[test]
+    fn a_copy_injected_after_the_request_does_not_hide_it() {
+        let mut machine = open_phase(&["call-1", "call-2"]);
+        machine.tool_result(result_message("call-1", "first"));
+        machine.inject(Message::new(
+            Role::Assistant,
+            vec![
+                MessagePart::tool_call("call-1", "echo", Value::Object(serde_json::Map::new())),
+                MessagePart::tool_call("call-2", "echo", Value::Object(serde_json::Map::new())),
+            ],
+        ));
+
+        let dropped = machine.salvage_pending();
+
+        assert_eq!(
+            dropped.len(),
+            2,
+            "the request and the copy are the dropped tail"
+        );
+        assert_eq!(
+            machine.committed_tool_results().count(),
+            0,
+            "the request left the buffer, copy or no copy"
+        );
+    }
+
+    #[test]
+    fn a_batch_settle_leaves_a_parked_machine_parked_on_start() {
+        let policy = test_policy(5);
+        let mut machine = open_phase(&["call-1", "call-2"]);
+        assert!(machine.park(), "the machine parks on its tool step");
+
+        machine.tool_results(vec![
+            result_message("call-1", "first"),
+            result_message("call-2", "second"),
+        ]);
+
+        assert!(
+            matches!(
+                machine.state(),
+                MachineState::Paused { prior } if matches!(*prior, MachineState::Start)
+            ),
+            "the park outlives the batch, now holding the step after it: {:?}",
+            machine.state()
+        );
+        assert!(
+            matches!(
+                machine.next_step(policy),
+                MachineStep::Done(MachineOutcome::Paused { .. })
+            ),
+            "a parked machine answers Paused, whatever step it holds"
+        );
+        let landed: Vec<String> = machine
+            .pending()
+            .iter()
+            .skip(2)
+            .flat_map(result_ids)
+            .collect();
+        assert_eq!(
+            landed,
+            ["call-1", "call-2"],
+            "and the batch is appended as given, all the same"
+        );
+        assert!(machine.unpark(), "a driver un-parks it");
+        assert!(
+            matches!(machine.next_step(policy), MachineStep::CallLLM { turn: 1 }),
+            "only then is the next model step requested"
         );
     }
 

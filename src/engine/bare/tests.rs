@@ -23406,14 +23406,112 @@ async fn test_a_failed_settle_keeps_the_results_committed_before_the_failure() {
 
 #[cfg(feature = "testing")]
 #[tokio::test]
+async fn test_a_live_run_cut_mid_tool_phase_leaves_no_committed_results_behind() {
+    let client = MockClient::new("test-model");
+    let tool_events = vec![
+        StreamEvent::MessageStart(MessageStart {
+            message: MessageMetadata {
+                id: "msg_cut".into(),
+                role: "assistant".into(),
+                model: "test-model".into(),
+            },
+        }),
+        StreamEvent::PartStart(PartStart {
+            index: 0,
+            part: Some(MessagePart::tool_call(
+                "t1",
+                "echo",
+                json!({"message": "first"}),
+            )),
+        }),
+        StreamEvent::PartStop { index: None },
+        StreamEvent::PartStart(PartStart {
+            index: 1,
+            part: Some(MessagePart::tool_call(
+                "t2",
+                "echo",
+                json!({"message": "second"}),
+            )),
+        }),
+        StreamEvent::PartStop { index: None },
+        StreamEvent::MessageDelta(MessageDelta {
+            delta: MessageDeltaPayload {
+                stop_reason: Some("tool_call".to_string()),
+            },
+            usage: Some(Usage::new(50, 20)),
+        }),
+        StreamEvent::MessageStop,
+    ];
+    crate::error::recover_guard(client.responses.lock()).push(tool_events);
+    let watcher = Arc::new(CancellingObserver {
+        cancel: OnceLock::new(),
+    });
+    let registry = ToolRegistry::new();
+    registry.register(EchoTool);
+    let mut agent = BareLoop::new_with_managers(
+        Arc::new(client),
+        registry,
+        make_config(),
+        LoopManagers::new().with_observer(Arc::clone(&watcher) as _),
+    );
+    assert!(
+        watcher.cancel.set(agent.cancel_signal()).is_ok(),
+        "the watcher is armed with the loop's signal: the first call's completion asks for the cut"
+    );
+
+    let error = agent
+        .run("echo twice", &RunConfig::default())
+        .await
+        .expect_err("the cancellation lands between the two calls");
+
+    assert!(matches!(error, LoopError::Cancelled), "{error:?}");
+    let machine = agent.machine();
+    assert_eq!(
+        machine.committed_tool_results().count(),
+        0,
+        "the first call's result went with the request the salvage dropped"
+    );
+    assert_eq!(
+        machine.history().len(),
+        1,
+        "the prompt alone survives the cut: {:?}",
+        machine.history()
+    );
+    let snapshot = serde_json::to_value(machine).expect("the finished machine serializes");
+    assert!(
+        snapshot.get("committed_results").is_none(),
+        "and its snapshot carries none: {snapshot}"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
 async fn test_a_failed_parallel_settle_keeps_the_completed_wave_s_results() {
     use crate::config::{ParallelDispatchConfig, ParallelMode};
-    use crate::testing::MockTool;
+    use crate::testing::{MockApiClient, MockTool};
 
-    let checkpoint = checkpoint_owing_calls(&[("call-1", "fast"), ("call-2", "slow")], &[]);
-    let mut resumed = resumed_over(checkpoint, Vec::new());
+    // The pending call is dispatched first. A sequential dispatch would
+    // then never reach the fast call, nothing would ask for the
+    // cancellation, and the slow call's own delay would end the run: the
+    // assertions below fail there, the test does not hang.
+    let checkpoint = checkpoint_owing_calls(&[("call-1", "slow"), ("call-2", "fast")], &[]);
+    let watcher = Arc::new(CancellingObserver {
+        cancel: OnceLock::new(),
+    });
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(MockApiClient::new("test-model")),
+        ToolRegistry::new(),
+        LoopManagers::new().with_observer(Arc::clone(&watcher) as _),
+    )
+    .expect("resumes");
+    assert!(
+        watcher.cancel.set(resumed.cancel_signal()).is_ok(),
+        "the watcher is armed with the loop's signal"
+    );
     resumed.tool_registry().register(
-        MockTool::new("fast", "completes immediately")
+        MockTool::new("fast", "completes at once, which asks for the cancellation")
             .with_concurrency_safe(true)
             .with_result("done"),
     );
@@ -23422,11 +23520,6 @@ async fn test_a_failed_parallel_settle_keeps_the_completed_wave_s_results() {
             .with_concurrency_safe(true)
             .with_delay(Duration::from_secs(10)),
     );
-    let signal = resumed.cancel_signal();
-    let canceller = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        signal.cancel();
-    });
     let run_config = RunConfig {
         parallel_tool_dispatch: ParallelDispatchConfig {
             mode: ParallelMode::Parallel,
@@ -23439,21 +23532,20 @@ async fn test_a_failed_parallel_settle_keeps_the_completed_wave_s_results() {
         .run("continue", &run_config)
         .await
         .expect_err("the cancelled wave ends the settle");
-    canceller.await.expect("the canceller task joins");
     assert!(matches!(error, LoopError::Cancelled), "{error:?}");
     let history = resumed.machine.history();
     let seen = result_texts(&history[2]);
     assert_eq!(seen.len(), 2, "every call is answered: {history:?}");
-    assert_eq!(
-        seen[0],
-        ("call-1".to_string(), "done".to_string()),
-        "the sibling that completed keeps its result, committed with its wave"
-    );
-    assert_eq!(seen[1].0, "call-2");
+    assert_eq!(seen[0].0, "call-1");
     assert!(
-        seen[1].1.contains("interrupted"),
-        "and the cancelled call is answered as interrupted: {}",
-        seen[1].1
+        seen[0].1.contains("interrupted"),
+        "the cancelled call is answered as interrupted: {}",
+        seen[0].1
+    );
+    assert_eq!(
+        seen[1],
+        ("call-2".to_string(), "done".to_string()),
+        "the sibling that completed keeps its result, committed with its wave"
     );
 }
 

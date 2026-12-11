@@ -45,9 +45,9 @@ pub enum MachineStep {
     ///
     /// Each [`PendingToolCall`] may carry a [`preresolved_result`](PendingToolCall::preresolved_result):
     /// when set, the driver returns that content as the tool result *without*
-    /// dispatching (used for invalid-tool-call recovery). After dispatch, the
-    /// driver feeds the tool-result [`Message`]s back via
-    /// [`LoopMachine::tool_results`].
+    /// dispatching (used for invalid-tool-call recovery). As each result is
+    /// produced, the driver commits it through [`LoopMachine::tool_result`], or
+    /// feeds the whole set back through [`LoopMachine::tool_results`] at once.
     CallTools {
         /// The 0-indexed turn number whose tool calls are being dispatched.
         ///
@@ -57,10 +57,13 @@ pub enum MachineStep {
         /// same turn correlate.
         turn: usize,
 
-        /// The tool calls awaiting dispatch, with any preresolved results.
+        /// The calls still awaiting a result, with any preresolved results.
         ///
         /// Exactly the calls the model requested in the preceding
-        /// [`MachineStep::CallLLM`], in order. Entries whose
+        /// [`MachineStep::CallLLM`], in order, until a result is committed for
+        /// one of them; from then on only the calls without a result are
+        /// listed, which is what a machine restored in the middle of a tool
+        /// phase hands its driver. Entries whose
         /// [`preresolved_result`](PendingToolCall::preresolved_result) is set
         /// should be fed straight back rather than dispatched to a tool.
         calls: Vec<PendingToolCall>,
@@ -266,8 +269,11 @@ pub enum MachineState {
     /// Tool dispatch has been requested; awaiting the results.
     ///
     /// Entered when the machine emits [`MachineStep::CallTools`] and left when
-    /// the driver feeds the tool-result messages back via
-    /// [`LoopMachine::tool_results`].
+    /// every call of the phase has its result — committed one at a time through
+    /// [`LoopMachine::tool_result`] as the calls complete, or fed back together
+    /// through [`LoopMachine::tool_results`]. While some calls are answered and
+    /// others are not, the machine stands on this step with only the unanswered
+    /// calls listed, which is the state a snapshot of it mid-phase carries.
     AwaitingTools {
         /// The 0-indexed turn number the tool calls belong to.
         ///
@@ -455,9 +461,24 @@ pub struct LoopMachine {
     /// Tool calls queued for the next [`MachineStep::CallTools`].
     ///
     /// The classified calls (valid vs. unknown tool name) the most recent model
-    /// response requested, awaiting dispatch. Emitted as a `CallTools` step on
-    /// the next [`Self::next_step`].
+    /// response requested. The list is the tool phase's whole: a call stays in
+    /// it, answered or not, until the phase completes, while the `CallTools`
+    /// step the next [`Self::next_step`] emits lists only the calls whose
+    /// result has not been committed yet.
     pending_tools: Vec<PendingToolCall>,
+
+    /// The calls of the current tool phase that have their result, by position.
+    ///
+    /// One slot per entry of `pending_tools` once the phase opens: `Some` holds
+    /// the message committed for the call at that position through
+    /// [`tool_result`](Self::tool_result), `None` a call still owed. When no
+    /// slot is empty the phase completes: the slots' parts move into the
+    /// pending buffer as one message in call order, and the record is cleared.
+    /// Empty on a snapshot written before the field existed, which leaves
+    /// every call of the phase owed, the way a restored machine always
+    /// re-issued them.
+    #[serde(default, skip_serializing_if = "no_committed_results")]
+    committed_results: Vec<Option<Message>>,
 
     /// Whether a deferred compaction already served this turn.
     ///
@@ -512,6 +533,7 @@ impl LoopMachine {
             context_tokens: 0,
             cancelled: false,
             pending_tools: Vec::new(),
+            committed_results: Vec::new(),
             deferred_compaction: false,
             turn_starts: Vec::new(),
         }
@@ -521,8 +543,8 @@ impl LoopMachine {
     ///
     /// Pushes the user's input message onto the history, then resets the
     /// per-run state (turn counter and the turn starts it indexes,
-    /// context tokens, cancellation flag, pending tools, state machine
-    /// position) so the machine is ready for
+    /// context tokens, cancellation flag, pending tools and the results
+    /// committed for them, state machine position) so the machine is ready for
     /// a fresh `CallLLM` → tool → ... → `Done` cycle. The conversation
     /// history from previous runs is kept whole, reasoning included:
     /// the request prefix stays byte-stable across runs so
@@ -539,6 +561,7 @@ impl LoopMachine {
         self.context_tokens = 0;
         self.cancelled = false;
         self.pending_tools.clear();
+        self.committed_results.clear();
         self.deferred_compaction = false;
         self.turn_starts.clear();
     }
@@ -661,7 +684,7 @@ impl LoopMachine {
                 self.request_model(turn, policy)
             }
             MachineState::AwaitingTools { turn, .. } => {
-                let calls = self.pending_tools.clone();
+                let calls = self.unanswered_calls();
                 MachineStep::CallTools { turn, calls }
             }
             MachineState::AwaitingCompaction { reason } => MachineStep::Compact { reason },
@@ -751,9 +774,9 @@ impl LoopMachine {
     /// The driver calls this after servicing a [`MachineStep::CallLLM`], passing
     /// the model's response. If the response carried no tool calls the run is
     /// complete and the machine becomes terminal with [`MachineOutcome::Completed`];
-    /// otherwise the calls are classified (valid vs. unknown tool name) and the
-    /// next [`Self::next_step`] will request their dispatch via
-    /// [`MachineStep::CallTools`].
+    /// otherwise the calls are classified (valid vs. unknown tool name), a
+    /// result slot is opened for each, and the next [`Self::next_step`] will
+    /// request their dispatch via [`MachineStep::CallTools`].
     ///
     /// Prior reasoning stays in the buffers: the request prefix stays
     /// byte-stable across turns so provider-side prefix caching keeps
@@ -794,6 +817,7 @@ impl LoopMachine {
             .into_iter()
             .map(|call| Self::classify(call, &response.available_tools))
             .collect();
+        self.committed_results = vec![None; self.pending_tools.len()];
         self.state = MachineState::AwaitingTools { turn: turn_number };
     }
 
@@ -831,22 +855,277 @@ impl LoopMachine {
         }
     }
 
-    /// Feed tool-result messages back into the machine.
+    /// Feed a batch of tool-result messages back and end the tool phase.
     ///
-    /// Each provided [`Message`] is appended to the history, and the pending
-    /// tool calls are consumed — this is the one feed that clears them, so a
-    /// [`next_step`](Self::next_step) re-poll before it returns the same calls
-    /// again, while the step after it advances. After the results are
-    /// recorded, the next [`Self::next_step`] requests another
-    /// [`MachineStep::CallLLM`] (subject to the max-turn budget and compaction
-    /// trigger). Has no effect once the machine is terminal.
+    /// Each message is committed in turn through [`tool_result`](Self::tool_result),
+    /// so a result lands under the call it answers and a message that answers
+    /// none is appended to the pending buffer as given. The batch then ends
+    /// the phase however complete it is: the committed results reach the
+    /// pending buffer as one user message in call order, a call the batch left
+    /// unanswered is dropped rather than carried, and the machine returns to
+    /// [`Start`](MachineState::Start). That is the contract the batch feed has
+    /// always kept, and the one for a driver that holds every result of a
+    /// phase at once; a driver that receives results one at a time commits
+    /// each through [`tool_result`](Self::tool_result) instead, and the phase
+    /// completes on the last. Has no effect once the machine is terminal.
     pub fn tool_results(&mut self, messages: Vec<Message>) {
         if self.is_terminal() {
             return;
         }
-        self.pending.extend(messages);
+        for message in messages {
+            self.tool_result(message);
+        }
+        self.finish_tool_phase();
+    }
+
+    /// Commit one tool-result message as its call completes.
+    ///
+    /// Each tool-result part of `message` is committed under the first call of
+    /// the current tool phase, in call order, that carries the part's call id
+    /// and has no result yet; a part that is not a tool result, or that
+    /// answers no pending call, stays with the first result of the same
+    /// message. A message none of whose results answers a pending call is
+    /// appended to the pending buffer as given and changes nothing else. When
+    /// the commit answers the phase's last call, the phase completes: every
+    /// committed result reaches the pending buffer as one user message whose
+    /// parts follow the order of the calls they answer, the calls are
+    /// cleared, and the machine returns to [`Start`](MachineState::Start). A
+    /// driver that dispatches calls one at a time commits each result here as
+    /// it completes, so a machine serialized mid-phase lists only the calls
+    /// still owed when [`next_step`](Self::next_step) is asked for them again.
+    /// A parked machine stays parked through all of it: one parked on its
+    /// tool step is parked on [`Start`](MachineState::Start) once the phase
+    /// completes, until it is resumed. Has no effect once the machine is
+    /// terminal.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use loopctl::engine::core::{LoopMachine, MachinePolicy, MachineStep, ModelResponse};
+    /// # use loopctl::message::{Message, MessagePart, Role, ToolContent};
+    /// # fn two_calls() -> ModelResponse { unimplemented!() }
+    /// let policy = MachinePolicy { max_turns: 5, context_window: 0, compact_threshold: 0, auto_compact: false };
+    /// let mut machine = LoopMachine::from_history(Vec::new());
+    /// machine.accept_input("read both files");
+    /// let _ = machine.next_step(policy);
+    /// machine.model_response(two_calls(), 0);
+    ///
+    /// machine.tool_result(Message::new(
+    ///     Role::User,
+    ///     vec![MessagePart::tool_result("call-1", "read", ToolContent::Text("first".to_string()), false)],
+    /// ));
+    /// assert_eq!(machine.committed_tool_results().count(), 1, "one call is answered");
+    /// assert!(
+    ///     matches!(machine.next_step(policy), MachineStep::CallTools { calls, .. } if calls.len() == 1),
+    ///     "only the second call is still owed"
+    /// );
+    /// ```
+    pub fn tool_result(&mut self, message: Message) {
+        if self.is_terminal() {
+            return;
+        }
+        if self.commit_tool_result(&message) {
+            if self.owed_call_count() == 0 {
+                self.finish_tool_phase();
+            }
+            return;
+        }
+        self.pending.push(message);
+    }
+
+    /// The results committed so far in the current tool phase, in call order.
+    ///
+    /// One message per answered call — the message fed through
+    /// [`tool_result`](Self::tool_result), carrying the parts that stayed with
+    /// its result — in the order of the calls they answer, however the results
+    /// arrived. The iterator is empty once the phase completes, because its
+    /// results have then moved into the pending buffer, and empty on a machine
+    /// that is not in a tool phase or whose snapshot predates any committed
+    /// result.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use loopctl::engine::core::{LoopMachine, MachinePolicy, ModelResponse};
+    /// # use loopctl::message::{Message, MessagePart, Role, ToolContent};
+    /// # fn two_calls() -> ModelResponse { unimplemented!() }
+    /// let policy = MachinePolicy { max_turns: 5, context_window: 0, compact_threshold: 0, auto_compact: false };
+    /// let mut machine = LoopMachine::from_history(Vec::new());
+    /// machine.accept_input("read both files");
+    /// let _ = machine.next_step(policy);
+    /// machine.model_response(two_calls(), 0);
+    ///
+    /// let result = |id: &str, text: &str| {
+    ///     Message::new(Role::User, vec![MessagePart::tool_result(id, "read", ToolContent::Text(text.to_string()), false)])
+    /// };
+    /// machine.tool_result(result("call-2", "second"));
+    /// machine.tool_result(result("call-1", "first"));
+    /// let answered: Vec<&str> = machine
+    ///     .committed_tool_results()
+    ///     .filter_map(|message| match message.parts.first() {
+    ///         Some(MessagePart::ToolResult { call_id, .. }) => Some(call_id.as_str()),
+    ///         _ => None,
+    ///     })
+    ///     .collect();
+    /// assert_eq!(answered, ["call-1", "call-2"], "committed out of order, listed in call order");
+    /// ```
+    pub fn committed_tool_results(&self) -> impl Iterator<Item = &Message> {
+        self.committed_results.iter().flatten()
+    }
+
+    /// Place each tool result of `message` under the call it answers.
+    ///
+    /// Returns one position-and-parts pair per call the message answers, in
+    /// the order the message carries them, the parts being the result with
+    /// everything the message carried that answers no pending call beside
+    /// the first result of the message. `None`
+    /// when no result of the message answers a call that is still owed: the
+    /// caller appends such a message as given. A call is matched by id, the
+    /// first still-owed call carrying the result's id taking it, so a model
+    /// that repeated an id gets each of its calls answered in turn.
+    fn place_tool_result(&self, message: &Message) -> Option<Vec<(usize, Vec<MessagePart>)>> {
+        let mut answered = self.answered_positions();
+        let mut placed = Vec::new();
+        let mut carried = Vec::new();
+        for part in &message.parts {
+            let MessagePart::ToolResult { call_id, .. } = part else {
+                carried.push(part.clone());
+                continue;
+            };
+            let position = self
+                .pending_tools
+                .iter()
+                .enumerate()
+                .find(|(position, pending)| {
+                    pending.call.id == *call_id
+                        && !answered.get(*position).copied().unwrap_or_default()
+                })
+                .map(|(position, _)| position);
+            let Some(position) = position else {
+                carried.push(part.clone());
+                continue;
+            };
+            if let Some(slot) = answered.get_mut(position) {
+                *slot = true;
+            }
+            placed.push((position, vec![part.clone()]));
+        }
+        if let Some((_, first)) = placed.first_mut() {
+            let mut with_carried = carried;
+            with_carried.append(first);
+            *first = with_carried;
+        }
+        if placed.is_empty() {
+            return None;
+        }
+        Some(placed)
+    }
+
+    /// Whether each call of the tool phase has its result, by position.
+    ///
+    /// Read off the committed slots rather than kept beside them, so a
+    /// snapshot written before the slots existed — with none — reads as a
+    /// phase where nothing is answered. Placing a result consults this
+    /// picture to skip the calls a message has already answered within
+    /// itself, which is how a message carrying two results for one repeated
+    /// id answers two calls and not the same call twice.
+    fn answered_positions(&self) -> Vec<bool> {
+        self.pending_tools
+            .iter()
+            .enumerate()
+            .map(|(position, _)| {
+                self.committed_results
+                    .get(position)
+                    .is_some_and(Option::is_some)
+            })
+            .collect()
+    }
+
+    /// Commit `message` under the calls its results answer, placing each part.
+    ///
+    /// Returns `false` when nothing in the message answers a call that is
+    /// still owed and nothing was stored. The slot vector is aligned with the
+    /// phase's calls first, so a snapshot written before it existed — with no
+    /// slots — takes its first commits as if the phase had just opened.
+    fn commit_tool_result(&mut self, message: &Message) -> bool {
+        let Some(placed) = self.place_tool_result(message) else {
+            return false;
+        };
+        if self.committed_results.len() < self.pending_tools.len() {
+            self.committed_results
+                .resize(self.pending_tools.len(), None);
+        }
+        for (position, parts) in placed {
+            if let Some(slot) = self.committed_results.get_mut(position) {
+                *slot = Some(Message::new(message.role, parts));
+            }
+        }
+        true
+    }
+
+    /// How many calls of the tool phase are still owed a result.
+    ///
+    /// A call is owed when its position holds no committed slot; a position
+    /// past the end of the slot vector, as in a snapshot written before the
+    /// slots existed, counts as owed too. Zero means every call is answered
+    /// and the phase is ready to complete.
+    fn owed_call_count(&self) -> usize {
+        self.pending_tools
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| {
+                self.committed_results
+                    .get(*position)
+                    .is_none_or(Option::is_none)
+            })
+            .count()
+    }
+
+    /// The calls of the tool phase that are still owed a result.
+    ///
+    /// The `calls` of the `CallTools` step: each pending call whose position
+    /// holds no committed slot, in call order, with its preresolved result
+    /// when it has one. A machine restored mid-phase hands its driver this
+    /// list, and only these calls run.
+    fn unanswered_calls(&self) -> Vec<PendingToolCall> {
+        self.pending_tools
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| {
+                self.committed_results
+                    .get(*position)
+                    .is_none_or(Option::is_none)
+            })
+            .map(|(_, pending)| pending.clone())
+            .collect()
+    }
+
+    /// End the tool phase with whatever results were committed.
+    ///
+    /// The committed results reach the pending buffer as one user message
+    /// whose parts follow the order of the calls they answer — the shape every
+    /// provider takes — and the calls are cleared, answered or not. The
+    /// machine returns to [`Start`](MachineState::Start), a parked one to
+    /// being parked on [`Start`](MachineState::Start) instead of on the tool
+    /// step it was holding; the caller has already checked that it is not
+    /// terminal.
+    fn finish_tool_phase(&mut self) {
+        let parts = self
+            .committed_results
+            .iter()
+            .flatten()
+            .flat_map(|message| message.parts.iter().cloned())
+            .collect::<Vec<_>>();
+        if !parts.is_empty() {
+            self.pending.push(Message::new(Role::User, parts));
+        }
         self.pending_tools.clear();
-        self.state = MachineState::Start;
+        self.committed_results.clear();
+        if let MachineState::Paused { prior } = &mut self.state {
+            **prior = MachineState::Start;
+        } else {
+            self.state = MachineState::Start;
+        }
     }
 
     /// Inject an arbitrary message into the history.
@@ -1668,6 +1947,18 @@ impl LoopMachine {
     }
 }
 
+/// Whether a tool phase has committed no result, for serde's skip.
+///
+/// The predicate behind the `skip_serializing_if` of the `committed_results`
+/// field: a slot vector holding nothing but `None` is left out of the
+/// snapshot, so a phase that has taken no result serializes exactly as a
+/// snapshot written before the field did, and resumes with every call owed.
+/// The first commit puts a `Some` in a slot, and the field travels from then
+/// on.
+fn no_committed_results(slots: &[Option<Message>]) -> bool {
+    slots.iter().all(Option::is_none)
+}
+
 /// Whether a part is a reasoning trace.
 ///
 /// The strip's classification predicate: reasoning is content-scoped,
@@ -1731,6 +2022,450 @@ mod tests {
                 false,
             )],
         )]);
+    }
+
+    fn calls_response(ids: &[&str]) -> ModelResponse {
+        let parts = ids
+            .iter()
+            .map(|id| MessagePart::tool_call(*id, "echo", Value::Object(serde_json::Map::new())))
+            .collect();
+        ModelResponse {
+            message: Message::new(Role::Assistant, parts),
+            input_tokens: 10,
+            output_tokens: 10,
+            stop_reason: StopReason::ToolCall,
+            available_tools: vec!["echo".to_string()],
+        }
+    }
+
+    fn result_message(id: &str, text: &str) -> Message {
+        Message::new(
+            Role::User,
+            vec![MessagePart::tool_result(
+                id,
+                "echo",
+                ToolContent::Text(text.to_string()),
+                false,
+            )],
+        )
+    }
+
+    fn result_ids(message: &Message) -> Vec<String> {
+        message
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                MessagePart::ToolResult { call_id, .. } => Some(call_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn owed_ids(calls: &[PendingToolCall]) -> Vec<String> {
+        calls
+            .iter()
+            .map(|pending| pending.call.id.clone())
+            .collect()
+    }
+
+    fn open_phase(ids: &[&str]) -> LoopMachine {
+        let mut machine = LoopMachine::from_history(Vec::new());
+        machine.accept_input("work");
+        let _ = machine.next_step(test_policy(5));
+        machine.model_response(calls_response(ids), 0);
+        machine
+    }
+
+    #[test]
+    fn tool_result_commits_one_call_at_a_time() {
+        let mut machine = open_phase(&["call-1", "call-2", "call-3"]);
+        assert_eq!(
+            machine.committed_tool_results().count(),
+            0,
+            "the phase opens with every call owed"
+        );
+
+        machine.tool_result(result_message("call-1", "first"));
+        machine.tool_result(result_message("call-2", "second"));
+
+        assert_eq!(machine.committed_tool_results().count(), 2);
+        assert_eq!(
+            result_ids(machine.committed_tool_results().next().unwrap()),
+            ["call-1"],
+            "committed results are listed in call order"
+        );
+        assert!(
+            matches!(machine.state(), MachineState::AwaitingTools { turn: 0 }),
+            "the phase stays open while a call is owed: {:?}",
+            machine.state()
+        );
+        assert_eq!(
+            machine.pending().len(),
+            2,
+            "the prompt and the request alone: no result reaches the history before the phase completes"
+        );
+    }
+
+    #[test]
+    fn next_step_after_partial_results_lists_only_the_unanswered_calls() {
+        let policy = test_policy(5);
+        let mut machine = open_phase(&["call-1", "call-2", "call-3"]);
+        machine.tool_result(result_message("call-1", "first"));
+        machine.tool_result(result_message("call-2", "second"));
+
+        let MachineStep::CallTools { turn, calls } = machine.next_step(policy) else {
+            panic!("the phase is still open: {:?}", machine.state());
+        };
+        assert_eq!(turn, 0);
+        assert_eq!(owed_ids(&calls), ["call-3"], "exactly the unanswered call");
+        let MachineStep::CallTools { calls, .. } = machine.next_step(policy) else {
+            panic!("a re-poll is the same step");
+        };
+        assert_eq!(owed_ids(&calls), ["call-3"], "and a re-poll repeats it");
+    }
+
+    #[test]
+    fn the_phase_completes_when_the_last_call_is_answered() {
+        let policy = test_policy(5);
+        let mut machine = open_phase(&["call-1", "call-2", "call-3"]);
+        machine.tool_result(result_message("call-1", "first"));
+        machine.tool_result(result_message("call-2", "second"));
+        machine.tool_result(result_message("call-3", "third"));
+
+        assert!(matches!(machine.state(), MachineState::Start));
+        assert_eq!(
+            machine.committed_tool_results().count(),
+            0,
+            "the committed results have moved on"
+        );
+        let pending = machine.pending();
+        assert_eq!(
+            pending.len(),
+            3,
+            "the prompt, the request, and one message of results: {pending:?}"
+        );
+        assert_eq!(pending[2].role, Role::User);
+        assert_eq!(result_ids(&pending[2]), ["call-1", "call-2", "call-3"]);
+        assert!(matches!(
+            machine.next_step(policy),
+            MachineStep::CallLLM { turn: 1 }
+        ));
+    }
+
+    #[test]
+    fn results_reach_the_history_in_call_order_however_they_were_committed() {
+        let mut machine = open_phase(&["call-1", "call-2", "call-3"]);
+        machine.tool_result(result_message("call-3", "third"));
+        machine.tool_result(result_message("call-1", "first"));
+        assert_eq!(
+            machine.committed_tool_results().count(),
+            2,
+            "a later call's result commits just the same"
+        );
+        machine.tool_result(result_message("call-2", "second"));
+
+        let assembled = machine.pending().last().unwrap();
+        assert_eq!(result_ids(assembled), ["call-1", "call-2", "call-3"]);
+        let texts: Vec<String> = assembled
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                MessagePart::ToolResult {
+                    output: ToolContent::Text(text),
+                    ..
+                } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            ["first", "second", "third"],
+            "each result under its own call"
+        );
+    }
+
+    #[test]
+    fn a_result_lands_under_the_first_call_still_owed_that_carries_its_id() {
+        let policy = test_policy(5);
+        let mut machine = open_phase(&["call-1", "call-1"]);
+
+        machine.tool_result(result_message("call-1", "first"));
+        let MachineStep::CallTools { calls, .. } = machine.next_step(policy) else {
+            panic!("one of the repeated calls is still owed");
+        };
+        assert_eq!(owed_ids(&calls), ["call-1"]);
+
+        machine.tool_result(result_message("call-1", "second"));
+        let assembled = machine.pending().last().unwrap();
+        assert_eq!(result_ids(assembled), ["call-1", "call-1"]);
+    }
+
+    #[test]
+    fn a_message_answering_no_pending_call_is_appended_as_given() {
+        let mut machine = open_phase(&["call-1", "call-2"]);
+
+        machine.tool_result(result_message("call-9", "stray"));
+        assert_eq!(
+            machine.pending().last().unwrap().parts.len(),
+            1,
+            "appended as given"
+        );
+        assert_eq!(
+            machine.committed_tool_results().count(),
+            0,
+            "and commits nothing"
+        );
+
+        machine.tool_result(Message::user("a note"));
+        assert_eq!(
+            machine.pending().len(),
+            4,
+            "a non-result message is appended too"
+        );
+        assert!(
+            matches!(machine.state(), MachineState::AwaitingTools { turn: 0 }),
+            "both calls stay owed and the phase stays open"
+        );
+    }
+
+    #[test]
+    fn a_message_with_several_results_answers_each_of_their_calls() {
+        let policy = test_policy(5);
+        let mut machine = open_phase(&["call-1", "call-2", "call-3"]);
+        let note = Message::user("a note").parts.into_iter().next().unwrap();
+        machine.tool_result(Message::new(
+            Role::User,
+            vec![
+                note,
+                MessagePart::tool_result(
+                    "call-2",
+                    "echo",
+                    ToolContent::Text("second".to_string()),
+                    false,
+                ),
+                MessagePart::tool_result(
+                    "call-1",
+                    "echo",
+                    ToolContent::Text("first".to_string()),
+                    false,
+                ),
+            ],
+        ));
+
+        let listed: Vec<Vec<String>> = machine.committed_tool_results().map(result_ids).collect();
+        assert_eq!(
+            listed,
+            [vec!["call-1"], vec!["call-2"]],
+            "one committed message per answered call, in call order"
+        );
+        assert_eq!(
+            machine.committed_tool_results().next().unwrap().parts.len(),
+            1,
+            "the note stays with the first result of its message, not with the first call"
+        );
+        let MachineStep::CallTools { calls, .. } = machine.next_step(policy) else {
+            panic!("the third call is still owed");
+        };
+        assert_eq!(owed_ids(&calls), ["call-3"]);
+
+        machine.tool_result(result_message("call-3", "third"));
+        let assembled = machine.pending().last().unwrap();
+        assert_eq!(result_ids(assembled), ["call-1", "call-2", "call-3"]);
+        assert_eq!(
+            assembled.parts.len(),
+            4,
+            "three results and the note: {:?}",
+            assembled.parts
+        );
+    }
+
+    #[test]
+    fn tool_results_ends_the_phase_however_complete_it_is() {
+        let policy = test_policy(5);
+        let mut machine = open_phase(&["call-1", "call-2", "call-3"]);
+        machine.tool_results(vec![result_message("call-1", "first")]);
+        assert!(matches!(machine.state(), MachineState::Start));
+        assert_eq!(result_ids(machine.pending().last().unwrap()), ["call-1"]);
+        assert!(
+            matches!(machine.next_step(policy), MachineStep::CallLLM { turn: 1 }),
+            "the calls the batch left unanswered are dropped, not carried"
+        );
+
+        let mut machine = open_phase(&["call-1", "call-2"]);
+        machine.tool_results(vec![Message::user("r")]);
+        assert_eq!(
+            machine.pending().len(),
+            3,
+            "a batch with no result is appended as given"
+        );
+        assert!(matches!(machine.state(), MachineState::Start));
+        assert!(
+            matches!(machine.next_step(policy), MachineStep::CallLLM { turn: 1 }),
+            "and it still ends the phase, as the batch feed always did"
+        );
+
+        let mut machine = open_phase(&["call-1", "call-2"]);
+        let whole = Message::new(
+            Role::User,
+            vec![
+                MessagePart::tool_result(
+                    "call-1",
+                    "echo",
+                    ToolContent::Text("first".to_string()),
+                    false,
+                ),
+                MessagePart::tool_result(
+                    "call-2",
+                    "echo",
+                    ToolContent::Text("second".to_string()),
+                    false,
+                ),
+            ],
+        );
+        machine.tool_results(vec![whole]);
+        assert_eq!(
+            machine.pending().len(),
+            3,
+            "one message of results follows the request"
+        );
+        assert_eq!(
+            result_ids(machine.pending().last().unwrap()),
+            ["call-1", "call-2"]
+        );
+    }
+
+    #[test]
+    fn a_machine_serialized_mid_tool_phase_resumes_with_the_unanswered_calls() {
+        let policy = test_policy(5);
+        let mut machine = open_phase(&["call-1", "call-2", "call-3"]);
+        machine.tool_result(result_message("call-1", "first"));
+        machine.tool_result(result_message("call-2", "second"));
+
+        let snapshot = serde_json::to_value(&machine).expect("serialize");
+        let mut restored: LoopMachine =
+            serde_json::from_value(snapshot.clone()).expect("deserialize");
+        assert_eq!(
+            restored.committed_tool_results().count(),
+            2,
+            "the committed results ride the snapshot"
+        );
+        let MachineStep::CallTools { calls, .. } = restored.next_step(policy) else {
+            panic!("the phase is still open");
+        };
+        assert_eq!(
+            owed_ids(&calls),
+            ["call-3"],
+            "one call is resumed, not three"
+        );
+
+        let mut restored: LoopMachine = serde_json::from_value(snapshot).expect("deserialize");
+        restored.tool_result(result_message("call-3", "third"));
+        assert_eq!(
+            result_ids(restored.pending().last().unwrap()),
+            ["call-1", "call-2", "call-3"]
+        );
+
+        let pre_field =
+            serde_json::to_value(open_phase(&["call-1", "call-2", "call-3"])).expect("serialize");
+        assert!(
+            pre_field.get("committed_results").is_none(),
+            "a phase with no result committed serializes without the field"
+        );
+        let mut machine = open_phase(&["call-1", "call-2", "call-3"]);
+        machine.tool_result(result_message("call-1", "first"));
+        let mut pre_field = serde_json::to_value(&machine).expect("serialize");
+        pre_field
+            .as_object_mut()
+            .expect("machine serializes as a JSON object")
+            .remove("committed_results");
+        let mut restored: LoopMachine = serde_json::from_value(pre_field)
+            .expect("a snapshot written before the field existed deserializes");
+        assert_eq!(restored.committed_tool_results().count(), 0);
+        let MachineStep::CallTools { calls, .. } = restored.next_step(policy) else {
+            panic!("the phase is still open");
+        };
+        assert_eq!(
+            owed_ids(&calls),
+            ["call-1", "call-2", "call-3"],
+            "every call is owed again — the pre-field semantic"
+        );
+    }
+
+    #[test]
+    fn a_phase_completed_while_parked_keeps_the_park() {
+        let policy = test_policy(5);
+        let mut machine = open_phase(&["call-1", "call-2"]);
+        machine.tool_result(result_message("call-1", "first"));
+        assert!(machine.park(), "the machine parks on its tool step");
+        assert!(matches!(
+            machine.state(),
+            MachineState::Paused { prior } if matches!(*prior, MachineState::AwaitingTools { turn: 0 })
+        ));
+
+        machine.tool_result(result_message("call-2", "second"));
+
+        assert!(
+            matches!(
+                machine.state(),
+                MachineState::Paused { prior } if matches!(*prior, MachineState::Start)
+            ),
+            "the park outlives the phase, now holding the step after it: {:?}",
+            machine.state()
+        );
+        assert_eq!(
+            result_ids(machine.pending().last().unwrap()),
+            ["call-1", "call-2"],
+            "the results are assembled all the same"
+        );
+        assert!(machine.unpark(), "and it resumes");
+        assert!(matches!(
+            machine.next_step(policy),
+            MachineStep::CallLLM { turn: 1 }
+        ));
+    }
+
+    #[test]
+    fn a_new_run_clears_a_tool_phase_left_incomplete() {
+        let policy = test_policy(5);
+        let mut machine = open_phase(&["call-1", "call-2"]);
+        machine.tool_result(result_message("call-1", "first"));
+
+        machine.accept_input("again");
+        assert_eq!(machine.committed_tool_results().count(), 0);
+        assert!(
+            matches!(machine.next_step(policy), MachineStep::CallLLM { turn: 0 }),
+            "the owed call is not carried into the new run"
+        );
+    }
+
+    #[test]
+    fn a_terminal_machine_takes_no_tool_result() {
+        let policy = test_policy(5);
+        let mut machine = open_phase(&["call-1", "call-2"]);
+        machine.cancel();
+        let _ = machine.next_step(policy);
+        let before = machine.pending().len();
+
+        machine.tool_result(result_message("call-1", "first"));
+
+        assert_eq!(machine.committed_tool_results().count(), 0);
+        assert_eq!(machine.pending().len(), before, "and nothing is appended");
+    }
+
+    #[test]
+    fn awaiting_tools_carries_its_turn_alone() {
+        let mut machine = small_machine();
+        machine.accept_input("go");
+        let _ = machine.next_step(test_policy(3));
+        machine.model_response(tool_response("echo", &["echo"], 10), 0);
+
+        let MachineState::AwaitingTools { turn } = machine.state() else {
+            panic!("the machine awaits its tool results");
+        };
+        assert_eq!(
+            turn, 0,
+            "the variant is still pattern-matched on its turn alone"
+        );
     }
 
     #[test]

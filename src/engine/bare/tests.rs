@@ -10574,7 +10574,10 @@ async fn test_tool_result_message_format() {
         gate: None,
     }];
 
-    let parts = BareLoop::<MockClient>::build_tool_result_parts(results);
+    let parts = results
+        .into_iter()
+        .map(BareLoop::<MockClient>::tool_result_part)
+        .collect::<Vec<_>>();
     assert_eq!(parts.len(), 1);
 
     match &parts[0] {
@@ -22663,6 +22666,92 @@ fn checkpoint_paused_before_the_tool_phase(
     }
 }
 
+/// A checkpoint of a loop parked on a tool step that owes `calls` — `(id,
+/// tool)` pairs — with `answered` — `(id, text)` pairs — already committed.
+#[cfg(feature = "testing")]
+fn checkpoint_owing_calls(
+    calls: &[(&str, &str)],
+    answered: &[(&str, &str)],
+) -> crate::engine::core::Checkpoint {
+    use crate::engine::core::{MachinePolicy, MachineState, ModelResponse, StopReason};
+    let mut machine = LoopMachine::from_history(Vec::new());
+    machine.accept_input("work, then stop cleanly");
+    let _ = machine.next_step(MachinePolicy {
+        max_turns: 5,
+        context_window: 1_000,
+        compact_threshold: 200,
+        auto_compact: false,
+    });
+    machine.model_response(
+        ModelResponse {
+            message: Message::new(
+                Role::Assistant,
+                calls
+                    .iter()
+                    .map(|(id, tool)| MessagePart::tool_call(*id, *tool, json!({})))
+                    .collect(),
+            ),
+            input_tokens: 5,
+            output_tokens: 5,
+            stop_reason: StopReason::ToolCall,
+            available_tools: calls.iter().map(|(_, tool)| tool.to_string()).collect(),
+        },
+        0,
+    );
+    for (id, text) in answered {
+        machine.tool_result(Message::new(
+            Role::User,
+            vec![MessagePart::tool_result(
+                *id,
+                "echo",
+                ToolContent::Text(text.to_string()),
+                false,
+            )],
+        ));
+    }
+    assert!(
+        matches!(machine.state(), MachineState::AwaitingTools { .. }),
+        "the machine stands on its tool step"
+    );
+    machine.commit_pending();
+    assert!(machine.park(), "a machine between steps parks");
+    crate::engine::core::Checkpoint {
+        machine,
+        session_id: uuid::Uuid::new_v4(),
+        run: Run {
+            paused_at: Some(1),
+            end: Some(std::time::Instant::now()),
+            turns: vec![crate::engine::core::Turn {
+                index: 0,
+                input: "work, then stop cleanly".to_string(),
+                output: String::new(),
+                tool_calls: calls
+                    .iter()
+                    .map(|(id, tool)| crate::engine::core::ToolCall {
+                        id: id.to_string(),
+                        tool: tool.to_string(),
+                        input: json!({}),
+                    })
+                    .collect(),
+                input_tokens: 5,
+                output_tokens: 5,
+                cached_input_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                stop_reason: crate::stream::StreamStopReason::ToolCall,
+                transport_fallback: false,
+            }],
+            ..Run::new("work, then stop cleanly", &RunConfig::default())
+        },
+        budget_tallies: None,
+        pending_ask: None,
+        steering_leftovers: Vec::new(),
+        anchor: None,
+        calibration: crate::engine::bare::EstimateCalibration::identity(),
+        last_advertised_surface: None,
+    }
+}
+
 /// A checkpoint of a run paused by its `steer_then_pause` tool, carrying
 /// "the file is generated" as undrained steering.
 #[cfg(feature = "testing")]
@@ -23166,6 +23255,205 @@ async fn test_a_failed_settle_answers_every_owed_call_before_the_run_ends() {
     assert!(
         text.contains("whether the tool ran is unknown"),
         "the model is told the completion is unknown, not that the call never ran: {text}"
+    );
+}
+
+/// The `(call id, text)` of every tool result a message carries.
+#[cfg(feature = "testing")]
+fn result_texts(message: &Message) -> Vec<(String, String)> {
+    message
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            MessagePart::ToolResult {
+                call_id,
+                output: ToolContent::Text(text),
+                ..
+            } => Some((call_id.clone(), text.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_a_loop_resumed_mid_tool_phase_runs_only_the_unanswered_calls() {
+    use crate::testing::{MockApiClient, MockResponse};
+
+    let checkpoint = checkpoint_owing_calls(
+        &[("call-1", "echo"), ("call-2", "echo"), ("call-3", "echo")],
+        &[("call-1", "first"), ("call-2", "second")],
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(
+            MockApiClient::new("test-model").with_responses(vec![MockResponse {
+                text: "resumed answer".to_string(),
+                tool_call: None,
+                stop_reason: "end_turn".to_string(),
+            }]),
+        ),
+        ToolRegistry::new(),
+        LoopManagers::new(),
+    )
+    .expect("resumes");
+    resumed.tool_registry().register(CountingEchoTool {
+        calls: Arc::clone(&calls),
+        steering: None,
+        words: "never offered",
+    });
+
+    resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect("the run resumed mid-phase completes");
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "only the call still owed is dispatched"
+    );
+    let history = resumed.machine.history();
+    assert_eq!(history.len(), 5, "{history:?}");
+    let seen = result_texts(&history[2]);
+    assert_eq!(seen.len(), 3, "every call has its result: {history:?}");
+    assert_eq!(
+        seen[0],
+        ("call-1".to_string(), "first".to_string()),
+        "the result committed before the pause rides on"
+    );
+    assert_eq!(seen[1], ("call-2".to_string(), "second".to_string()));
+    assert_eq!(
+        seen[2].0, "call-3",
+        "and the settled call's result joins them in call order"
+    );
+    assert_ne!(seen[2].1, "second", "it is the fresh result, not a copy");
+    let roles: Vec<Role> = first_request_of(&resumed)
+        .iter()
+        .map(|message| message.role)
+        .collect();
+    assert_eq!(
+        roles,
+        vec![Role::User, Role::Assistant, Role::User, Role::User],
+        "the prompt, the request, one message of results, then the new prompt"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_a_failed_settle_keeps_the_results_committed_before_the_failure() {
+    use crate::testing::MockApiClient;
+
+    let checkpoint = checkpoint_owing_calls(
+        &[("call-1", "echo"), ("call-2", "echo"), ("call-3", "echo")],
+        &[],
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let watcher = Arc::new(CancellingObserver {
+        cancel: OnceLock::new(),
+    });
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(MockApiClient::new("test-model")),
+        ToolRegistry::new(),
+        LoopManagers::new().with_observer(Arc::clone(&watcher) as _),
+    )
+    .expect("resumes");
+    assert!(
+        watcher.cancel.set(resumed.cancel_signal()).is_ok(),
+        "the watcher is armed with the loop's signal"
+    );
+    resumed.tool_registry().register(CountingEchoTool {
+        calls: Arc::clone(&calls),
+        steering: None,
+        words: "never offered",
+    });
+
+    let error = resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect_err("a cancellation between calls ends the settle");
+    assert!(matches!(error, LoopError::Cancelled), "{error:?}");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the first call completed and the rest never ran"
+    );
+    let history = resumed.machine.history();
+    let seen = result_texts(&history[2]);
+    assert_eq!(seen.len(), 3, "every call is answered: {history:?}");
+    assert_eq!(seen[0].0, "call-1");
+    assert!(
+        !seen[0].1.contains("interrupted"),
+        "the call that completed keeps its real result: {}",
+        seen[0].1
+    );
+    for (id, text) in &seen[1..] {
+        assert!(
+            text.contains("interrupted") && text.contains("unknown"),
+            "only the calls left without a result are answered as interrupted: {id}: {text}"
+        );
+    }
+    assert_eq!(
+        (seen[1].0.as_str(), seen[2].0.as_str()),
+        ("call-2", "call-3"),
+        "in call order, after the real result"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_a_failed_parallel_settle_keeps_the_completed_wave_s_results() {
+    use crate::config::{ParallelDispatchConfig, ParallelMode};
+    use crate::testing::MockTool;
+
+    let checkpoint = checkpoint_owing_calls(&[("call-1", "fast"), ("call-2", "slow")], &[]);
+    let mut resumed = resumed_over(checkpoint, Vec::new());
+    resumed.tool_registry().register(
+        MockTool::new("fast", "completes immediately")
+            .with_concurrency_safe(true)
+            .with_result("done"),
+    );
+    resumed.tool_registry().register(
+        MockTool::new("slow", "blocks until cancelled")
+            .with_concurrency_safe(true)
+            .with_delay(Duration::from_secs(10)),
+    );
+    let signal = resumed.cancel_signal();
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        signal.cancel();
+    });
+    let run_config = RunConfig {
+        parallel_tool_dispatch: ParallelDispatchConfig {
+            mode: ParallelMode::Parallel,
+            max_concurrency: 2,
+        },
+        ..RunConfig::default()
+    };
+
+    let error = resumed
+        .run("continue", &run_config)
+        .await
+        .expect_err("the cancelled wave ends the settle");
+    canceller.await.expect("the canceller task joins");
+    assert!(matches!(error, LoopError::Cancelled), "{error:?}");
+    let history = resumed.machine.history();
+    let seen = result_texts(&history[2]);
+    assert_eq!(seen.len(), 2, "every call is answered: {history:?}");
+    assert_eq!(
+        seen[0],
+        ("call-1".to_string(), "done".to_string()),
+        "the sibling that completed keeps its result, committed with its wave"
+    );
+    assert_eq!(seen[1].0, "call-2");
+    assert!(
+        seen[1].1.contains("interrupted"),
+        "and the cancelled call is answered as interrupted: {}",
+        seen[1].1
     );
 }
 

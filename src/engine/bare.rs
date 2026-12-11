@@ -2852,7 +2852,10 @@ impl<C: ApiClient> BareLoop<C> {
     /// set, so observers tell it from the new run's own turn of that index.
     /// Only a loop resumed from a checkpoint settles: a machine
     /// handed to a constructor mid-phase keeps its own contract, where the
-    /// new run's boundary drops the pending work.
+    /// new run's boundary drops the pending work. A snapshot that already
+    /// holds results for some of the step's calls settles only the rest: the
+    /// step lists the calls still owed, and the results committed before the
+    /// pause join the fresh ones in the one message the machine assembles.
     ///
     /// # Errors
     ///
@@ -2876,14 +2879,16 @@ impl<C: ApiClient> BareLoop<C> {
     /// The paused run committed the assistant's request, so unlike an
     /// ordinary interrupted tool phase — whose request is still pending and
     /// falls to [`salvage_pending`](LoopMachine::salvage_pending) — that
-    /// message is already history. Each call still owed gets an
-    /// interruption result naming the error and saying the call's completion
-    /// is unknown, the way an unknown name gets its synthetic one: a call
-    /// the failed batch had already run had its result discarded with the
-    /// batch, as every hard dispatch error discards sibling results, so it
-    /// is not reported as never run, and nothing is dispatched again. Must
-    /// run before [`set_error_state`](Self::set_error_state) makes the
-    /// machine terminal, since a terminal machine accepts no results.
+    /// message is already history. Only the calls the failed batch left
+    /// without a result are answered, each with an interruption result naming
+    /// the error and saying the call's completion is unknown, the way an
+    /// unknown name gets its synthetic one; a call whose result the batch
+    /// had already committed keeps that result, because dispatch commits
+    /// every result to the machine as it completes. The real and the
+    /// interruption results then reach the history together, as one message
+    /// in call order, and nothing is dispatched again. Must run before
+    /// [`set_error_state`](Self::set_error_state) makes the machine
+    /// terminal, since a terminal machine accepts no results.
     fn answer_unsettled_calls(&mut self, error: &LoopError) {
         let MachineStep::CallTools { calls, .. } = self.machine.next_step(self.machine_policy())
         else {
@@ -2998,16 +3003,17 @@ impl<C: ApiClient> BareLoop<C> {
 
     /// Dispatch a batch of tool calls and return their aggregated result parts.
     ///
-    /// Runs the calls through the configured dispatch path and returns the
-    /// assembled tool-result [`MessagePart`]s for the caller to feed into
-    /// the driving machine via [`LoopMachine::tool_results`]. The message
-    /// is *not* pushed to the history here — history is owned by the
-    /// machine, so the caller decides when to record it (alongside any
-    /// preresolved results). On a dispatch failure it fires `on_turn_end`
-    /// with `success: false` before propagating the error; the success
-    /// event is the caller's to fire, after the results land in machine
-    /// history so the context-size figure observers receive already
-    /// includes them (see [`handle_call_tools`](Self::handle_call_tools)).
+    /// Runs the calls through the configured dispatch path, which commits
+    /// every result to the driving machine as it completes, and returns how
+    /// many were committed. History is owned by the machine, and a result
+    /// reaches it through
+    /// [`tool_result`](crate::engine::core::LoopMachine::tool_result) the
+    /// moment it is produced, so the caller has nothing left to feed once
+    /// this returns. On a dispatch failure it fires `on_turn_end` with
+    /// `success: false` before propagating the error; the success event is
+    /// the caller's to fire, after the results land in machine history so
+    /// the context-size figure observers receive already includes them (see
+    /// [`handle_call_tools`](Self::handle_call_tools)).
     ///
     /// `accounting` carries the turn's start instant and provider-reported
     /// token pair, forwarded into the failure notification; the caller
@@ -3017,21 +3023,19 @@ impl<C: ApiClient> BareLoop<C> {
     ///
     /// Propagates [`LoopError::Cancelled`] if cancellation fired during
     /// dispatch, or any error the recovery system escalates to a hard failure
-    /// (e.g. loop detection aborts, exhaustion of retry budget). On error the
-    /// tool-result message is meaningless and the caller's error handling owns
-    /// the terminal state.
-    ///
-    /// [`LoopMachine::tool_results`]: crate::engine::core::LoopMachine::tool_results
+    /// (e.g. loop detection aborts, exhaustion of retry budget). The results
+    /// committed before the error stay on the machine, and the caller's
+    /// error handling owns the terminal state.
     async fn dispatch_and_record(
         &mut self,
         tool_calls: &[ToolCall],
         turn: usize,
         accounting: &TurnAccounting,
-    ) -> Result<Vec<MessagePart>, LoopError> {
+    ) -> Result<usize, LoopError> {
         let result = self.dispatch_tools(tool_calls, turn).await;
         let turn_duration = self.managers.clock().elapsed_since(accounting.start);
         match result {
-            Ok(results) => Ok(Self::build_tool_result_parts(results)),
+            Ok(results) => Ok(results.len()),
             Err(e) => {
                 let err_str = e.to_string();
                 self.notify_turn_end(&TurnEnd {
@@ -3056,24 +3060,34 @@ impl<C: ApiClient> BareLoop<C> {
         }
     }
 
-    /// Build the tool-result parts from executed tool results.
+    /// Build the tool-result part for one dispatch result.
     ///
-    /// Each dispatch result becomes one `tool_result` [`MessagePart`], in the
-    /// same order as the input — the caller ([`dispatch_and_record`]) relies
-    /// on this positional correspondence when filling the per-call slots in
-    /// [`handle_call_tools`], so reordering here would silently shuffle the
-    /// results the model sees.
+    /// The part carries the call's id and resolved tool name beside the
+    /// output, the error flag, and the retention class the tool declared for
+    /// it — the one shape every dispatch outcome takes before the machine
+    /// sees it. The machine keeps the call's position when it assembles the
+    /// phase's results, so the part carries no order of its own.
+    fn tool_result_part(result: ToolDispatchResult) -> MessagePart {
+        MessagePart::tool_result(
+            result.tool_call_id,
+            result.resolved_tool_name,
+            result.output,
+            result.is_error,
+        )
+        .with_retention_opt(result.retention)
+    }
+
+    /// Commit one dispatch result to the machine as soon as it completes.
     ///
-    /// [`dispatch_and_record`]: BareLoop::dispatch_and_record
-    /// [`handle_call_tools`]: BareLoop::handle_call_tools
-    fn build_tool_result_parts(results: Vec<ToolDispatchResult>) -> Vec<MessagePart> {
-        results
-            .into_iter()
-            .map(|r| {
-                MessagePart::tool_result(r.tool_call_id, r.resolved_tool_name, r.output, r.is_error)
-                    .with_retention_opt(r.retention)
-            })
-            .collect()
+    /// The result becomes a single-part user message and is committed
+    /// through [`tool_result`](crate::engine::core::LoopMachine::tool_result)
+    /// under the call it answers; the machine assembles the phase's results
+    /// into the one message the model will see when the last of them lands.
+    fn commit_dispatch_result(&mut self, result: &ToolDispatchResult) {
+        self.machine.tool_result(Message::new(
+            Role::User,
+            vec![Self::tool_result_part(result.clone())],
+        ));
     }
 
     /// Record the terminal outcome for a propagated error on the machine.
@@ -3777,12 +3791,13 @@ impl<C: ApiClient> BareLoop<C> {
     /// events correlate. Both handlers source the turn identically from the
     /// machine's emitted field.
     ///
-    /// Fires `on_tool_call_received`, dispatches the calls that are not
-    /// preresolved, then assembles every tool result for the turn into a
-    /// single user [`Message`] — in the order the model requested the calls —
-    /// and feeds it back to the machine. One turn yields one user message
-    /// regardless of how the results were produced, which is the shape
-    /// providers expect. The turn's success `on_turn_end` fires after the
+    /// Fires `on_tool_call_received`, commits every preresolved result, then
+    /// dispatches the other calls, committing each result to the machine as
+    /// it completes; the machine assembles them all, when the last lands,
+    /// into a single user [`Message`] in the order the model requested the
+    /// calls. One turn yields one user message regardless of how the results
+    /// were produced, which is the shape providers expect. The turn's
+    /// success `on_turn_end` fires after the
     /// results are recorded and the context-size estimate refreshed, so the
     /// event's figure includes this turn's tool results even when the turn
     /// budget ends the run immediately after; the event's `duration` is
@@ -3810,7 +3825,6 @@ impl<C: ApiClient> BareLoop<C> {
             .take()
             .unwrap_or_else(|| self.managers.clock().monotonic());
         let mut tool_calls: Vec<ToolCall> = Vec::with_capacity(calls.len());
-        let mut slots: Vec<Option<MessagePart>> = vec![None; calls.len()];
         let mut dispatch_calls: Vec<ToolCall> = Vec::new();
         let served = self.served_turn(turn);
         let usage = served.map_or_else(TurnUsage::zeros, |t| TurnUsage {
@@ -3831,45 +3845,31 @@ impl<C: ApiClient> BareLoop<C> {
             stop_reason: turn_stop,
         };
 
-        for (idx, pending) in calls.iter().enumerate() {
+        for pending in calls {
             tool_calls.push(pending.call.clone());
             match &pending.preresolved_result {
-                Some(msg) => {
+                Some(message) => {
                     debug_assert!(
-                        msg.parts.len() == 1,
+                        message.parts.len() == 1,
                         "preresolved result must be single-part"
                     );
-                    if let Some(part) = msg.parts.first().cloned()
-                        && let Some(slot) = slots.get_mut(idx)
-                    {
-                        *slot = Some(part);
-                    }
+                    self.machine.tool_result(message.clone());
                 }
                 None => dispatch_calls.push(pending.call.clone()),
             }
         }
 
         self.notify_tool_calls_received(turn, &tool_calls);
-        let dispatched_parts: Vec<MessagePart> = self
+        let committed = self
             .dispatch_and_record(&dispatch_calls, turn, &accounting)
             .await?;
         let turn_duration = self.managers.clock().elapsed_since(accounting.start);
 
         debug_assert_eq!(
             dispatch_calls.len(),
-            dispatched_parts.len(),
+            committed,
             "dispatch must return one result per call"
         );
-        let mut dispatched = dispatched_parts.into_iter();
-        for slot in &mut slots {
-            if slot.is_none() {
-                *slot = dispatched.next();
-            }
-        }
-        self.machine.tool_results(vec![Message::new(
-            Role::User,
-            slots.into_iter().flatten().collect(),
-        )]);
         let prepared = self.prepare_turn(turn.saturating_add(1)).await;
         let fallback = self.managers.fallback();
         if fallback.should_try_resume_primary(fallback.config().recovery_timeout)? {

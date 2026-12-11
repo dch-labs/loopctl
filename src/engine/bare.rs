@@ -2322,6 +2322,7 @@ impl<C: ApiClient> BareLoop<C> {
             config,
             session_start: None,
             runs: Vec::new(),
+            forked_from: None,
         }
     }
 
@@ -2345,6 +2346,8 @@ impl<C: ApiClient> BareLoop<C> {
             stop_reason: None,
             followup_origin: None,
             paused_at: None,
+            history_end: None,
+            forked_from: None,
         }
     }
 
@@ -4242,7 +4245,10 @@ impl<C: ApiClient> crate::engine::core::Loop for BareLoop<C> {
     /// cannot-fit signal is recognized from every place it originates —
     /// the measured compaction outcomes, and a provider rejection whose
     /// error text classifies as context overflow (see the
-    /// `conversation_cannot_fit` predicate).
+    /// `conversation_cannot_fit` predicate). Once retention has settled
+    /// the history, the run's [`history_end`](Run::history_end) records
+    /// its length: where the run left the conversation and where the next
+    /// run starts.
     fn finalize<'a>(
         &'a mut self,
         error: Option<&'a LoopError>,
@@ -4274,6 +4280,9 @@ impl<C: ApiClient> crate::engine::core::Loop for BareLoop<C> {
                         "salvage dropped the incomplete turn tail"
                     );
                 }
+            }
+            if let Some(run) = self.session.current_run_mut() {
+                run.history_end = Some(self.machine.history().len());
             }
 
             self.managers.detection().consume_pending_loop_stop();

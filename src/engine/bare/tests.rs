@@ -23975,6 +23975,387 @@ async fn test_a_resumed_loop_shares_the_paused_loop_s_temp_dir_until_the_last_of
     assert!(!dir.exists(), "and the paused loop's drop removes it last");
 }
 
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_history_end_is_recorded_at_finalize() {
+    use crate::testing::{MockApiClient, MockResponse};
+
+    let answer = |text: &str| MockResponse {
+        text: text.to_string(),
+        tool_call: None,
+        stop_reason: "end_turn".to_string(),
+    };
+    // A clean run commits its prompt and its answer; the next run starts
+    // from there and records where it ends.
+    let client = MockApiClient::new("test-model")
+        .with_responses(vec![answer("first answer"), answer("second answer")]);
+    let mut agent = BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config());
+    agent
+        .run("first", &RunConfig::default())
+        .await
+        .expect("the first run completes");
+    assert_eq!(
+        agent.session.runs[0].history_end,
+        Some(2),
+        "the prompt and the answer, as the run left them"
+    );
+    assert_eq!(
+        agent.session.runs[0].history_end,
+        Some(agent.machine.full_history().len()),
+        "and exactly the conversation's length"
+    );
+    agent
+        .run("second", &RunConfig::default())
+        .await
+        .expect("the second run completes");
+    assert_eq!(
+        agent.session.runs[1].history_end,
+        Some(4),
+        "the second run ends four messages along the same conversation"
+    );
+
+    // A failed run salvages the coherent prefix and ends where the
+    // salvage leaves the conversation.
+    let client = MockApiClient::new("test-model").with_error("boom");
+    let mut agent = BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config());
+    assert!(
+        agent.run("work", &RunConfig::default()).await.is_err(),
+        "the run fails"
+    );
+    let run = agent
+        .session
+        .current_run()
+        .expect("the failed run is recorded");
+    assert_eq!(
+        run.history_end,
+        Some(1),
+        "the salvaged prompt alone: the failed turn added nothing coherent"
+    );
+    assert_eq!(
+        run.history_end,
+        Some(agent.machine.full_history().len()),
+        "and exactly the conversation's length"
+    );
+
+    // A run the window cannot hold discards its buffer whole — the one
+    // end where "after retention" and "before it" differ — and ends
+    // where the committed history stood.
+    let overflow = "maximum context length exceeded".to_string();
+    let client =
+        MockApiClient::new("test-model").with_errors(vec![Some(overflow.clone()), Some(overflow)]);
+    let mut agent = BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config());
+    assert!(
+        agent
+            .run("oversized prompt", &RunConfig::default())
+            .await
+            .is_err(),
+        "the run fails: the request and its compact-and-retry both overflow"
+    );
+    let run = agent
+        .session
+        .current_run()
+        .expect("the failed run is recorded");
+    assert_eq!(
+        run.history_end,
+        Some(0),
+        "nothing of the run was committed: the conversation ends where it stood, not where the discarded buffer reached"
+    );
+    assert!(agent.machine.full_history().is_empty());
+
+    // A paused run ends on the step it parked, with its buffer committed.
+    let (mut agent, _) = loop_that_pauses_after_turn_one(LoopManagers::new());
+    agent
+        .run("work, then stop cleanly", &RunConfig::default())
+        .await
+        .expect("paused");
+    let run = agent
+        .session
+        .current_run()
+        .expect("the paused run is recorded");
+    assert_eq!(
+        run.history_end,
+        Some(agent.machine.full_history().len()),
+        "a pause records where the parked conversation stands"
+    );
+    assert!(
+        run.history_end.is_some_and(|len| len > 0),
+        "and the paused run did leave a conversation behind"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_history_end_is_recorded_for_a_cancelled_run_and_a_resumed_loop_s_first_run() {
+    use crate::testing::MockResponse;
+
+    let answer = |text: &str| MockResponse {
+        text: text.to_string(),
+        tool_call: None,
+        stop_reason: "end_turn".to_string(),
+    };
+
+    // A run cancelled while its first request is in flight ends where the
+    // salvage leaves it: the prompt alone.
+    let entered = Arc::new(AtomicBool::new(false));
+    let mut agent = BareLoop::new(
+        Arc::new(SlowClient {
+            entered: Arc::clone(&entered),
+        }),
+        ToolRegistry::new(),
+        make_config(),
+    );
+    agent.set_turn_mode(TurnMode::NonStreaming);
+    let signal = agent.cancel_signal();
+    let canceller = tokio::spawn(async move {
+        while !entered.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        signal.cancel();
+    });
+    assert!(
+        matches!(
+            agent.run("work", &RunConfig::default()).await,
+            Err(LoopError::Cancelled)
+        ),
+        "the run is cancelled"
+    );
+    canceller.await.expect("the canceller task joins");
+    let run = agent
+        .session
+        .current_run()
+        .expect("the cancelled run is recorded");
+    assert_eq!(
+        run.history_end,
+        Some(1),
+        "the salvaged prompt alone: the cut request added nothing"
+    );
+    assert_eq!(
+        run.history_end,
+        Some(agent.machine.full_history().len()),
+        "and exactly the conversation's length"
+    );
+
+    // A loop resumed from a checkpoint: its first run settles the owed
+    // call, commits, and ends on its own conversation.
+    let checkpoint = checkpoint_paused_before_the_tool_phase(Vec::new());
+    let mut resumed = resumed_over(checkpoint, vec![answer("resumed answer")]);
+    resumed.tool_registry().register(CountingEchoTool {
+        calls: Arc::new(AtomicUsize::new(0)),
+        steering: None,
+        words: "never offered",
+    });
+    resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect("the resumed run completes");
+    let run = resumed
+        .session
+        .current_run()
+        .expect("the resumed run is recorded");
+    assert_eq!(
+        run.history_end,
+        Some(5),
+        "the tool call, its result, the new prompt and the answer"
+    );
+    assert_eq!(
+        run.history_end,
+        Some(resumed.machine.full_history().len()),
+        "and exactly the conversation's length"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_history_end_names_where_a_run_ended_even_after_a_rewind() {
+    use crate::testing::{MockApiClient, MockResponse};
+
+    let answer = |text: &str| MockResponse {
+        text: text.to_string(),
+        tool_call: None,
+        stop_reason: "end_turn".to_string(),
+    };
+
+    // The figure is a record, not a live address: a later rewind leaves
+    // it naming where the run ended.
+    let client = MockApiClient::new("test-model").with_responses(vec![answer("first answer")]);
+    let mut agent = BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config());
+    agent
+        .run("first", &RunConfig::default())
+        .await
+        .expect("runs");
+    assert_eq!(agent.session.runs[0].history_end, Some(2));
+    assert_eq!(
+        agent.machine.rewind_to(0).expect("the machine rests"),
+        2,
+        "the whole run is taken back"
+    );
+    assert!(agent.machine.history().is_empty());
+    assert_eq!(
+        agent.session.runs[0].history_end,
+        Some(2),
+        "unchanged: it names where the run ended, not what stands there now"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_steering_drained_for_a_turn_sits_past_its_recorded_start() {
+    use crate::testing::{MockApiClient, MockResponse, MockToolCall};
+
+    let client = MockApiClient::new("test-model").with_responses(vec![
+        MockResponse {
+            text: String::new(),
+            tool_call: Some(MockToolCall {
+                id: "call-1".to_string(),
+                name: "echo".to_string(),
+                input: json!({}),
+            }),
+            stop_reason: "tool_use".to_string(),
+        },
+        MockResponse {
+            text: "resumed answer".to_string(),
+            tool_call: None,
+            stop_reason: "end_turn".to_string(),
+        },
+    ]);
+    let mut agent = BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config());
+    agent.tool_registry().register(CountingEchoTool {
+        calls: Arc::new(AtomicUsize::new(0)),
+        steering: Some(agent.steering()),
+        words: "the file is generated",
+    });
+    agent
+        .run("work, then stop cleanly", &RunConfig::default())
+        .await
+        .expect("runs");
+
+    // The start is recorded when the turn is requested; the steering the
+    // tool offered is drained for that call, after the recording.
+    assert_eq!(
+        agent.machine.history_len_at_turn(1),
+        Some(3),
+        "turn 1 is requested on the prompt, the tool call and its result"
+    );
+    let history = agent.machine.history();
+    assert_eq!(history.len(), 5, "{history:?}");
+    assert_eq!(
+        history[3].text_content(),
+        "the file is generated",
+        "the steering sits at the start, past the boundary: a rewind to the start drops it"
+    );
+    assert_eq!(
+        history[4].role,
+        Role::Assistant,
+        "and the answer follows it"
+    );
+}
+
+#[cfg(all(feature = "streaming", feature = "testing"))]
+#[tokio::test]
+async fn test_a_reclamation_pass_keeps_the_turn_starts_and_clears_the_tool_output_under_them() {
+    let client = MockClient::new("test-model").without_usage();
+    add_retention_script(
+        &client,
+        &[(500, ""), (500, ""), (500, ""), (500, ""), (500, "")],
+    );
+    let config = make_config()
+        .with_context_window(1_000)
+        .with_compact_threshold(80);
+    let registry = ToolRegistry::new();
+    registry.register(RetentionEcho);
+    let mut agent =
+        BareLoop::new_with_managers(Arc::new(client), registry, config, LoopManagers::new());
+    agent
+        .set_prune(
+            crate::compact::PruneConfig::default()
+                .with_prune_line_pct(60)
+                .with_min_free_pct(10)
+                .with_protected_tail_tokens(150),
+        )
+        .expect("60 sits strictly below the 80 threshold");
+    agent.run("prune me", &RunConfig::default()).await.unwrap();
+
+    let is_cleared = |message: &Message| {
+        message.parts.iter().any(|part| {
+            matches!(
+                part,
+                MessagePart::ToolResult {
+                    output: ToolContent::Text(text),
+                    ..
+                } if text == "[cleared: prior tool output]"
+            )
+        })
+    };
+    let history = agent.machine().history();
+    assert!(
+        history.iter().any(&is_cleared),
+        "the pass cleared at least one tool result: {history:?}"
+    );
+    assert_eq!(
+        agent.machine().history_len_at_turn(0),
+        Some(1),
+        "the first turn's start survives the pass"
+    );
+    let start = agent
+        .machine()
+        .history_len_at_turn(1)
+        .expect("turn 1 was requested");
+    assert_eq!(
+        start, 3,
+        "turn 1 was requested on the prompt, the first tool call and its result"
+    );
+    assert!(
+        is_cleared(&history[2]),
+        "the result turn 1 was requested on is the cleared one: the boundary survived while the content under it was rewritten: {history:?}"
+    );
+}
+
+#[cfg(all(feature = "testing", feature = "hooks"))]
+#[tokio::test]
+async fn test_a_run_extended_by_a_followup_records_its_history_end_after_the_extension() {
+    use crate::testing::{MockApiClient, MockResponse};
+
+    let client = MockApiClient::new("test-model").with_responses(vec![
+        MockResponse {
+            text: "first answer".to_string(),
+            tool_call: None,
+            stop_reason: "end_turn".to_string(),
+        },
+        MockResponse {
+            text: "and then this".to_string(),
+            tool_call: None,
+            stop_reason: "end_turn".to_string(),
+        },
+    ]);
+    let mut agent = BareLoop::new_with_managers(
+        Arc::new(client),
+        ToolRegistry::new(),
+        make_config(),
+        LoopManagers::new().with_hook_executor(Arc::new(
+            HookExecutor::new().with_hook(Arc::new(FollowUpOnEveryEndHook)),
+        )),
+    );
+    let run = agent
+        .run("work", &RunConfig::default())
+        .await
+        .expect("runs, the follow-up included");
+    assert_eq!(
+        run.followup_origin.as_deref(),
+        Some("hook:follow-up-on-every-end"),
+        "the run was extended by the hook's turn"
+    );
+    assert_eq!(
+        run.history_end,
+        Some(4),
+        "the prompt, the answer, the follow-up prompt and its answer: one record, ending after the extension"
+    );
+    assert_eq!(
+        run.history_end,
+        Some(agent.machine.full_history().len()),
+        "and exactly the conversation's length"
+    );
+}
+
 /// Records whether each tool event belonged to the prior run.
 #[cfg(feature = "testing")]
 #[derive(Default)]

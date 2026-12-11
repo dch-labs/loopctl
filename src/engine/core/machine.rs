@@ -1238,7 +1238,9 @@ impl LoopMachine {
     ///
     /// [`LoopError::InvalidInput`] when a turn is in flight
     /// (`AwaitingModel`, `AwaitingTools`, or `AwaitingCompaction`) —
-    /// cancel the run and let it resolve first.
+    /// cancel the run and let it resolve first — and when the machine is
+    /// parked ([`MachineState::Paused`]), whatever it holds: a parked
+    /// machine takes no rewind until it is resumed.
     ///
     /// # Example
     ///
@@ -1566,10 +1568,12 @@ impl LoopMachine {
     /// directly. Settle the pending buffer first — commit, salvage, or
     /// discard it — because a start counts the pending messages of its
     /// moment while [`rewind_to`](Self::rewind_to) truncates the committed
-    /// history alone; then rewind. A salvage can evict the boundary, so
-    /// read the target again once the buffer is settled rather than
-    /// before. The engine's driver settles the buffer while finalizing a
-    /// run, so on a loop at rest the target applies as it stands.
+    /// history alone; then rewind, with the machine at rest or finished,
+    /// since a parked machine refuses the cut however settled its buffer
+    /// is. A salvage can evict the boundary, so read the target again
+    /// once the buffer is settled rather than before. The engine's driver
+    /// settles the buffer while finalizing a run, so on a loop at rest
+    /// the target applies as it stands.
     ///
     /// `None` is answered for a turn the current run never requested, and
     /// for one whose address a rewind, a salvage, or a compaction evicted:
@@ -2597,6 +2601,33 @@ mod tests {
             machine.history().len(),
             1,
             "an refused rewind touches nothing"
+        );
+    }
+
+    #[test]
+    fn rewind_to_refuses_a_parked_machine() {
+        let mut machine = small_machine();
+        machine.accept_input("go");
+        assert!(matches!(
+            machine.next_step(test_policy(3)),
+            MachineStep::CallLLM { .. }
+        ));
+        assert!(machine.park(), "a machine between steps parks");
+        let error = machine
+            .rewind_to(0)
+            .expect_err("a parked machine refuses the rewind");
+        assert!(
+            matches!(&error, LoopError::InvalidInput(_)),
+            "refused by name: {error}"
+        );
+        assert_eq!(
+            machine.history().len(),
+            1,
+            "the refused rewind touches nothing"
+        );
+        assert!(
+            machine.is_paused(),
+            "and leaves the park exactly where it was"
         );
     }
 

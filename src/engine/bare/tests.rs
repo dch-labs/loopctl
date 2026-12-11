@@ -22673,6 +22673,18 @@ fn checkpoint_owing_calls(
     calls: &[(&str, &str)],
     answered: &[(&str, &str)],
 ) -> crate::engine::core::Checkpoint {
+    let advertised: Vec<&str> = calls.iter().map(|(_, tool)| *tool).collect();
+    checkpoint_owing_calls_advertising(calls, answered, &advertised)
+}
+
+/// [`checkpoint_owing_calls`] over a response that advertised only
+/// `advertised`, so a call to any other tool is left preresolved.
+#[cfg(feature = "testing")]
+fn checkpoint_owing_calls_advertising(
+    calls: &[(&str, &str)],
+    answered: &[(&str, &str)],
+    advertised: &[&str],
+) -> crate::engine::core::Checkpoint {
     use crate::engine::core::{MachinePolicy, MachineState, ModelResponse, StopReason};
     let mut machine = LoopMachine::from_history(Vec::new());
     machine.accept_input("work, then stop cleanly");
@@ -22694,7 +22706,7 @@ fn checkpoint_owing_calls(
             input_tokens: 5,
             output_tokens: 5,
             stop_reason: StopReason::ToolCall,
-            available_tools: calls.iter().map(|(_, tool)| tool.to_string()).collect(),
+            available_tools: advertised.iter().map(|tool| (*tool).to_string()).collect(),
         },
         0,
     );
@@ -23546,6 +23558,267 @@ async fn test_a_failed_parallel_settle_keeps_the_completed_wave_s_results() {
         seen[1],
         ("call-2".to_string(), "done".to_string()),
         "the sibling that completed keeps its result, committed with its wave"
+    );
+}
+
+/// A concurrency-safe echo that declares `key` as its resource, so the
+/// parallel planner keeps calls that share a key in separate waves.
+#[cfg(feature = "testing")]
+struct KeyedEchoTool {
+    /// The name the tool is registered under.
+    name: &'static str,
+
+    /// The resource key every call declares.
+    key: &'static str,
+
+    /// The text a call returns.
+    words: &'static str,
+
+    /// How long a call takes before answering.
+    delay: Duration,
+}
+
+#[cfg(feature = "testing")]
+impl Tool for KeyedEchoTool {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn description(&self) -> &'static str {
+        "Echoes its words; safe to run concurrently; keyed"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            tool: self.name.into(),
+            description: "Echoes its words".into(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+        }
+    }
+
+    fn is_concurrency_safe(&self) -> bool {
+        true
+    }
+
+    fn resource_key(&self, _input: &Value) -> Option<String> {
+        Some(self.key.to_string())
+    }
+
+    fn call(
+        &self,
+        _input: Value,
+        _ctx: &ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send + '_>> {
+        Box::pin(async move {
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            Ok(ToolOutput::text(self.words.to_string()))
+        })
+    }
+}
+
+/// Cancels the run once `after` tool calls have completed.
+#[cfg(feature = "testing")]
+struct CancelAfterPosts {
+    /// The run's cancel signal, armed once the loop exists.
+    cancel: OnceLock<Arc<crate::cancel::CancelSignal>>,
+
+    /// How many completed tool calls to let through first.
+    after: usize,
+
+    /// Completed tool calls seen so far.
+    seen: AtomicUsize,
+}
+
+#[cfg(feature = "testing")]
+impl LoopObserver for CancelAfterPosts {
+    fn name(&self) -> &'static str {
+        "cancel-after-posts"
+    }
+
+    fn on_tool_post(&self, _ctx: &crate::observer::ToolPostContext) {
+        let seen = self.seen.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        if seen >= self.after
+            && let Some(cancel) = self.cancel.get()
+        {
+            cancel.cancel();
+        }
+    }
+}
+
+/// A parallel run config over keyed tools: two calls at a time.
+#[cfg(feature = "testing")]
+fn keyed_parallel_run_config() -> RunConfig {
+    use crate::config::{ParallelDispatchConfig, ParallelMode};
+    RunConfig {
+        parallel_tool_dispatch: ParallelDispatchConfig {
+            mode: ParallelMode::Parallel,
+            max_concurrency: 2,
+        },
+        ..RunConfig::default()
+    }
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_results_of_calls_sharing_an_id_reach_their_own_calls_across_parallel_waves() {
+    use crate::testing::MockResponse;
+
+    // Every call carries the id a provider leaves on a call that came without
+    // one. The first and third calls share a resource key with the second but
+    // not with each other, so the planner runs them as one wave and the second
+    // as the next: results are committed first, third, second.
+    let checkpoint = checkpoint_owing_calls(&[("", "one"), ("", "two"), ("", "three")], &[]);
+    let mut resumed = resumed_over(
+        checkpoint,
+        vec![MockResponse {
+            text: "done".to_string(),
+            tool_call: None,
+            stop_reason: "end_turn".to_string(),
+        }],
+    );
+    resumed.tool_registry().register(KeyedEchoTool {
+        name: "one",
+        key: "a",
+        words: "first",
+        delay: Duration::ZERO,
+    });
+    resumed.tool_registry().register(KeyedEchoTool {
+        name: "two",
+        key: "a",
+        words: "second",
+        delay: Duration::ZERO,
+    });
+    resumed.tool_registry().register(KeyedEchoTool {
+        name: "three",
+        key: "b",
+        words: "third",
+        delay: Duration::ZERO,
+    });
+
+    resumed
+        .run("continue", &keyed_parallel_run_config())
+        .await
+        .expect("the settle completes");
+
+    let seen = result_texts(&resumed.machine.history()[2]);
+    assert_eq!(
+        seen.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        ["", "", ""],
+        "the fixture gives every call the same id: {seen:?}"
+    );
+    assert_eq!(
+        seen.iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second", "third"],
+        "each result under its own call, in call order however the waves committed"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_a_completed_call_sharing_an_id_is_not_answered_as_interrupted() {
+    use crate::testing::MockApiClient;
+
+    // The first and third calls run as one wave and the blocking second as the
+    // next. The second completion of the first wave asks for the cancellation,
+    // so the second call never runs and is the only call left owed.
+    let checkpoint = checkpoint_owing_calls(&[("", "one"), ("", "two"), ("", "three")], &[]);
+    let watcher = Arc::new(CancelAfterPosts {
+        cancel: OnceLock::new(),
+        after: 2,
+        seen: AtomicUsize::new(0),
+    });
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(MockApiClient::new("test-model")),
+        ToolRegistry::new(),
+        LoopManagers::new().with_observer(Arc::clone(&watcher) as _),
+    )
+    .expect("resumes");
+    assert!(
+        watcher.cancel.set(resumed.cancel_signal()).is_ok(),
+        "the watcher is armed with the loop's signal"
+    );
+    resumed.tool_registry().register(KeyedEchoTool {
+        name: "one",
+        key: "a",
+        words: "first",
+        delay: Duration::ZERO,
+    });
+    resumed.tool_registry().register(KeyedEchoTool {
+        name: "two",
+        key: "a",
+        words: "second",
+        delay: Duration::from_secs(10),
+    });
+    resumed.tool_registry().register(KeyedEchoTool {
+        name: "three",
+        key: "b",
+        words: "third",
+        delay: Duration::ZERO,
+    });
+
+    let error = resumed
+        .run("continue", &keyed_parallel_run_config())
+        .await
+        .expect_err("the cancelled second wave ends the settle");
+
+    assert!(matches!(error, LoopError::Cancelled), "{error:?}");
+    let history = resumed.machine.history();
+    let seen = result_texts(&history[2]);
+    assert_eq!(seen.len(), 3, "every call is answered: {history:?}");
+    assert_eq!(
+        seen[0].1, "first",
+        "the first call keeps its result: {seen:?}"
+    );
+    assert!(
+        seen[1].1.contains("interrupted"),
+        "only the call that never ran is answered as interrupted: {seen:?}"
+    );
+    assert_eq!(
+        seen[2].1, "third",
+        "the call that completed beside the first keeps its own result: {seen:?}"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_a_preresolved_call_sharing_an_id_lands_under_its_own_call() {
+    use crate::testing::MockResponse;
+
+    // The model asked for a known tool and an unknown one, neither with an id.
+    // The unknown call's result is preresolved, and the driver commits every
+    // preresolved result before it dispatches anything.
+    let checkpoint =
+        checkpoint_owing_calls_advertising(&[("", "echo"), ("", "ghost")], &[], &["echo"]);
+    let mut resumed = resumed_over(
+        checkpoint,
+        vec![MockResponse {
+            text: "done".to_string(),
+            tool_call: None,
+            stop_reason: "end_turn".to_string(),
+        }],
+    );
+    resumed.tool_registry().register(EchoTool);
+
+    resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect("the settle completes");
+
+    let seen = result_texts(&resumed.machine.history()[2]);
+    assert_eq!(seen.len(), 2, "both calls are answered: {seen:?}");
+    assert!(
+        seen[0].1.starts_with("Echo"),
+        "the dispatched call's result comes first, as the model ordered the calls: {seen:?}"
+    );
+    assert_eq!(
+        seen[1].1, "tool 'ghost' is not available",
+        "and the preresolved one second"
     );
 }
 

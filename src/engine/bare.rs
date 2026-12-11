@@ -2884,9 +2884,12 @@ impl<C: ApiClient> BareLoop<C> {
     /// the error and saying the call's completion is unknown, the way an
     /// unknown name gets its synthetic one; a call whose result the batch
     /// had already committed keeps that result, because dispatch commits
-    /// every result to the machine as it completes. The real and the
-    /// interruption results then reach the history together, as one message
-    /// in call order, and nothing is dispatched again. Must run before
+    /// every result to the machine as it completes. Each answer is committed
+    /// at its call's own place in the phase rather than by the call's id, which
+    /// two calls of one response may share, so a completed call is never the
+    /// one answered as interrupted. The real and the interruption results then
+    /// reach the history together, as one message in call order, and nothing
+    /// is dispatched again. Must run before
     /// [`set_error_state`](Self::set_error_state) makes the machine
     /// terminal, since a terminal machine accepts no results.
     fn answer_unsettled_calls(&mut self, error: &LoopError) {
@@ -2894,23 +2897,20 @@ impl<C: ApiClient> BareLoop<C> {
         else {
             return;
         };
-        let parts = calls
-            .iter()
-            .map(|pending| {
-                let call = &pending.call;
-                MessagePart::tool_result(
-                    call.id.clone(),
-                    call.tool.clone(),
-                    crate::message::ToolContent::Text(format!(
-                        "interrupted: the run stopped before this call's result was \
-                         recorded ({error}); whether the tool ran is unknown"
-                    )),
-                    true,
-                )
-            })
-            .collect();
-        self.machine
-            .tool_results(vec![Message::new(Role::User, parts)]);
+        for pending in calls {
+            let call = &pending.call;
+            let part = MessagePart::tool_result(
+                call.id.clone(),
+                call.tool.clone(),
+                crate::message::ToolContent::Text(format!(
+                    "interrupted: the run stopped before this call's result was \
+                     recorded ({error}); whether the tool ran is unknown"
+                )),
+                true,
+            );
+            self.machine
+                .tool_result_at(pending.position(), Message::new(Role::User, vec![part]));
+        }
     }
 
     /// Assert that the loop has not started running yet.
@@ -3029,10 +3029,11 @@ impl<C: ApiClient> BareLoop<C> {
     async fn dispatch_and_record(
         &mut self,
         tool_calls: &[ToolCall],
+        positions: &[usize],
         turn: usize,
         accounting: &TurnAccounting,
     ) -> Result<usize, LoopError> {
-        let result = self.dispatch_tools(tool_calls, turn).await;
+        let result = self.dispatch_tools(tool_calls, positions, turn).await;
         let turn_duration = self.managers.clock().elapsed_since(accounting.start);
         match result {
             Ok(results) => Ok(results.len()),
@@ -3079,15 +3080,17 @@ impl<C: ApiClient> BareLoop<C> {
 
     /// Commit one dispatch result to the machine as soon as it completes.
     ///
-    /// The result becomes a single-part user message and is committed
-    /// through [`tool_result`](crate::engine::core::LoopMachine::tool_result)
-    /// under the call it answers; the machine assembles the phase's results
-    /// into the one message the model will see when the last of them lands.
-    fn commit_dispatch_result(&mut self, result: &ToolDispatchResult) {
-        self.machine.tool_result(Message::new(
-            Role::User,
-            vec![Self::tool_result_part(result.clone())],
-        ));
+    /// The result becomes a single-part user message and is committed through
+    /// [`tool_result_at`](crate::engine::core::LoopMachine::tool_result_at)
+    /// under the call at `position` of the phase — by its place, not by the
+    /// call's id, which two calls of one response may share; the machine
+    /// assembles the phase's results into the one message the model will see
+    /// when the last of them lands.
+    fn commit_dispatch_result(&mut self, result: &ToolDispatchResult, position: usize) {
+        self.machine.tool_result_at(
+            position,
+            Message::new(Role::User, vec![Self::tool_result_part(result.clone())]),
+        );
     }
 
     /// Record the terminal outcome for a propagated error on the machine.
@@ -3795,8 +3798,10 @@ impl<C: ApiClient> BareLoop<C> {
     /// dispatches the other calls, committing each result to the machine as
     /// it completes; the machine assembles them all, when the last lands,
     /// into a single user [`Message`] in the order the model requested the
-    /// calls. One turn yields one user message regardless of how the results
-    /// were produced, which is the shape providers expect. The turn's
+    /// calls. Every result is committed at its call's place in the phase,
+    /// never by the call's id, which two calls of one response may share. One
+    /// turn yields one user message regardless of how the results were
+    /// produced, which is the shape providers expect. The turn's
     /// success `on_turn_end` fires after the
     /// results are recorded and the context-size estimate refreshed, so the
     /// event's figure includes this turn's tool results even when the turn
@@ -3826,6 +3831,7 @@ impl<C: ApiClient> BareLoop<C> {
             .unwrap_or_else(|| self.managers.clock().monotonic());
         let mut tool_calls: Vec<ToolCall> = Vec::with_capacity(calls.len());
         let mut dispatch_calls: Vec<ToolCall> = Vec::new();
+        let mut dispatch_positions: Vec<usize> = Vec::new();
         let served = self.served_turn(turn);
         let usage = served.map_or_else(TurnUsage::zeros, |t| TurnUsage {
             input_tokens: t.input_tokens,
@@ -3847,21 +3853,22 @@ impl<C: ApiClient> BareLoop<C> {
 
         for pending in calls {
             tool_calls.push(pending.call.clone());
-            match &pending.preresolved_result {
-                Some(message) => {
-                    debug_assert!(
-                        message.parts.len() == 1,
-                        "preresolved result must be single-part"
-                    );
-                    self.machine.tool_result(message.clone());
-                }
-                None => dispatch_calls.push(pending.call.clone()),
+            if let Some(message) = &pending.preresolved_result {
+                debug_assert!(
+                    message.parts.len() == 1,
+                    "preresolved result must be single-part"
+                );
+                self.machine
+                    .tool_result_at(pending.position(), message.clone());
+            } else {
+                dispatch_calls.push(pending.call.clone());
+                dispatch_positions.push(pending.position());
             }
         }
 
         self.notify_tool_calls_received(turn, &tool_calls);
         let committed = self
-            .dispatch_and_record(&dispatch_calls, turn, &accounting)
+            .dispatch_and_record(&dispatch_calls, &dispatch_positions, turn, &accounting)
             .await?;
         let turn_duration = self.managers.clock().elapsed_since(accounting.start);
 

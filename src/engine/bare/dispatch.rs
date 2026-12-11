@@ -424,7 +424,10 @@ impl<C: ApiClient> BareLoop<C> {
     /// that fails therefore leaves the calls it had already answered with
     /// their results on the machine, and only the ones still owed without.
     /// The return value carries every result in call order on success and
-    /// only the error on failure.
+    /// only the error on failure. `positions` carries each call's place in its
+    /// tool phase, one per call, so a result is committed under its own call
+    /// however the waves order the commits — never by the call's id, which two
+    /// calls of one response may share.
     ///
     /// # Errors
     ///
@@ -434,14 +437,17 @@ impl<C: ApiClient> BareLoop<C> {
     pub(super) async fn dispatch_tools(
         &mut self,
         tool_calls: &[ToolCall],
+        positions: &[usize],
         turn_idx: usize,
     ) -> Result<Vec<ToolDispatchResult>, LoopError> {
         match self.dispatch_mode().mode {
             crate::config::ParallelMode::Parallel => {
-                self.dispatch_tools_parallel(tool_calls, turn_idx).await
+                self.dispatch_tools_parallel(tool_calls, positions, turn_idx)
+                    .await
             }
             crate::config::ParallelMode::Sequential => {
-                self.dispatch_tools_sequential(tool_calls, turn_idx).await
+                self.dispatch_tools_sequential(tool_calls, positions, turn_idx)
+                    .await
             }
         }
     }
@@ -464,15 +470,16 @@ impl<C: ApiClient> BareLoop<C> {
     async fn dispatch_tools_sequential(
         &mut self,
         tool_calls: &[ToolCall],
+        positions: &[usize],
         turn_idx: usize,
     ) -> Result<Vec<ToolDispatchResult>, LoopError> {
         let mut results = Vec::with_capacity(tool_calls.len());
-        for call in tool_calls {
+        for (index, call) in tool_calls.iter().enumerate() {
             if self.is_cancelled() {
                 return Err(LoopError::Cancelled);
             }
             let result = self.execute_tool_call(call.clone(), turn_idx).await?;
-            self.commit_dispatch_result(&result);
+            self.commit_dispatch_result(&result, Self::phase_position(positions, index));
             results.push(result);
         }
         Ok(results)
@@ -514,10 +521,13 @@ impl<C: ApiClient> BareLoop<C> {
     async fn dispatch_tools_parallel(
         &mut self,
         tool_calls: &[ToolCall],
+        positions: &[usize],
         turn_idx: usize,
     ) -> Result<Vec<ToolDispatchResult>, LoopError> {
         if tool_calls.len() < 2 {
-            return self.dispatch_tools_sequential(tool_calls, turn_idx).await;
+            return self
+                .dispatch_tools_sequential(tool_calls, positions, turn_idx)
+                .await;
         }
 
         let plan = ToolDependencyGraph::from_calls(tool_calls, &self.tools).plan();
@@ -565,7 +575,7 @@ impl<C: ApiClient> BareLoop<C> {
             }
             for &idx in wave {
                 if let Some(Some(result)) = results.get(idx) {
-                    self.commit_dispatch_result(result);
+                    self.commit_dispatch_result(result, Self::phase_position(positions, idx));
                 }
             }
             if let Some(error) = failure {
@@ -583,6 +593,20 @@ impl<C: ApiClient> BareLoop<C> {
                 r.unwrap_or_else(|| Self::missing_result(tool_calls.get(idx)))
             })
             .collect())
+    }
+
+    /// The place in its tool phase of the call at `index` of a dispatched
+    /// batch.
+    ///
+    /// One position per call is the caller's contract. A batch that carries
+    /// none falls back to the index itself, which is the position only when
+    /// the batch is the whole phase.
+    fn phase_position(positions: &[usize], index: usize) -> usize {
+        debug_assert!(
+            index < positions.len(),
+            "one phase position per dispatched call"
+        );
+        positions.get(index).copied().unwrap_or(index)
     }
 
     /// Build the defensive soft-error result for a parallel-dispatch slot that
@@ -1854,6 +1878,11 @@ mod tests {
         }
     }
 
+    /// Phase positions for a batch that is a whole phase: its own order.
+    fn in_phase_order(calls: &[ToolCall]) -> Vec<usize> {
+        (0..calls.len()).collect()
+    }
+
     fn safe_tool(name: &str) -> crate::tool::FnTool {
         crate::tool::FnTool::new(
             name.into(),
@@ -2105,7 +2134,7 @@ mod tests {
             make_call("3", "slow", Value::Null),
         ];
         let results = bare
-            .dispatch_tools(&calls, 0)
+            .dispatch_tools(&calls, &in_phase_order(&calls), 0)
             .await
             .expect("should succeed");
         assert_eq!(results.len(), 3);
@@ -2162,7 +2191,7 @@ mod tests {
             make_call("3", "b", Value::Null),
         ];
         let results = bare
-            .dispatch_tools(&calls, 0)
+            .dispatch_tools(&calls, &in_phase_order(&calls), 0)
             .await
             .expect("should succeed");
         assert_eq!(results.len(), 3);
@@ -2193,7 +2222,7 @@ mod tests {
             make_call("3", "ok", Value::Null),
         ];
         let results = bare
-            .dispatch_tools(&calls, 0)
+            .dispatch_tools(&calls, &in_phase_order(&calls), 0)
             .await
             .expect("soft errors should not fail the batch");
         assert_eq!(results.len(), 3);
@@ -2246,7 +2275,7 @@ mod tests {
         });
 
         let err = bare
-            .dispatch_tools(&calls, 0)
+            .dispatch_tools(&calls, &in_phase_order(&calls), 0)
             .await
             .expect_err("hard error should abort the batch");
         assert!(
@@ -2274,7 +2303,7 @@ mod tests {
             make_call("2", "a", Value::Null),
         ];
         let results = bare
-            .dispatch_tools(&calls, 0)
+            .dispatch_tools(&calls, &in_phase_order(&calls), 0)
             .await
             .expect("should succeed");
         assert_eq!(results.len(), 2);
@@ -2318,7 +2347,10 @@ mod tests {
         let cancelled = Arc::clone(&bare.cancelled);
 
         let calls = vec![make_call("1", "error_tool", Value::Null)];
-        let call_handle = tokio::spawn(async move { bare.dispatch_tools(&calls, 0).await });
+        let call_handle = tokio::spawn(async move {
+            bare.dispatch_tools(&calls, &in_phase_order(&calls), 0)
+                .await
+        });
 
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         cancelled.cancel();
@@ -2410,7 +2442,7 @@ mod tests {
 
         let calls = vec![make_call("1", "error_tool", Value::Null)];
         let _ = bare
-            .dispatch_tools(&calls, 0)
+            .dispatch_tools(&calls, &in_phase_order(&calls), 0)
             .await
             .expect("dispatch should not hard-error");
 

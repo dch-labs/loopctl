@@ -125,9 +125,12 @@ pub struct PendingToolCall {
     /// Where the call sits in its tool phase, numbered when the machine lists
     /// it.
     ///
-    /// Never serialized: it is the call's index among the phase's calls, which
-    /// the machine sets afresh each time it lists the calls still owed.
-    #[serde(skip)]
+    /// Serialized with the call, so a listed step that travels through serde
+    /// keeps every call's place. It is the call's index among the phase's
+    /// calls, which the machine sets afresh each time it lists the calls still
+    /// owed; a snapshot written before the field existed reads zero for every
+    /// call, which that renumbering replaces before any driver reads one.
+    #[serde(default)]
     position: usize,
 }
 
@@ -141,8 +144,9 @@ impl PendingToolCall {
     /// [`tool_result_at`](LoopMachine::tool_result_at) so a result lands under
     /// exactly this call, where two calls of one response may share an id. Set
     /// when the machine lists the call in a
-    /// [`CallTools`](MachineStep::CallTools) step; a value deserialized on its
-    /// own reads as zero.
+    /// [`CallTools`](MachineStep::CallTools) step and serialized with it, so a
+    /// step that travels through serde reports the same places; a value
+    /// deserialized on its own from data older than the field reads as zero.
     ///
     /// # Examples
     ///
@@ -553,8 +557,10 @@ pub struct LoopMachine {
     /// [`full_history`](Self::full_history) — committed plus pending — at that
     /// moment, where it is the last message. Messages only append after it, and
     /// a commit or a salvage moves a prefix of the pending buffer into the
-    /// history without reordering, so the index keeps naming that one message
-    /// until a salvage's dropped tail or a discard removes it. Naming one
+    /// history without reordering, and a rewrite that keeps the message moves
+    /// the index with it (see [`adopt_pruned`](Self::adopt_pruned)), so the
+    /// index keeps naming that one message until a salvage's dropped tail, a
+    /// discard, or a rewrite removes it. Naming one
     /// message is what tells the request apart from an earlier request that
     /// made the very same calls and from a copy injected beside it. `None`
     /// while no phase is open, and on a snapshot written before the field
@@ -943,11 +949,22 @@ impl LoopMachine {
     /// boundary, so every start still addresses its turn. A rewrite of
     /// another length clears them: they would address a conversation
     /// they were never measured against.
+    ///
+    /// The request of an open tool phase is followed through a rewrite of
+    /// another length: one that keeps the message moves the place recorded
+    /// for it, and one that drops it ends the phase there — the results
+    /// committed for its calls and the calls themselves go with the request,
+    /// and the machine stands on [`Start`](MachineState::Start), a parked one
+    /// parked on it. A rewrite that moves no message boundary leaves the
+    /// place as it is.
     pub fn adopt_pruned(&mut self, messages: Vec<Message>, history_len: usize) {
         if self.is_terminal() {
             return;
         }
         let boundaries_kept = messages.len() == self.full_history_len();
+        if !boundaries_kept {
+            self.follow_phase_request(&messages);
+        }
         let split = history_len.min(messages.len());
         let mut history = messages;
         let pending = history.split_off(split);
@@ -1383,23 +1400,75 @@ impl LoopMachine {
     /// step it was holding; the caller has already checked that it is not
     /// terminal.
     fn finish_tool_phase(&mut self) {
-        let parts = self
-            .committed_results
-            .iter()
+        let parts = std::mem::take(&mut self.committed_results)
+            .into_iter()
             .flatten()
-            .flat_map(|message| message.parts.iter().cloned())
+            .flat_map(|message| message.parts)
             .collect::<Vec<_>>();
         if !parts.is_empty() {
             self.pending.push(Message::new(Role::User, parts));
         }
         self.pending_tools.clear();
+        self.owed_calls = None;
+        self.request_at = None;
+        self.rest_at_start();
+    }
+
+    /// End an open tool phase whose request left the conversation.
+    ///
+    /// The results committed for its calls could reach the history only beside
+    /// that request, so they go with it, and the calls with them. The machine
+    /// then stands where any ended phase leaves it.
+    fn retire_phase(&mut self) {
+        self.pending_tools.clear();
         self.committed_results.clear();
         self.owed_calls = None;
         self.request_at = None;
+        self.rest_at_start();
+    }
+
+    /// Leave the machine on [`Start`](MachineState::Start), a parked one
+    /// parked on it in place of the tool step it was holding.
+    fn rest_at_start(&mut self) {
         if let MachineState::Paused { prior } = &mut self.state {
             **prior = MachineState::Start;
         } else {
             self.state = MachineState::Start;
+        }
+    }
+
+    /// Carry the open tool phase's request through a rewrite of the
+    /// conversation.
+    ///
+    /// Runs before `rewritten` replaces the conversation, while the request
+    /// can still be read at the place recorded for it. A rewrite that keeps
+    /// the request finds it again by content, and the recorded place follows
+    /// it: the last message equal to it, since an earlier request that made
+    /// the very same calls is a completed turn that precedes it. A rewrite
+    /// that drops the request, or changes it beyond recognition, ends the
+    /// phase with it through [`retire_phase`](Self::retire_phase). Nothing to
+    /// do while no phase is open.
+    fn follow_phase_request(&mut self, rewritten: &[Message]) {
+        let Some(at) = self.request_at else {
+            return;
+        };
+        let followed = self.full_history().get(at).cloned().and_then(|message| {
+            let calls = message.tool_call_parts().len();
+            let request = serde_json::to_value(message).ok()?;
+            rewritten
+                .iter()
+                .enumerate()
+                .filter(|(_, message)| {
+                    message.tool_call_parts().len() == calls
+                        && serde_json::to_value(message).is_ok_and(|value| value == request)
+                })
+                .map(|(position, _)| position)
+                .next_back()
+        });
+        if let Some(at) = followed {
+            self.request_at = Some(at);
+        } else {
+            self.retire_phase();
         }
     }
 
@@ -3355,6 +3424,132 @@ mod tests {
             ["call-1", "call-2", "call-3"],
             "committed out of order, assembled in call order"
         );
+    }
+
+    #[test]
+    fn a_rewrite_that_keeps_the_request_keeps_the_phase() {
+        let policy = test_policy(5);
+        let mut machine = LoopMachine::from_history(vec![
+            Message::user("an old question"),
+            Message::assistant("an old answer"),
+        ]);
+        machine.accept_input("work");
+        let _ = machine.next_step(policy);
+        let request = calls_response(&["call-1", "call-2"]).message;
+        machine.model_response(calls_response(&["call-1", "call-2"]), 0);
+        machine.tool_result(result_message("call-1", "first"));
+
+        // The two older messages are pruned away and what is left committed.
+        machine.adopt_pruned(vec![Message::user("work"), request], 2);
+        machine.discard_pending();
+
+        assert_eq!(
+            machine.committed_tool_results().count(),
+            1,
+            "the request survived the rewrite, so the result committed for its call stays"
+        );
+        machine.tool_result(result_message("call-2", "second"));
+        assert_eq!(
+            result_ids(machine.pending().last().unwrap()),
+            ["call-1", "call-2"],
+            "and the phase completes on the remaining result"
+        );
+        assert!(
+            matches!(machine.next_step(policy), MachineStep::CallLLM { turn: 1 }),
+            "ready for the next turn over the rewritten conversation"
+        );
+    }
+
+    #[test]
+    fn a_rewrite_that_moves_no_boundary_needs_no_remap() {
+        let mut machine = open_phase(&["call-1", "call-2"]);
+        machine.tool_result(result_message("call-1", "first"));
+
+        machine.adopt_pruned(machine.full_history(), 0);
+        machine.discard_pending();
+
+        assert_eq!(
+            machine.committed_tool_results().count(),
+            0,
+            "the request still sits where it was recorded, in the discarded buffer"
+        );
+    }
+
+    #[test]
+    fn a_rewrite_keeps_the_active_request_not_an_earlier_twin() {
+        let policy = test_policy(5);
+        let mut machine = open_phase(&["call-1", "call-2"]);
+        machine.tool_results(vec![
+            result_message("call-1", "first"),
+            result_message("call-2", "second"),
+        ]);
+        let _ = machine.next_step(policy);
+        machine.model_response(calls_response(&["call-1", "call-2"]), 0);
+        machine.tool_result(result_message("call-1", "again"));
+        let conversation = machine.full_history();
+
+        // Only the prompt is pruned; both requests, identical in content, stay.
+        machine.adopt_pruned(conversation.into_iter().skip(1).collect(), 0);
+
+        let dropped = machine.salvage_pending();
+
+        assert_eq!(dropped.len(), 1, "the active request is the dropped tail");
+        assert_eq!(
+            machine.committed_tool_results().count(),
+            0,
+            "the active request left, and its result with it: the twin is a completed turn"
+        );
+        assert_eq!(machine.history().len(), 3, "{:?}", machine.history());
+    }
+
+    #[test]
+    fn a_rewrite_that_drops_the_request_retires_its_phase() {
+        let policy = test_policy(5);
+        let mut machine = open_phase(&["call-1", "call-2"]);
+        machine.tool_result(result_message("call-1", "first"));
+
+        machine.adopt_pruned(vec![Message::user("work")], 1);
+
+        assert_eq!(
+            machine.committed_tool_results().count(),
+            0,
+            "no result outlives the request it was committed beside"
+        );
+        assert!(
+            matches!(machine.state(), MachineState::Start),
+            "and no phase remains open: {:?}",
+            machine.state()
+        );
+        assert!(
+            matches!(machine.next_step(policy), MachineStep::CallLLM { turn: 1 }),
+            "the machine stands where an ended phase leaves it"
+        );
+    }
+
+    #[test]
+    fn a_listed_step_keeps_its_places_through_serde() {
+        let policy = test_policy(5);
+        let mut machine = open_phase(&["call-1", "call-2", "call-3"]);
+        machine.tool_result(result_message("call-1", "first"));
+        let MachineStep::CallTools { calls, .. } = machine.next_step(policy) else {
+            panic!("two calls are still owed");
+        };
+        let before = positions_of(&calls);
+        let step = MachineStep::CallTools { turn: 0, calls };
+
+        let travelled: MachineStep =
+            serde_json::from_value(serde_json::to_value(&step).expect("serialize"))
+                .expect("a step deserializes as it serialized");
+
+        let MachineStep::CallTools { calls, .. } = travelled else {
+            panic!("the step round-trips as the same step");
+        };
+        assert_eq!(
+            positions_of(&calls),
+            before,
+            "each call keeps its place in the phase"
+        );
+        assert_eq!(before, [1, 2]);
     }
 
     #[test]

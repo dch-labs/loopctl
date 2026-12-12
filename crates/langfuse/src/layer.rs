@@ -1,10 +1,11 @@
-//! The Langfuse layer: classify, parent, and enqueue on span close.
+//! The Langfuse layer: classify, parent, and enqueue.
 //!
 //! Every span carrying the loopctl vocabulary gets a `SpanMeta` extension
 //! at open (trace id for `agent.run`; observation id + inherited trace for
-//! turns/tools), every `record` merges into it, and at close the meta
-//! becomes one ingestion envelope. Metric-target events are the metrics
-//! path's signals and never render here.
+//! turns/tools), and every `record` merges into it. A run's trace is
+//! enqueued the moment the run opens and updated when it closes; every
+//! other span becomes one ingestion envelope at close. Metric-target
+//! events are the metrics path's signals and never render here.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -30,13 +31,17 @@ pub type MetricsSource = Arc<dyn Fn() -> Option<AgentMetrics> + Send + Sync + 's
 
 /// The layer: loopctl spans in, Langfuse ingestion events out.
 ///
-/// Closed runs become traces, their turns and tool calls become nested
-/// observations, and — with a [`MetricsSource`] attached — each run's
-/// score set rides onto its trace. Cloning is cheap: every copy enqueues
-/// through the same [`crate::ingest`] sink.
+/// Runs become traces, created when the run opens and updated when it
+/// closes; their turns and tool calls become nested observations, and —
+/// with a [`MetricsSource`] attached — each run's score set rides onto its
+/// trace at close. Because the trace exists from the run's first moment,
+/// an in-flight run is already on the dashboard with its observations
+/// attached, and a run whose process dies before it ends keeps the trace
+/// it opened instead of orphaning everything under it. Cloning is cheap:
+/// every copy enqueues through the same [`crate::ingest`] sink.
 #[derive(Clone)]
 pub struct LangfuseLayer {
-    /// The shared ingest queue every closed span's envelope rides in.
+    /// The shared ingest queue every envelope rides in.
     ///
     /// Held by value and cloned onto the close path so an envelope can
     /// be enqueued while the visit is still in hand, without borrowing
@@ -95,10 +100,11 @@ impl LangfuseLayer {
 /// What a span accumulated between open and close.
 ///
 /// Inserted as a span extension at open, merged into on every
-/// `record`, and consumed at close to render exactly one ingestion
+/// `record`, and consumed at close to render the span's ingestion
 /// envelope: identity fields for the Langfuse object, first-class
 /// slots routed by [`mapping::first_class`], and everything else as
-/// free-form metadata in key order.
+/// free-form metadata in key order. A run span renders a second time:
+/// its trace is created from what the meta holds at open.
 #[derive(Debug, Clone)]
 struct SpanMeta {
     /// Which Langfuse object kind this span renders as.
@@ -180,14 +186,57 @@ struct SpanMeta {
     /// Whether the span recorded a failure signal.
     ///
     /// Set by an `error.type` field or an `outcome = "error"` record;
-    /// closes the envelope with level `ERROR`.
+    /// closes an observation's envelope with level `ERROR`. A trace has no
+    /// level — the ingestion schema gives it none — so a run's failure
+    /// reaches its trace only as the `outcome` and `error.type` its span
+    /// recorded, inside the trace's metadata.
     errored: bool,
 
     /// When the span opened.
     ///
     /// Stamps the envelope's start time; the end time is read at close,
-    /// when the envelope renders.
+    /// when the envelope renders. A trace's create and update events
+    /// both stamp it, so the trace keeps the time its run opened.
     start: SystemTime,
+}
+
+/// The ingestion body of a run's trace, from what its span holds.
+///
+/// One builder for both of the trace's events, each a `trace-create`: the
+/// legacy ingestion endpoint has no trace update event, and a second create
+/// for the same id is how a trace is updated. The first goes out when the
+/// run opens, carrying what the span holds then — the session, the model,
+/// and the opening fields. The second goes out when the run closes, under a
+/// fresh event id and the same trace id, carrying the same body built again,
+/// so it holds everything recorded since: the outcome, the duration, and
+/// the error type when the run failed. Sending the whole body both times
+/// means the close stands however the server merges the two. The body
+/// holds only what the endpoint reads off a trace — there is no `level` on
+/// a trace, so a failure rides in the metadata instead.
+fn trace_body(meta: &SpanMeta) -> serde_json::Value {
+    let mut metadata =
+        serde_json::Map::<String, serde_json::Value>::from_iter(meta.metadata.clone());
+    if let Some(model) = &meta.model {
+        metadata.insert(
+            "model".to_string(),
+            serde_json::Value::String(model.clone()),
+        );
+    }
+    let mut body = serde_json::json!({
+        "id": meta.trace_id,
+        "timestamp": ingest::rfc3339(meta.start),
+        "name": meta.name,
+        "tags": ["loopctl"],
+        "metadata": serde_json::Value::Object(metadata),
+    });
+    if let Some(session) = &meta.session_id {
+        ingest::set(
+            &mut body,
+            "sessionId",
+            serde_json::Value::String(session.clone()),
+        );
+    }
+    body
 }
 
 impl SpanMeta {
@@ -383,6 +432,10 @@ where
         for (key, value) in collected(attrs) {
             meta.absorb(&key, value);
         }
+        if matches!(meta.target, LangfuseTarget::Trace) {
+            self.sink
+                .push(ingest::envelope("trace-create", &trace_body(&meta)));
+        }
         let mut extensions = span.extensions_mut();
         extensions.insert(meta);
     }
@@ -412,29 +465,8 @@ where
         let Some(meta) = meta else { return };
         match meta.target {
             LangfuseTarget::Trace => {
-                let mut metadata =
-                    serde_json::Map::<String, serde_json::Value>::from_iter(meta.metadata);
-                if let Some(model) = meta.model {
-                    metadata.insert("model".to_string(), serde_json::Value::String(model));
-                }
-                let mut body = serde_json::json!({
-                    "id": meta.trace_id,
-                    "timestamp": ingest::rfc3339(meta.start),
-                    "name": meta.name,
-                    "tags": ["loopctl"],
-                    "metadata": serde_json::Value::Object(metadata),
-                });
-                if let Some(session) = meta.session_id {
-                    ingest::set(&mut body, "sessionId", serde_json::Value::String(session));
-                }
-                if meta.errored {
-                    ingest::set(
-                        &mut body,
-                        "level",
-                        serde_json::Value::String("ERROR".to_string()),
-                    );
-                }
-                self.sink.push(ingest::envelope("trace-create", &body));
+                self.sink
+                    .push(ingest::envelope("trace-create", &trace_body(&meta)));
                 if let Some(source) = &self.metrics
                     && let Some(agent) = source()
                 {

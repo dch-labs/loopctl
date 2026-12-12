@@ -10574,7 +10574,10 @@ async fn test_tool_result_message_format() {
         gate: None,
     }];
 
-    let parts = BareLoop::<MockClient>::build_tool_result_parts(results);
+    let parts = results
+        .into_iter()
+        .map(BareLoop::<MockClient>::tool_result_part)
+        .collect::<Vec<_>>();
     assert_eq!(parts.len(), 1);
 
     match &parts[0] {
@@ -22663,6 +22666,104 @@ fn checkpoint_paused_before_the_tool_phase(
     }
 }
 
+/// A checkpoint of a loop parked on a tool step that owes `calls` — `(id,
+/// tool)` pairs — with `answered` — `(id, text)` pairs — already committed.
+#[cfg(feature = "testing")]
+fn checkpoint_owing_calls(
+    calls: &[(&str, &str)],
+    answered: &[(&str, &str)],
+) -> crate::engine::core::Checkpoint {
+    let advertised: Vec<&str> = calls.iter().map(|(_, tool)| *tool).collect();
+    checkpoint_owing_calls_advertising(calls, answered, &advertised)
+}
+
+/// [`checkpoint_owing_calls`] over a response that advertised only
+/// `advertised`, so a call to any other tool is left preresolved.
+#[cfg(feature = "testing")]
+fn checkpoint_owing_calls_advertising(
+    calls: &[(&str, &str)],
+    answered: &[(&str, &str)],
+    advertised: &[&str],
+) -> crate::engine::core::Checkpoint {
+    use crate::engine::core::{MachinePolicy, MachineState, ModelResponse, StopReason};
+    let mut machine = LoopMachine::from_history(Vec::new());
+    machine.accept_input("work, then stop cleanly");
+    let _ = machine.next_step(MachinePolicy {
+        max_turns: 5,
+        context_window: 1_000,
+        compact_threshold: 200,
+        auto_compact: false,
+    });
+    machine.model_response(
+        ModelResponse {
+            message: Message::new(
+                Role::Assistant,
+                calls
+                    .iter()
+                    .map(|(id, tool)| MessagePart::tool_call(*id, *tool, json!({})))
+                    .collect(),
+            ),
+            input_tokens: 5,
+            output_tokens: 5,
+            stop_reason: StopReason::ToolCall,
+            available_tools: advertised.iter().map(|tool| (*tool).to_string()).collect(),
+        },
+        0,
+    );
+    for (id, text) in answered {
+        machine.tool_result(Message::new(
+            Role::User,
+            vec![MessagePart::tool_result(
+                *id,
+                "echo",
+                ToolContent::Text(text.to_string()),
+                false,
+            )],
+        ));
+    }
+    assert!(
+        matches!(machine.state(), MachineState::AwaitingTools { .. }),
+        "the machine stands on its tool step"
+    );
+    machine.commit_pending();
+    assert!(machine.park(), "a machine between steps parks");
+    crate::engine::core::Checkpoint {
+        machine,
+        session_id: uuid::Uuid::new_v4(),
+        run: Run {
+            paused_at: Some(1),
+            end: Some(std::time::Instant::now()),
+            turns: vec![crate::engine::core::Turn {
+                index: 0,
+                input: "work, then stop cleanly".to_string(),
+                output: String::new(),
+                tool_calls: calls
+                    .iter()
+                    .map(|(id, tool)| crate::engine::core::ToolCall {
+                        id: id.to_string(),
+                        tool: tool.to_string(),
+                        input: json!({}),
+                    })
+                    .collect(),
+                input_tokens: 5,
+                output_tokens: 5,
+                cached_input_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                stop_reason: crate::stream::StreamStopReason::ToolCall,
+                transport_fallback: false,
+            }],
+            ..Run::new("work, then stop cleanly", &RunConfig::default())
+        },
+        budget_tallies: None,
+        pending_ask: None,
+        steering_leftovers: Vec::new(),
+        anchor: None,
+        calibration: crate::engine::bare::EstimateCalibration::identity(),
+        last_advertised_surface: None,
+    }
+}
+
 /// A checkpoint of a run paused by its `steer_then_pause` tool, carrying
 /// "the file is generated" as undrained steering.
 #[cfg(feature = "testing")]
@@ -23166,6 +23267,558 @@ async fn test_a_failed_settle_answers_every_owed_call_before_the_run_ends() {
     assert!(
         text.contains("whether the tool ran is unknown"),
         "the model is told the completion is unknown, not that the call never ran: {text}"
+    );
+}
+
+/// The `(call id, text)` of every tool result a message carries.
+#[cfg(feature = "testing")]
+fn result_texts(message: &Message) -> Vec<(String, String)> {
+    message
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            MessagePart::ToolResult {
+                call_id,
+                output: ToolContent::Text(text),
+                ..
+            } => Some((call_id.clone(), text.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_a_loop_resumed_mid_tool_phase_runs_only_the_unanswered_calls() {
+    use crate::testing::{MockApiClient, MockResponse};
+
+    let checkpoint = checkpoint_owing_calls(
+        &[("call-1", "echo"), ("call-2", "echo"), ("call-3", "echo")],
+        &[("call-1", "first"), ("call-2", "second")],
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(
+            MockApiClient::new("test-model").with_responses(vec![MockResponse {
+                text: "resumed answer".to_string(),
+                tool_call: None,
+                stop_reason: "end_turn".to_string(),
+            }]),
+        ),
+        ToolRegistry::new(),
+        LoopManagers::new(),
+    )
+    .expect("resumes");
+    resumed.tool_registry().register(CountingEchoTool {
+        calls: Arc::clone(&calls),
+        steering: None,
+        words: "never offered",
+    });
+
+    resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect("the run resumed mid-phase completes");
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "only the call still owed is dispatched"
+    );
+    let history = resumed.machine.history();
+    assert_eq!(history.len(), 5, "{history:?}");
+    let seen = result_texts(&history[2]);
+    assert_eq!(seen.len(), 3, "every call has its result: {history:?}");
+    assert_eq!(
+        seen[0],
+        ("call-1".to_string(), "first".to_string()),
+        "the result committed before the pause rides on"
+    );
+    assert_eq!(seen[1], ("call-2".to_string(), "second".to_string()));
+    assert_eq!(
+        seen[2].0, "call-3",
+        "and the settled call's result joins them in call order"
+    );
+    assert_ne!(seen[2].1, "second", "it is the fresh result, not a copy");
+    let roles: Vec<Role> = first_request_of(&resumed)
+        .iter()
+        .map(|message| message.role)
+        .collect();
+    assert_eq!(
+        roles,
+        vec![Role::User, Role::Assistant, Role::User, Role::User],
+        "the prompt, the request, one message of results, then the new prompt"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_a_failed_settle_keeps_the_results_committed_before_the_failure() {
+    use crate::testing::MockApiClient;
+
+    let checkpoint = checkpoint_owing_calls(
+        &[("call-1", "echo"), ("call-2", "echo"), ("call-3", "echo")],
+        &[],
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let watcher = Arc::new(CancellingObserver {
+        cancel: OnceLock::new(),
+    });
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(MockApiClient::new("test-model")),
+        ToolRegistry::new(),
+        LoopManagers::new().with_observer(Arc::clone(&watcher) as _),
+    )
+    .expect("resumes");
+    assert!(
+        watcher.cancel.set(resumed.cancel_signal()).is_ok(),
+        "the watcher is armed with the loop's signal"
+    );
+    resumed.tool_registry().register(CountingEchoTool {
+        calls: Arc::clone(&calls),
+        steering: None,
+        words: "never offered",
+    });
+
+    let error = resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect_err("a cancellation between calls ends the settle");
+    assert!(matches!(error, LoopError::Cancelled), "{error:?}");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the first call completed and the rest never ran"
+    );
+    let history = resumed.machine.history();
+    let seen = result_texts(&history[2]);
+    assert_eq!(seen.len(), 3, "every call is answered: {history:?}");
+    assert_eq!(seen[0].0, "call-1");
+    assert!(
+        !seen[0].1.contains("interrupted"),
+        "the call that completed keeps its real result: {}",
+        seen[0].1
+    );
+    for (id, text) in &seen[1..] {
+        assert!(
+            text.contains("interrupted") && text.contains("unknown"),
+            "only the calls left without a result are answered as interrupted: {id}: {text}"
+        );
+    }
+    assert_eq!(
+        (seen[1].0.as_str(), seen[2].0.as_str()),
+        ("call-2", "call-3"),
+        "in call order, after the real result"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_a_live_run_cut_mid_tool_phase_leaves_no_committed_results_behind() {
+    let client = MockClient::new("test-model");
+    let tool_events = vec![
+        StreamEvent::MessageStart(MessageStart {
+            message: MessageMetadata {
+                id: "msg_cut".into(),
+                role: "assistant".into(),
+                model: "test-model".into(),
+            },
+        }),
+        StreamEvent::PartStart(PartStart {
+            index: 0,
+            part: Some(MessagePart::tool_call(
+                "t1",
+                "echo",
+                json!({"message": "first"}),
+            )),
+        }),
+        StreamEvent::PartStop { index: None },
+        StreamEvent::PartStart(PartStart {
+            index: 1,
+            part: Some(MessagePart::tool_call(
+                "t2",
+                "echo",
+                json!({"message": "second"}),
+            )),
+        }),
+        StreamEvent::PartStop { index: None },
+        StreamEvent::MessageDelta(MessageDelta {
+            delta: MessageDeltaPayload {
+                stop_reason: Some("tool_call".to_string()),
+            },
+            usage: Some(Usage::new(50, 20)),
+        }),
+        StreamEvent::MessageStop,
+    ];
+    crate::error::recover_guard(client.responses.lock()).push(tool_events);
+    let watcher = Arc::new(CancellingObserver {
+        cancel: OnceLock::new(),
+    });
+    let registry = ToolRegistry::new();
+    registry.register(EchoTool);
+    let mut agent = BareLoop::new_with_managers(
+        Arc::new(client),
+        registry,
+        make_config(),
+        LoopManagers::new().with_observer(Arc::clone(&watcher) as _),
+    );
+    assert!(
+        watcher.cancel.set(agent.cancel_signal()).is_ok(),
+        "the watcher is armed with the loop's signal: the first call's completion asks for the cut"
+    );
+
+    let error = agent
+        .run("echo twice", &RunConfig::default())
+        .await
+        .expect_err("the cancellation lands between the two calls");
+
+    assert!(matches!(error, LoopError::Cancelled), "{error:?}");
+    let machine = agent.machine();
+    assert_eq!(
+        machine.committed_tool_results().count(),
+        0,
+        "the first call's result went with the request the salvage dropped"
+    );
+    assert_eq!(
+        machine.history().len(),
+        1,
+        "the prompt alone survives the cut: {:?}",
+        machine.history()
+    );
+    let snapshot = serde_json::to_value(machine).expect("the finished machine serializes");
+    assert!(
+        snapshot.get("committed_results").is_none(),
+        "and its snapshot carries none: {snapshot}"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_a_failed_parallel_settle_keeps_the_completed_wave_s_results() {
+    use crate::config::{ParallelDispatchConfig, ParallelMode};
+    use crate::testing::{MockApiClient, MockTool};
+
+    // The pending call is dispatched first. A sequential dispatch would
+    // then never reach the fast call, nothing would ask for the
+    // cancellation, and the slow call's own delay would end the run: the
+    // assertions below fail there, the test does not hang.
+    let checkpoint = checkpoint_owing_calls(&[("call-1", "slow"), ("call-2", "fast")], &[]);
+    let watcher = Arc::new(CancellingObserver {
+        cancel: OnceLock::new(),
+    });
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(MockApiClient::new("test-model")),
+        ToolRegistry::new(),
+        LoopManagers::new().with_observer(Arc::clone(&watcher) as _),
+    )
+    .expect("resumes");
+    assert!(
+        watcher.cancel.set(resumed.cancel_signal()).is_ok(),
+        "the watcher is armed with the loop's signal"
+    );
+    resumed.tool_registry().register(
+        MockTool::new("fast", "completes at once, which asks for the cancellation")
+            .with_concurrency_safe(true)
+            .with_result("done"),
+    );
+    resumed.tool_registry().register(
+        MockTool::new("slow", "blocks until cancelled")
+            .with_concurrency_safe(true)
+            .with_delay(Duration::from_secs(10)),
+    );
+    let run_config = RunConfig {
+        parallel_tool_dispatch: ParallelDispatchConfig {
+            mode: ParallelMode::Parallel,
+            max_concurrency: 2,
+        },
+        ..RunConfig::default()
+    };
+
+    let error = resumed
+        .run("continue", &run_config)
+        .await
+        .expect_err("the cancelled wave ends the settle");
+    assert!(matches!(error, LoopError::Cancelled), "{error:?}");
+    let history = resumed.machine.history();
+    let seen = result_texts(&history[2]);
+    assert_eq!(seen.len(), 2, "every call is answered: {history:?}");
+    assert_eq!(seen[0].0, "call-1");
+    assert!(
+        seen[0].1.contains("interrupted"),
+        "the cancelled call is answered as interrupted: {}",
+        seen[0].1
+    );
+    assert_eq!(
+        seen[1],
+        ("call-2".to_string(), "done".to_string()),
+        "the sibling that completed keeps its result, committed with its wave"
+    );
+}
+
+/// A concurrency-safe echo that declares `key` as its resource, so the
+/// parallel planner keeps calls that share a key in separate waves.
+#[cfg(feature = "testing")]
+struct KeyedEchoTool {
+    /// The name the tool is registered under.
+    name: &'static str,
+
+    /// The resource key every call declares.
+    key: &'static str,
+
+    /// The text a call returns.
+    words: &'static str,
+
+    /// How long a call takes before answering.
+    delay: Duration,
+}
+
+#[cfg(feature = "testing")]
+impl Tool for KeyedEchoTool {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn description(&self) -> &'static str {
+        "Echoes its words; safe to run concurrently; keyed"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            tool: self.name.into(),
+            description: "Echoes its words".into(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+        }
+    }
+
+    fn is_concurrency_safe(&self) -> bool {
+        true
+    }
+
+    fn resource_key(&self, _input: &Value) -> Option<String> {
+        Some(self.key.to_string())
+    }
+
+    fn call(
+        &self,
+        _input: Value,
+        _ctx: &ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send + '_>> {
+        Box::pin(async move {
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            Ok(ToolOutput::text(self.words.to_string()))
+        })
+    }
+}
+
+/// Cancels the run once `after` tool calls have completed.
+#[cfg(feature = "testing")]
+struct CancelAfterPosts {
+    /// The run's cancel signal, armed once the loop exists.
+    cancel: OnceLock<Arc<crate::cancel::CancelSignal>>,
+
+    /// How many completed tool calls to let through first.
+    after: usize,
+
+    /// Completed tool calls seen so far.
+    seen: AtomicUsize,
+}
+
+#[cfg(feature = "testing")]
+impl LoopObserver for CancelAfterPosts {
+    fn name(&self) -> &'static str {
+        "cancel-after-posts"
+    }
+
+    fn on_tool_post(&self, _ctx: &crate::observer::ToolPostContext) {
+        let seen = self.seen.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        if seen >= self.after
+            && let Some(cancel) = self.cancel.get()
+        {
+            cancel.cancel();
+        }
+    }
+}
+
+/// A parallel run config over keyed tools: two calls at a time.
+#[cfg(feature = "testing")]
+fn keyed_parallel_run_config() -> RunConfig {
+    use crate::config::{ParallelDispatchConfig, ParallelMode};
+    RunConfig {
+        parallel_tool_dispatch: ParallelDispatchConfig {
+            mode: ParallelMode::Parallel,
+            max_concurrency: 2,
+        },
+        ..RunConfig::default()
+    }
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_results_of_calls_sharing_an_id_reach_their_own_calls_across_parallel_waves() {
+    use crate::testing::MockResponse;
+
+    // Every call carries the id a provider leaves on a call that came without
+    // one. The first and third calls share a resource key with the second but
+    // not with each other, so the planner runs them as one wave and the second
+    // as the next: results are committed first, third, second.
+    let checkpoint = checkpoint_owing_calls(&[("", "one"), ("", "two"), ("", "three")], &[]);
+    let mut resumed = resumed_over(
+        checkpoint,
+        vec![MockResponse {
+            text: "done".to_string(),
+            tool_call: None,
+            stop_reason: "end_turn".to_string(),
+        }],
+    );
+    resumed.tool_registry().register(KeyedEchoTool {
+        name: "one",
+        key: "a",
+        words: "first",
+        delay: Duration::ZERO,
+    });
+    resumed.tool_registry().register(KeyedEchoTool {
+        name: "two",
+        key: "a",
+        words: "second",
+        delay: Duration::ZERO,
+    });
+    resumed.tool_registry().register(KeyedEchoTool {
+        name: "three",
+        key: "b",
+        words: "third",
+        delay: Duration::ZERO,
+    });
+
+    resumed
+        .run("continue", &keyed_parallel_run_config())
+        .await
+        .expect("the settle completes");
+
+    let seen = result_texts(&resumed.machine.history()[2]);
+    assert_eq!(
+        seen.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        ["", "", ""],
+        "the fixture gives every call the same id: {seen:?}"
+    );
+    assert_eq!(
+        seen.iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second", "third"],
+        "each result under its own call, in call order however the waves committed"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_a_completed_call_sharing_an_id_is_not_answered_as_interrupted() {
+    use crate::testing::MockApiClient;
+
+    // The first and third calls run as one wave and the blocking second as the
+    // next. The second completion of the first wave asks for the cancellation,
+    // so the second call never runs and is the only call left owed.
+    let checkpoint = checkpoint_owing_calls(&[("", "one"), ("", "two"), ("", "three")], &[]);
+    let watcher = Arc::new(CancelAfterPosts {
+        cancel: OnceLock::new(),
+        after: 2,
+        seen: AtomicUsize::new(0),
+    });
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(MockApiClient::new("test-model")),
+        ToolRegistry::new(),
+        LoopManagers::new().with_observer(Arc::clone(&watcher) as _),
+    )
+    .expect("resumes");
+    assert!(
+        watcher.cancel.set(resumed.cancel_signal()).is_ok(),
+        "the watcher is armed with the loop's signal"
+    );
+    resumed.tool_registry().register(KeyedEchoTool {
+        name: "one",
+        key: "a",
+        words: "first",
+        delay: Duration::ZERO,
+    });
+    resumed.tool_registry().register(KeyedEchoTool {
+        name: "two",
+        key: "a",
+        words: "second",
+        delay: Duration::from_secs(10),
+    });
+    resumed.tool_registry().register(KeyedEchoTool {
+        name: "three",
+        key: "b",
+        words: "third",
+        delay: Duration::ZERO,
+    });
+
+    let error = resumed
+        .run("continue", &keyed_parallel_run_config())
+        .await
+        .expect_err("the cancelled second wave ends the settle");
+
+    assert!(matches!(error, LoopError::Cancelled), "{error:?}");
+    let history = resumed.machine.history();
+    let seen = result_texts(&history[2]);
+    assert_eq!(seen.len(), 3, "every call is answered: {history:?}");
+    assert_eq!(
+        seen[0].1, "first",
+        "the first call keeps its result: {seen:?}"
+    );
+    assert!(
+        seen[1].1.contains("interrupted"),
+        "only the call that never ran is answered as interrupted: {seen:?}"
+    );
+    assert_eq!(
+        seen[2].1, "third",
+        "the call that completed beside the first keeps its own result: {seen:?}"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_a_preresolved_call_sharing_an_id_lands_under_its_own_call() {
+    use crate::testing::MockResponse;
+
+    // The model asked for a known tool and an unknown one, neither with an id.
+    // The unknown call's result is preresolved, and the driver commits every
+    // preresolved result before it dispatches anything.
+    let checkpoint =
+        checkpoint_owing_calls_advertising(&[("", "echo"), ("", "ghost")], &[], &["echo"]);
+    let mut resumed = resumed_over(
+        checkpoint,
+        vec![MockResponse {
+            text: "done".to_string(),
+            tool_call: None,
+            stop_reason: "end_turn".to_string(),
+        }],
+    );
+    resumed.tool_registry().register(EchoTool);
+
+    resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect("the settle completes");
+
+    let seen = result_texts(&resumed.machine.history()[2]);
+    assert_eq!(seen.len(), 2, "both calls are answered: {seen:?}");
+    assert!(
+        seen[0].1.starts_with("Echo"),
+        "the dispatched call's result comes first, as the model ordered the calls: {seen:?}"
+    );
+    assert_eq!(
+        seen[1].1, "tool 'ghost' is not available",
+        "and the preresolved one second"
     );
 }
 

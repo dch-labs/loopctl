@@ -564,8 +564,9 @@ pub struct LoopMachine {
     /// message is what tells the request apart from an earlier request that
     /// made the very same calls and from a copy injected beside it. `None`
     /// while no phase is open, and on a snapshot written before the field
-    /// existed, whose abandoned phases keep their results until the next run
-    /// accepts input.
+    /// existed — such a phase is placed by its calls when exactly one message
+    /// carries them, and until then keeps its committed results when a run
+    /// ends beneath it and refuses every rewrite of the conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request_at: Option<usize>,
 
@@ -950,27 +951,59 @@ impl LoopMachine {
     /// another length clears them: they would address a conversation
     /// they were never measured against.
     ///
-    /// The request of an open tool phase is followed through a rewrite of
-    /// another length by identity, and a rewrite that leaves it in doubt is
-    /// not adopted: the conversation, the buffer split, and the recorded turn
-    /// starts stay as they were. Where exactly one message equaled the request
-    /// before and exactly one equals it after, that message is the request and
-    /// the place recorded for it moves to it. A rewrite after which nothing
-    /// equals it dropped the request, and the phase ends there — the results
-    /// committed for its calls and the calls themselves go with the request,
-    /// and the machine stands on [`Start`](MachineState::Start), a parked one
-    /// parked on it. Where an equal message existed before or appears more
-    /// than once after — an earlier request that made the very same calls, or
-    /// a copy — which survivor is the request cannot be told, and the rewrite
-    /// is refused. A rewrite that moves no message boundary leaves the place
-    /// as it is.
+    /// The request of an open tool phase is carried through the rewrite, and
+    /// a rewrite that leaves it in doubt is not adopted: nothing is
+    /// installed — the conversation, the buffer split, and the recorded turn
+    /// starts stay as they were — and the phase stays open on the request by
+    /// the place already recorded for it. The rules and their three outcomes
+    /// are [`try_adopt_pruned`](Self::try_adopt_pruned)'s; this method is
+    /// that one without its answer, for a caller that does nothing with it.
     pub fn adopt_pruned(&mut self, messages: Vec<Message>, history_len: usize) {
+        self.try_adopt_pruned(messages, history_len);
+    }
+
+    /// Adopt a pruned conversation, and say whether the rewrite was
+    /// installed.
+    ///
+    /// What [`adopt_pruned`](Self::adopt_pruned) does, with the one answer a
+    /// caller that acted on the pruned feed needs: `false` when the rewrite
+    /// was refused or the machine is terminal, so the conversation stands as
+    /// it did and a token figure measured on the unpruned feed is still the
+    /// right one; `true` once the rewrite is in place, when the figure to
+    /// keep is one recounted from the history as it now stands. A caller
+    /// that does nothing with the answer keeps the older method.
+    ///
+    /// The request of an open tool phase meets the rewrite with one of three
+    /// outcomes:
+    ///
+    /// - **Followed.** A rewrite of the same length that leaves the request
+    ///   message exactly where it was is adopted at once — the reclamation
+    ///   pass's shape, which clears tool results in place and never touches a
+    ///   request. Otherwise the place recorded for the request moves to the
+    ///   one message of its content after the rewrite, when the request was
+    ///   the one message of that content before it as well.
+    /// - **Refused.** An earlier request that made the very same calls, or a
+    ///   copy, surviving beside the request or in its place; a request edited
+    ///   rather than removed — its calls still in the conversation, no
+    ///   message any longer equal to it; a recorded place that addresses no
+    ///   message; or a phase restored from a snapshot written before places
+    ///   were recorded whose request cannot be placed, because fewer or more
+    ///   than one message carry its calls.
+    /// - **Retired.** A rewrite after which the request's calls have left the
+    ///   conversation ends the phase with them: the results committed for
+    ///   the calls and the calls themselves go, and the machine stands on
+    ///   [`Start`](MachineState::Start), a parked one parked on it.
+    ///
+    /// A restored phase is placed before any of this, when exactly one
+    /// message of the conversation carries its calls, and is followed from
+    /// then on; nothing about what it owes changes.
+    pub fn try_adopt_pruned(&mut self, messages: Vec<Message>, history_len: usize) -> bool {
         if self.is_terminal() {
-            return;
+            return false;
         }
         let boundaries_kept = messages.len() == self.full_history_len();
-        if !boundaries_kept && !self.follow_phase_request(&messages) {
-            return;
+        if !self.follow_phase_request(&messages, boundaries_kept) {
+            return false;
         }
         let split = history_len.min(messages.len());
         let mut history = messages;
@@ -980,6 +1013,7 @@ impl LoopMachine {
         if !boundaries_kept {
             self.turn_starts.clear();
         }
+        true
     }
 
     /// Feed a batch of tool-result messages back and end the tool phase.
@@ -1447,48 +1481,88 @@ impl LoopMachine {
     /// Carry the open tool phase's request through a rewrite of the
     /// conversation, and say whether the rewrite may be adopted.
     ///
-    /// Runs before `rewritten` replaces the conversation, while the request
-    /// can still be read at the place recorded for it. The request's identity
-    /// is its content together with nothing else in the conversation sharing
-    /// it: where exactly one message equaled it before and exactly one equals
-    /// it after, that message is the request and the recorded place moves to
-    /// it. Where nothing equals it afterwards the rewrite dropped the request,
-    /// and the phase ends with it through [`retire_phase`](Self::retire_phase).
-    /// Any other count — an earlier request that made the very same calls or
-    /// an injected copy, surviving beside it or alone, or a copy the rewrite
-    /// introduced — leaves which message is the request in doubt, and the
-    /// rewrite is refused. Nothing to follow while no phase is open.
-    fn follow_phase_request(&mut self, rewritten: &[Message]) -> bool {
-        let Some(at) = self.request_at else {
+    /// The outcomes are [`try_adopt_pruned`](Self::try_adopt_pruned)'s. The
+    /// request is known by the place recorded for it, or — for a phase
+    /// restored from a snapshot written before places were recorded — placed
+    /// first by its calls. Identity is content, together with being the one
+    /// message of that content in the conversation. `same_length` lets a
+    /// rewrite that left the request message exactly where it was skip the
+    /// search, which is what keeps the reclamation pass free of it. Nothing
+    /// to follow while no phase is open.
+    fn follow_phase_request(&mut self, rewritten: &[Message], same_length: bool) -> bool {
+        if self.pending_tools.is_empty() {
             return true;
-        };
+        }
         let conversation = self.full_history();
-        let equals = conversation.get(at).cloned().and_then(|message| {
-            let calls = message.tool_call_parts().len();
-            let content = serde_json::to_value(message).ok()?;
-            Some(move |other: &Message| {
-                other.tool_call_parts().len() == calls
-                    && serde_json::to_value(other).is_ok_and(|value| value == content)
-            })
-        });
-        let Some(equals) = equals else {
-            self.retire_phase();
-            return true;
+        if self.request_at.is_none() {
+            self.request_at = Self::request_position(&conversation, &self.pending_tools);
+        }
+        let Some(at) = self.request_at else {
+            return false;
         };
+        let Some(request) = conversation.get(at) else {
+            return false;
+        };
+        if same_length && Self::same_message(rewritten.get(at), Some(request)) {
+            return true;
+        }
+        let equals = |message: &Message| Self::same_message(Some(message), Some(request));
         let before = conversation
             .iter()
             .filter(|message| equals(message))
             .count();
         let after = rewritten.iter().filter(|message| equals(message)).count();
         match (before, after) {
-            (_, 0) => {
-                self.retire_phase();
-                true
-            }
             (1, 1) => {
                 self.request_at = rewritten.iter().position(equals);
                 true
             }
+            (_, 0) => {
+                if Self::request_position(rewritten, &self.pending_tools).is_some() {
+                    return false;
+                }
+                self.retire_phase();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Where the request of the phase `pending` describes sits in `messages`.
+    ///
+    /// The request is the assistant message that asked for exactly those
+    /// calls: the one message whose tool calls carry the phase's call ids, in
+    /// order. `None` when no message does, and when more than one does — an
+    /// earlier request that made the very same calls is a completed turn, and
+    /// which of the two is the request cannot be told.
+    fn request_position(messages: &[Message], pending: &[PendingToolCall]) -> Option<usize> {
+        let mut found = None;
+        for (position, message) in messages.iter().enumerate() {
+            let calls = message.tool_call_parts();
+            let same = calls.len() == pending.len()
+                && calls
+                    .iter()
+                    .zip(pending)
+                    .all(|((id, ..), pending)| *id == pending.call.id);
+            if same {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(position);
+            }
+        }
+        found
+    }
+
+    /// Whether two messages carry the same content.
+    ///
+    /// `Message` has no equality, so both are compared as the JSON they
+    /// serialize to. A message that is missing or does not serialize is
+    /// never equal to another.
+    fn same_message(left: Option<&Message>, right: Option<&Message>) -> bool {
+        match (left, right) {
+            (Some(left), Some(right)) => serde_json::to_value(left)
+                .is_ok_and(|left| serde_json::to_value(right).is_ok_and(|right| left == right)),
             _ => false,
         }
     }
@@ -3615,6 +3689,154 @@ mod tests {
             "each call keeps its place in the phase"
         );
         assert_eq!(before, [1, 2]);
+    }
+
+    /// A machine holding an open phase whose recorded request place was
+    /// dropped from its snapshot, as one written before the field reads.
+    fn machine_without_a_recorded_request(machine: &LoopMachine) -> LoopMachine {
+        let mut snapshot = serde_json::to_value(machine).expect("serialize");
+        snapshot
+            .as_object_mut()
+            .expect("a machine serializes as an object")
+            .remove("request_at");
+        serde_json::from_value(snapshot).expect("a snapshot without the place deserializes")
+    }
+
+    #[test]
+    fn a_rewrite_that_edits_the_request_keeps_the_phase_and_is_refused() {
+        let mut machine = open_phase(&["call-1", "call-2"]);
+        machine.tool_result(result_message("call-1", "first"));
+        let mut edited = calls_response(&["call-1", "call-2"]).message;
+        edited
+            .parts
+            .insert(0, MessagePart::text("edited since the run opened"));
+
+        machine.adopt_pruned(vec![edited], 1);
+
+        assert_eq!(
+            machine.full_history().len(),
+            2,
+            "the request was edited, not removed, so the rewrite is refused and the conversation stands"
+        );
+        assert_eq!(
+            machine.pending().len(),
+            2,
+            "nothing of the rewrite was installed"
+        );
+        assert_eq!(
+            machine.committed_tool_results().count(),
+            1,
+            "and the result committed beside the request stays with it"
+        );
+        assert!(
+            matches!(machine.state(), MachineState::AwaitingTools { turn: 0 }),
+            "the phase stays open on its request: {:?}",
+            machine.state()
+        );
+    }
+
+    #[test]
+    fn an_equal_length_rewrite_that_moves_the_request_follows_it() {
+        let mut machine = open_phase(&["call-1", "call-2"]);
+        machine.tool_result(result_message("call-1", "first"));
+
+        // The same two messages, the request first now, and committed.
+        machine.adopt_pruned(
+            vec![
+                calls_response(&["call-1", "call-2"]).message,
+                Message::user("work"),
+            ],
+            1,
+        );
+
+        machine.discard_pending();
+        assert_eq!(
+            machine.committed_tool_results().count(),
+            1,
+            "the request sits in the history: its place moved with it, so nothing was abandoned"
+        );
+        assert_eq!(machine.history().len(), 1);
+    }
+
+    #[test]
+    fn a_restored_phase_without_a_recorded_request_is_placed_by_its_calls() {
+        let mut machine = open_phase(&["call-1", "call-2"]);
+        machine.tool_result(result_message("call-1", "first"));
+        machine.commit_pending();
+        let mut restored = machine_without_a_recorded_request(&machine);
+
+        // The rewrite drops the prompt and keeps the request.
+        restored.adopt_pruned(vec![calls_response(&["call-1", "call-2"]).message], 1);
+
+        assert_eq!(
+            restored.full_history().len(),
+            1,
+            "one message carries the phase's calls, so the request is placed and the rewrite adopted"
+        );
+        restored.discard_pending();
+        assert_eq!(
+            restored.committed_tool_results().count(),
+            1,
+            "the request is in the history, so its result stays"
+        );
+        restored.adopt_pruned(vec![Message::user("work")], 1);
+        assert_eq!(
+            restored.committed_tool_results().count(),
+            0,
+            "placed by its calls, the request is followed from then on"
+        );
+    }
+
+    #[test]
+    fn a_restored_phase_whose_request_cannot_be_placed_refuses_the_rewrite() {
+        let mut machine = machine_with_a_twin_of_the_request();
+        machine.commit_pending();
+        let mut restored = machine_without_a_recorded_request(&machine);
+        let before = restored.full_history();
+
+        // Both requests carry the phase's calls; neither can be named the request.
+        restored.adopt_pruned(before.iter().skip(1).cloned().collect(), 0);
+
+        assert_eq!(
+            restored.full_history().len(),
+            before.len(),
+            "which message is the request cannot be told, so the rewrite is refused"
+        );
+        assert_eq!(
+            restored.committed_tool_results().count(),
+            1,
+            "and the result committed beside the request stays"
+        );
+    }
+
+    #[test]
+    fn try_adopt_pruned_reports_whether_the_rewrite_was_installed() {
+        let mut machine = machine_with_a_twin_of_the_request();
+        let before = machine.full_history();
+        assert!(
+            machine.try_adopt_pruned(before.clone(), 0),
+            "the conversation handed back unchanged is adopted: the request is where it was"
+        );
+        assert!(
+            !machine.try_adopt_pruned(before.iter().skip(1).cloned().collect(), 0),
+            "a rewrite that leaves the request in doubt is refused"
+        );
+        assert_eq!(
+            machine.full_history().len(),
+            before.len(),
+            "and installs nothing"
+        );
+
+        let mut machine = open_phase(&["call-1", "call-2"]);
+        assert!(
+            machine.try_adopt_pruned(machine.full_history(), 0),
+            "an untouched rewrite is adopted"
+        );
+        machine.fail(LoopError::Cancelled);
+        assert!(
+            !machine.try_adopt_pruned(vec![Message::user("late")], 0),
+            "a terminal machine installs nothing"
+        );
     }
 
     #[test]

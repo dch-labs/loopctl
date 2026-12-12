@@ -951,19 +951,26 @@ impl LoopMachine {
     /// they were never measured against.
     ///
     /// The request of an open tool phase is followed through a rewrite of
-    /// another length: one that keeps the message moves the place recorded
-    /// for it, and one that drops it ends the phase there — the results
+    /// another length by identity, and a rewrite that leaves it in doubt is
+    /// not adopted: the conversation, the buffer split, and the recorded turn
+    /// starts stay as they were. Where exactly one message equaled the request
+    /// before and exactly one equals it after, that message is the request and
+    /// the place recorded for it moves to it. A rewrite after which nothing
+    /// equals it dropped the request, and the phase ends there — the results
     /// committed for its calls and the calls themselves go with the request,
     /// and the machine stands on [`Start`](MachineState::Start), a parked one
-    /// parked on it. A rewrite that moves no message boundary leaves the
-    /// place as it is.
+    /// parked on it. Where an equal message existed before or appears more
+    /// than once after — an earlier request that made the very same calls, or
+    /// a copy — which survivor is the request cannot be told, and the rewrite
+    /// is refused. A rewrite that moves no message boundary leaves the place
+    /// as it is.
     pub fn adopt_pruned(&mut self, messages: Vec<Message>, history_len: usize) {
         if self.is_terminal() {
             return;
         }
         let boundaries_kept = messages.len() == self.full_history_len();
-        if !boundaries_kept {
-            self.follow_phase_request(&messages);
+        if !boundaries_kept && !self.follow_phase_request(&messages) {
+            return;
         }
         let split = history_len.min(messages.len());
         let mut history = messages;
@@ -1438,37 +1445,51 @@ impl LoopMachine {
     }
 
     /// Carry the open tool phase's request through a rewrite of the
-    /// conversation.
+    /// conversation, and say whether the rewrite may be adopted.
     ///
     /// Runs before `rewritten` replaces the conversation, while the request
-    /// can still be read at the place recorded for it. A rewrite that keeps
-    /// the request finds it again by content, and the recorded place follows
-    /// it: the last message equal to it, since an earlier request that made
-    /// the very same calls is a completed turn that precedes it. A rewrite
-    /// that drops the request, or changes it beyond recognition, ends the
-    /// phase with it through [`retire_phase`](Self::retire_phase). Nothing to
-    /// do while no phase is open.
-    fn follow_phase_request(&mut self, rewritten: &[Message]) {
+    /// can still be read at the place recorded for it. The request's identity
+    /// is its content together with nothing else in the conversation sharing
+    /// it: where exactly one message equaled it before and exactly one equals
+    /// it after, that message is the request and the recorded place moves to
+    /// it. Where nothing equals it afterwards the rewrite dropped the request,
+    /// and the phase ends with it through [`retire_phase`](Self::retire_phase).
+    /// Any other count — an earlier request that made the very same calls or
+    /// an injected copy, surviving beside it or alone, or a copy the rewrite
+    /// introduced — leaves which message is the request in doubt, and the
+    /// rewrite is refused. Nothing to follow while no phase is open.
+    fn follow_phase_request(&mut self, rewritten: &[Message]) -> bool {
         let Some(at) = self.request_at else {
-            return;
+            return true;
         };
-        let followed = self.full_history().get(at).cloned().and_then(|message| {
+        let conversation = self.full_history();
+        let equals = conversation.get(at).cloned().and_then(|message| {
             let calls = message.tool_call_parts().len();
-            let request = serde_json::to_value(message).ok()?;
-            rewritten
-                .iter()
-                .enumerate()
-                .filter(|(_, message)| {
-                    message.tool_call_parts().len() == calls
-                        && serde_json::to_value(message).is_ok_and(|value| value == request)
-                })
-                .map(|(position, _)| position)
-                .next_back()
+            let content = serde_json::to_value(message).ok()?;
+            Some(move |other: &Message| {
+                other.tool_call_parts().len() == calls
+                    && serde_json::to_value(other).is_ok_and(|value| value == content)
+            })
         });
-        if let Some(at) = followed {
-            self.request_at = Some(at);
-        } else {
+        let Some(equals) = equals else {
             self.retire_phase();
+            return true;
+        };
+        let before = conversation
+            .iter()
+            .filter(|message| equals(message))
+            .count();
+        let after = rewritten.iter().filter(|message| equals(message)).count();
+        match (before, after) {
+            (_, 0) => {
+                self.retire_phase();
+                true
+            }
+            (1, 1) => {
+                self.request_at = rewritten.iter().position(equals);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -3475,21 +3496,38 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_rewrite_keeps_the_active_request_not_an_earlier_twin() {
-        let policy = test_policy(5);
+    /// A machine whose second turn requested the very same calls as its
+    /// first, with a result committed for the active request.
+    fn machine_with_a_twin_of_the_request() -> LoopMachine {
         let mut machine = open_phase(&["call-1", "call-2"]);
         machine.tool_results(vec![
             result_message("call-1", "first"),
             result_message("call-2", "second"),
         ]);
-        let _ = machine.next_step(policy);
+        let _ = machine.next_step(test_policy(5));
         machine.model_response(calls_response(&["call-1", "call-2"]), 0);
         machine.tool_result(result_message("call-1", "again"));
-        let conversation = machine.full_history();
+        machine
+    }
 
-        // Only the prompt is pruned; both requests, identical in content, stay.
-        machine.adopt_pruned(conversation.into_iter().skip(1).collect(), 0);
+    #[test]
+    fn a_rewrite_that_leaves_the_request_in_doubt_is_not_adopted() {
+        let mut machine = machine_with_a_twin_of_the_request();
+        let before = machine.full_history();
+
+        // Both requests, identical in content, survive the rewrite.
+        machine.adopt_pruned(before.iter().skip(1).cloned().collect(), 0);
+
+        assert_eq!(
+            machine.full_history().len(),
+            before.len(),
+            "which survivor is the request cannot be told, so the conversation stays as it was"
+        );
+        assert!(
+            matches!(machine.state(), MachineState::AwaitingTools { turn: 1 }),
+            "and the phase stays open on its request: {:?}",
+            machine.state()
+        );
 
         let dropped = machine.salvage_pending();
 
@@ -3497,9 +3535,36 @@ mod tests {
         assert_eq!(
             machine.committed_tool_results().count(),
             0,
-            "the active request left, and its result with it: the twin is a completed turn"
+            "its result goes with it, found by the place recorded before the rewrite"
         );
-        assert_eq!(machine.history().len(), 3, "{:?}", machine.history());
+    }
+
+    #[test]
+    fn a_rewrite_that_keeps_only_a_twin_is_not_adopted() {
+        let mut machine = machine_with_a_twin_of_the_request();
+        machine.commit_pending();
+        let before = machine.full_history();
+
+        // The rewrite drops the active request and keeps its earlier twin.
+        machine.adopt_pruned(before.iter().take(4).cloned().collect(), 4);
+
+        assert_eq!(
+            machine.full_history().len(),
+            before.len(),
+            "the lone survivor may be the twin, so the conversation stays as it was"
+        );
+        machine.discard_pending();
+        assert_eq!(
+            machine.committed_tool_results().count(),
+            1,
+            "the request is still in the history, so its result stays with it"
+        );
+        machine.tool_result(result_message("call-2", "second again"));
+        assert_eq!(
+            result_ids(machine.pending().last().unwrap()),
+            ["call-1", "call-2"],
+            "and the phase completes as if nothing had been rewritten"
+        );
     }
 
     #[test]

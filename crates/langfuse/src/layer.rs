@@ -186,7 +186,10 @@ struct SpanMeta {
     /// Whether the span recorded a failure signal.
     ///
     /// Set by an `error.type` field or an `outcome = "error"` record;
-    /// closes the envelope with level `ERROR`.
+    /// closes an observation's envelope with level `ERROR`. A trace has no
+    /// level — the ingestion schema gives it none — so a run's failure
+    /// reaches its trace only as the `outcome` and `error.type` its span
+    /// recorded, inside the trace's metadata.
     errored: bool,
 
     /// When the span opened.
@@ -199,13 +202,17 @@ struct SpanMeta {
 
 /// The ingestion body of a run's trace, from what its span holds.
 ///
-/// One builder for both of the trace's events. The create goes out when
-/// the run opens, carrying what the span holds then — the session, the
-/// model, and the opening fields. The update goes out when the run
-/// closes, carrying the same body built again, so it holds everything
-/// recorded since and the level when the run failed. Sending the whole
-/// body both times means the update stands whether the server merges
-/// it into the trace or replaces the trace with it.
+/// One builder for both of the trace's events, each a `trace-create`: the
+/// legacy ingestion endpoint has no trace update event, and a second create
+/// for the same id is how a trace is updated. The first goes out when the
+/// run opens, carrying what the span holds then — the session, the model,
+/// and the opening fields. The second goes out when the run closes, under a
+/// fresh event id and the same trace id, carrying the same body built again,
+/// so it holds everything recorded since: the outcome, the duration, and
+/// the error type when the run failed. Sending the whole body both times
+/// means the close stands however the server merges the two. The body
+/// holds only what the endpoint reads off a trace — there is no `level` on
+/// a trace, so a failure rides in the metadata instead.
 fn trace_body(meta: &SpanMeta) -> serde_json::Value {
     let mut metadata =
         serde_json::Map::<String, serde_json::Value>::from_iter(meta.metadata.clone());
@@ -227,13 +234,6 @@ fn trace_body(meta: &SpanMeta) -> serde_json::Value {
             &mut body,
             "sessionId",
             serde_json::Value::String(session.clone()),
-        );
-    }
-    if meta.errored {
-        ingest::set(
-            &mut body,
-            "level",
-            serde_json::Value::String("ERROR".to_string()),
         );
     }
     body
@@ -466,7 +466,7 @@ where
         match meta.target {
             LangfuseTarget::Trace => {
                 self.sink
-                    .push(ingest::envelope("trace-update", &trace_body(&meta)));
+                    .push(ingest::envelope("trace-create", &trace_body(&meta)));
                 if let Some(source) = &self.metrics
                     && let Some(agent) = source()
                 {

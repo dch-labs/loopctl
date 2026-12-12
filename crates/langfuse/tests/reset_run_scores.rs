@@ -228,51 +228,69 @@ async fn a_run_failing_at_manager_reset_scores_its_own_run() {
     );
 
     let events = EVENTS.lock().unwrap().clone();
+    let types: Vec<&str> = events
+        .iter()
+        .filter_map(|event| event["type"].as_str())
+        .collect();
+    assert!(
+        !types.contains(&"trace-update"),
+        "the legacy endpoint has no trace update event: a run's close is a second \
+         create; got {types:?}"
+    );
     let traces: Vec<&Value> = events
         .iter()
         .filter(|event| event["type"] == "trace-create")
         .collect();
-    let updates: Vec<&Value> = events
+    // A trace is created twice: when its run opens, and again when the run
+    // closes, carrying what the run recorded in between — the outcome.
+    let opened: Vec<&&Value> = traces
         .iter()
-        .filter(|event| event["type"] == "trace-update")
+        .filter(|trace| trace["body"]["metadata"].get("outcome").is_none())
+        .collect();
+    let closed: Vec<&&Value> = traces
+        .iter()
+        .filter(|trace| trace["body"]["metadata"].get("outcome").is_some())
         .collect();
     assert_eq!(
-        traces.len(),
+        opened.len(),
         2,
         "one trace per run — the closed failure included"
     );
-    assert!(
-        traces.iter().all(|trace| trace["body"]["level"].is_null()),
-        "a trace is created when its run opens, before anything can fail"
-    );
     assert_eq!(
-        updates.len(),
+        closed.len(),
         2,
-        "each run's close updates the trace it opened"
+        "each run's close is a second create for its trace"
     );
-    let failed_updates: Vec<&&Value> = updates
+    let failed_updates: Vec<&&Value> = closed
         .iter()
-        .filter(|update| update["body"]["level"] == "ERROR")
+        .filter(|close| close["body"]["metadata"]["outcome"] == "error")
+        .copied()
         .collect();
     assert_eq!(
         failed_updates.len(),
         1,
-        "exactly the reset-refused run closes its trace at level ERROR"
+        "exactly the reset-refused run's trace closes on its failure"
+    );
+    assert!(
+        traces
+            .iter()
+            .all(|trace| trace["body"].get("level").is_none()),
+        "a trace has no level: the failure rides in its metadata"
     );
     let failed_id = failed_updates[0]["body"]["id"]
         .as_str()
         .expect("failed trace id");
-    let completed_id = traces
+    let completed_id = opened
         .iter()
         .find(|trace| trace["body"]["id"] != failed_id)
         .and_then(|trace| trace["body"]["id"].as_str())
         .expect("the completed run's trace");
     assert!(
-        updates
+        closed
             .iter()
-            .any(|update| update["body"]["id"] == completed_id
-                && update["body"]["level"].is_null()),
-        "the completed run's close carries no level"
+            .any(|close| close["body"]["id"] == completed_id
+                && close["body"]["metadata"]["outcome"] == "ok"),
+        "the completed run's close records its success"
     );
 
     assert_eq!(

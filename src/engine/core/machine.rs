@@ -1518,7 +1518,10 @@ impl LoopMachine {
                 true
             }
             (_, 0) => {
-                if Self::request_position(rewritten, &self.pending_tools).is_some() {
+                if rewritten
+                    .iter()
+                    .any(|message| Self::carries_calls(message, &self.pending_tools))
+                {
                     return false;
                 }
                 self.retire_phase();
@@ -1531,20 +1534,15 @@ impl LoopMachine {
     /// Where the request of the phase `pending` describes sits in `messages`.
     ///
     /// The request is the assistant message that asked for exactly those
-    /// calls: the one message whose tool calls carry the phase's call ids, in
-    /// order. `None` when no message does, and when more than one does — an
-    /// earlier request that made the very same calls is a completed turn, and
-    /// which of the two is the request cannot be told.
+    /// calls: the one message that carries the phase's call ids
+    /// ([`carries_calls`](Self::carries_calls)). `None` when no message does,
+    /// and when more than one does — an earlier request that made the very
+    /// same calls is a completed turn, and which of the two is the request
+    /// cannot be told.
     fn request_position(messages: &[Message], pending: &[PendingToolCall]) -> Option<usize> {
         let mut found = None;
         for (position, message) in messages.iter().enumerate() {
-            let calls = message.tool_call_parts();
-            let same = calls.len() == pending.len()
-                && calls
-                    .iter()
-                    .zip(pending)
-                    .all(|((id, ..), pending)| *id == pending.call.id);
-            if same {
+            if Self::carries_calls(message, pending) {
                 if found.is_some() {
                     return None;
                 }
@@ -1552,6 +1550,30 @@ impl LoopMachine {
             }
         }
         found
+    }
+
+    /// Whether `message` is a request for exactly the phase's calls.
+    ///
+    /// The message's tool calls must be the phase's call ids, as many of
+    /// each; their order is not consulted, so a request whose calls were
+    /// reordered still carries them. This is the test for whether a phase's
+    /// calls are still in a conversation at all — beside
+    /// [`request_position`](Self::request_position), which additionally
+    /// needs them in one message only — and a rewrite retires a phase only
+    /// when no message carries its calls.
+    fn carries_calls(message: &Message, pending: &[PendingToolCall]) -> bool {
+        let mut carried: Vec<&str> = message
+            .tool_call_parts()
+            .iter()
+            .map(|(id, ..)| *id)
+            .collect();
+        let mut wanted: Vec<&str> = pending
+            .iter()
+            .map(|pending| pending.call.id.as_str())
+            .collect();
+        carried.sort_unstable();
+        wanted.sort_unstable();
+        carried == wanted
     }
 
     /// Whether two messages carry the same content.
@@ -3806,6 +3828,45 @@ mod tests {
             restored.committed_tool_results().count(),
             1,
             "and the result committed beside the request stays"
+        );
+    }
+
+    #[test]
+    fn a_rewrite_that_edits_both_twins_keeps_the_phase_and_is_refused() {
+        let mut machine = machine_with_a_twin_of_the_request();
+        let before = machine.full_history();
+
+        // The prompt is dropped, and both requests — which carry the phase's
+        // calls — are edited, so neither equals the active one any more.
+        let rewritten: Vec<Message> = before
+            .iter()
+            .skip(1)
+            .cloned()
+            .map(|mut message| {
+                if !message.tool_call_parts().is_empty() {
+                    message
+                        .parts
+                        .insert(0, MessagePart::text("edited since the run opened"));
+                }
+                message
+            })
+            .collect();
+        machine.adopt_pruned(rewritten, 0);
+
+        assert_eq!(
+            machine.full_history().len(),
+            before.len(),
+            "the calls are still in the conversation, so the phase is neither retired nor its request followed: the rewrite is refused"
+        );
+        assert_eq!(
+            machine.committed_tool_results().count(),
+            1,
+            "and the result committed beside the request stays"
+        );
+        assert!(
+            matches!(machine.state(), MachineState::AwaitingTools { turn: 1 }),
+            "the phase stays open: {:?}",
+            machine.state()
         );
     }
 

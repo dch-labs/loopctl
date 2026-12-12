@@ -183,27 +183,79 @@ fn echo_then_gate_then_terminal() -> Vec<MockResponse> {
     ]
 }
 
+/// The event types the legacy ingestion endpoint takes from this exporter.
+///
+/// Read off Langfuse v4.94.0's own ingestion schema: a trace has
+/// `trace-create` and nothing else — there is no trace update event, a
+/// second create for the same id is the update — while observations and
+/// scores keep their create events. The mock collector takes anything, so
+/// this list is what keeps a test honest about what a server would take.
+const ACCEPTED_EVENT_TYPES: [&str; 4] = [
+    "trace-create",
+    "generation-create",
+    "span-create",
+    "score-create",
+];
+
+/// The fields the legacy ingestion endpoint reads off a trace.
+///
+/// The same schema's trace body. There is no `level` on a trace: a field
+/// sent beside these is dropped by the server, whatever the event claimed.
+const TRACE_BODY_FIELDS: [&str; 14] = [
+    "id",
+    "timestamp",
+    "name",
+    "externalId",
+    "input",
+    "output",
+    "sessionId",
+    "userId",
+    "environment",
+    "metadata",
+    "release",
+    "version",
+    "public",
+    "tags",
+];
+
+/// Fail when an event is one the server would reject, or a trace body
+/// carries a field it would drop.
+fn assert_the_server_would_take(events: &[Value]) {
+    for event in events {
+        let kind = event["type"].as_str().expect("every event is typed");
+        assert!(
+            ACCEPTED_EVENT_TYPES.contains(&kind),
+            "the legacy endpoint has no `{kind}` event: {event}"
+        );
+        if kind == "trace-create" {
+            let body = event["body"]
+                .as_object()
+                .expect("a trace body is an object");
+            for key in body.keys() {
+                assert!(
+                    TRACE_BODY_FIELDS.contains(&key.as_str()),
+                    "a trace has no `{key}` field, and the server drops it: {body:?}"
+                );
+            }
+        }
+    }
+}
+
 /// The captured events of the run whose trace carries `session_id`, in
 /// capture order: its trace events, and the observations and scores under
 /// its trace id. The file's tests run beside each other on one buffer, so
 /// each reads only its own run.
 fn run_events(session_id: &str) -> Vec<Value> {
     let events = EVENTS.lock().unwrap().clone();
-    let is_trace_event = |event: &Value| {
-        matches!(
-            event["type"].as_str(),
-            Some("trace-create" | "trace-update")
-        )
-    };
     let trace_id = events
         .iter()
-        .find(|event| is_trace_event(event) && event["body"]["sessionId"] == session_id)
+        .find(|event| event["type"] == "trace-create" && event["body"]["sessionId"] == session_id)
         .and_then(|event| event["body"]["id"].as_str())
         .map(str::to_string);
     events
         .into_iter()
         .filter(|event| match event["type"].as_str() {
-            Some("trace-create" | "trace-update") => event["body"]["sessionId"] == session_id,
+            Some("trace-create") => event["body"]["sessionId"] == session_id,
             Some("generation-create" | "span-create" | "score-create") => trace_id
                 .as_deref()
                 .is_some_and(|id| event["body"]["traceId"] == id),
@@ -218,6 +270,15 @@ fn position_of(events: &[Value], event: &Value) -> usize {
         .iter()
         .position(|other| std::ptr::eq(other, event))
         .unwrap_or_else(|| panic!("the event belongs to the run: {event}"))
+}
+
+/// The trace events of one run, in capture order: the one that created the
+/// trace when the run opened, and the one that closed it.
+fn trace_events(events: &[Value]) -> Vec<&Value> {
+    events
+        .iter()
+        .filter(|event| event["type"] == "trace-create")
+        .collect()
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -263,6 +324,11 @@ async fn a_run_in_flight_already_has_its_trace() {
             Some(&"trace-create"),
             "the trace is the first event of its run, ahead of everything under it"
         );
+        assert_eq!(
+            trace_events(&events).len(),
+            1,
+            "one create so far: nothing adds to the trace until the run closes"
+        );
         assert_eq!(trace["body"]["name"], "agent.run");
         assert_eq!(
             trace["body"]["sessionId"], probe_session,
@@ -274,9 +340,10 @@ async fn a_run_in_flight_already_has_its_trace() {
         );
         assert_eq!(trace["body"]["tags"][0], "loopctl");
         assert!(
-            trace["body"]["level"].is_null(),
-            "nothing has failed while the run is open"
+            trace["body"]["metadata"].get("outcome").is_none(),
+            "nothing has settled while the run is open"
         );
+        assert_the_server_would_take(&events);
         let turn = events
             .iter()
             .find(|e| e["type"] == "generation-create")
@@ -288,10 +355,6 @@ async fn a_run_in_flight_already_has_its_trace() {
         assert!(
             position_of(&events, trace) < position_of(&events, turn),
             "the trace is queued before the observations of it"
-        );
-        assert!(
-            !types.contains(&"trace-update"),
-            "nothing updates the trace until the run closes: {types:?}"
         );
         release.notify_one();
     });
@@ -307,53 +370,40 @@ async fn a_run_in_flight_already_has_its_trace() {
         "every queued envelope ships before the drain returns"
     );
     let events = run_events(&session_id);
-    let created = events
-        .iter()
-        .find(|e| e["type"] == "trace-create")
-        .expect("the trace created at open");
-    let trace_id = created["body"]["id"].as_str().expect("trace id");
-    let updates: Vec<&Value> = events
-        .iter()
-        .filter(|e| e["type"] == "trace-update" && e["body"]["id"] == trace_id)
-        .collect();
+    assert_the_server_would_take(&events);
+    let creates = trace_events(&events);
+    assert_eq!(creates.len(), 2, "one create at open, one at close");
+    let (opened, closed) = (creates[0], creates[1]);
     assert_eq!(
-        updates.len(),
-        1,
-        "the run's close updates the trace it opened"
+        closed["body"]["id"], opened["body"]["id"],
+        "the close is a second create for the same trace, which the server merges into it"
     );
-    let update = updates[0];
-    assert_eq!(
-        update["body"]["sessionId"], session_id,
-        "the update carries the session again, so it stands whatever the server merges"
+    assert_ne!(
+        closed["id"], opened["id"],
+        "under a fresh event id: the server keeps both"
     );
-    assert_eq!(update["body"]["metadata"]["model"], "test-model");
     assert_eq!(
-        update["body"]["metadata"]["gen_ai.operation.name"], "invoke_agent",
+        closed["body"]["sessionId"], session_id,
+        "the close carries the session again, so it stands whatever the server merges"
+    );
+    assert_eq!(closed["body"]["metadata"]["model"], "test-model");
+    assert_eq!(
+        closed["body"]["metadata"]["gen_ai.operation.name"], "invoke_agent",
         "what the run opened with is still there at close"
     );
-    assert!(
-        update["body"]["metadata"].get("outcome").is_some(),
+    assert_eq!(
+        closed["body"]["metadata"]["outcome"], "ok",
         "what the run recorded after opening reaches the trace at close: {}",
-        update["body"]["metadata"]
-    );
-    assert!(
-        update["body"]["level"].is_null(),
-        "a clean run closes at no level"
+        closed["body"]["metadata"]
     );
     assert_eq!(
-        update["body"]["timestamp"], created["body"]["timestamp"],
+        closed["body"]["timestamp"], opened["body"]["timestamp"],
         "the trace keeps the time its run opened"
     );
-    let created_count = events
-        .iter()
-        .filter(|e| e["type"] == "trace-create")
-        .count();
-    assert_eq!(created_count, 1, "one trace for the one run");
-    drop(guard);
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_run_that_fails_closes_its_open_trace_at_level_error() {
+async fn a_run_that_fails_carries_its_failure_in_its_trace_metadata() {
     let port = spawn_mock();
     let (layer, guard) = install(LangfuseConfig {
         host: format!("http://127.0.0.1:{port}"),
@@ -386,28 +436,23 @@ async fn a_run_that_fails_closes_its_open_trace_at_level_error() {
     );
 
     let events = run_events(&session_id);
-    let created = events
-        .iter()
-        .find(|e| e["type"] == "trace-create")
-        .expect("the trace was created when the run opened");
-    assert!(
-        created["body"]["level"].is_null(),
+    assert_the_server_would_take(&events);
+    let creates = trace_events(&events);
+    assert_eq!(creates.len(), 2, "one create at open, one at close");
+    let (opened, closed) = (creates[0], creates[1]);
+    assert_eq!(
+        opened["body"]["metadata"].get("outcome"),
+        None,
         "a trace opens before anything can fail"
     );
-    let trace_id = created["body"]["id"].as_str().expect("trace id");
-    let update = events
-        .iter()
-        .find(|e| e["type"] == "trace-update" && e["body"]["id"] == trace_id)
-        .unwrap_or_else(|| panic!("the failed run updates its trace at close: {events:?}"));
     assert_eq!(
-        update["body"]["level"], "ERROR",
+        closed["body"]["metadata"]["outcome"], "error",
         "the failure the run recorded reaches its trace at close"
     );
     assert_eq!(
-        update["body"]["metadata"]["error.type"], "api",
+        closed["body"]["metadata"]["error.type"], "api",
         "and so does the error the span recorded: {}",
-        update["body"]["metadata"]
+        closed["body"]["metadata"]
     );
-    assert_eq!(update["body"]["sessionId"], session_id);
-    drop(guard);
+    assert_eq!(closed["body"]["sessionId"], session_id);
 }

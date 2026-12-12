@@ -212,6 +212,10 @@ async fn the_cloud_would_receive_traces_observations_and_scores() {
         .iter()
         .filter(|e| e["type"] == "trace-create")
         .collect();
+    let updates: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "trace-update")
+        .collect();
     let observations: Vec<&Value> = events
         .iter()
         .filter(|e| e["type"] == "span-create" || e["type"] == "generation-create")
@@ -226,13 +230,18 @@ async fn the_cloud_would_receive_traces_observations_and_scores() {
         2,
         "one trace per run — the clean run and the failed one; got types {types:?}"
     );
-    let clean_trace = traces
+    assert!(
+        traces.iter().all(|t| t["body"]["level"].is_null()),
+        "a trace is created when its run opens, before anything can fail"
+    );
+    assert_eq!(
+        updates.len(),
+        2,
+        "each run's close updates the trace it opened"
+    );
+    let errored: Vec<&&Value> = updates
         .iter()
-        .find(|t| t["body"]["level"].is_null())
-        .expect("the clean run's trace carries no level");
-    let errored: Vec<&&Value> = traces
-        .iter()
-        .filter(|t| t["body"]["level"] == "ERROR")
+        .filter(|u| u["body"]["level"] == "ERROR")
         .collect();
     assert_eq!(
         errored.len(),
@@ -242,6 +251,17 @@ async fn the_cloud_would_receive_traces_observations_and_scores() {
     assert_eq!(
         errored[0]["body"]["name"], "agent.run",
         "the ERROR trace is the failed run's"
+    );
+    let failed_trace_id_now = errored[0]["body"]["id"].as_str().expect("failed trace id");
+    let clean_trace = traces
+        .iter()
+        .find(|t| t["body"]["id"] != failed_trace_id_now)
+        .expect("the clean run's trace");
+    assert!(
+        updates
+            .iter()
+            .any(|u| u["body"]["id"] == clean_trace["body"]["id"] && u["body"]["level"].is_null()),
+        "the clean run's close carries no level"
     );
     assert!(
         observations

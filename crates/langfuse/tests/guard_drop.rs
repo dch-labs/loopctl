@@ -52,6 +52,7 @@ async fn guard_drop_on_a_current_thread_runtime_does_not_park() {
         public_key: "pk-test".to_string(),
         secret_key: "sk-test".to_string(),
         batch_size: 100,
+        ..LangfuseConfig::default()
     })
     .expect("install");
     drop(layer);
@@ -81,6 +82,7 @@ async fn guard_drop_on_a_single_worker_multi_thread_runtime_does_not_park() {
         public_key: "pk-test".to_string(),
         secret_key: "sk-test".to_string(),
         batch_size: 100,
+        ..LangfuseConfig::default()
     })
     .expect("install");
     drop(layer);

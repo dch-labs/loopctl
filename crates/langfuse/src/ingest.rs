@@ -27,6 +27,23 @@ use tokio::sync::Notify;
 /// differs.
 const INGEST_PATH: &str = "/api/public/ingestion";
 
+/// The scores API, appended to the configured host.
+///
+/// Langfuse's single-score REST route: one score per request, where the
+/// batched endpoint takes any number. It is the only door a score has to
+/// a trace ingested over `OTLP` — the batch accepts such a score and
+/// never stores it — so the `OpenTelemetry` trace route posts through it.
+const SCORES_PATH: &str = "/api/public/scores";
+
+/// The envelope type of a score bound for the scores API rather than the
+/// batch.
+///
+/// A marker for the flusher, never an event type on the wire: the body
+/// is lifted out and posted on its own. Marking the envelope is what
+/// lets a score ride the same queue, flusher, and shutdown as every
+/// other event — only its door differs.
+pub(crate) const SCORE_DIRECT: &str = "score-direct";
+
 /// Queue capacity; oldest events are evicted past this depth.
 ///
 /// The bound keeps a stalled collector from growing memory without
@@ -53,6 +70,20 @@ pub(crate) fn envelope(event_type: &str, body: &Value) -> Value {
         "timestamp": rfc3339_now(),
         "body": body.clone(),
     })
+}
+
+/// An envelope carrying a score to [`SCORES_PATH`].
+///
+/// Built like every other envelope — id, type, timestamp, body — so the
+/// queue treats it as one more event; the flusher reads
+/// [`is_score_direct`] and posts the body alone.
+pub(crate) fn score_envelope(body: &Value) -> Value {
+    envelope(SCORE_DIRECT, body)
+}
+
+/// Whether `envelope` is a score bound for the scores API.
+pub(crate) fn is_score_direct(envelope: &Value) -> bool {
+    envelope.get("type").and_then(Value::as_str) == Some(SCORE_DIRECT)
 }
 
 /// Insert into a JSON object body without indexing panics.
@@ -331,10 +362,13 @@ pub(crate) fn spawn_flusher(
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap_or_default();
-    let url = format!("{}{INGEST_PATH}", host.trim_end_matches('/'));
+    let base = host.trim_end_matches('/');
+    let url = format!("{base}{INGEST_PATH}");
+    let scores_url = format!("{base}{SCORES_PATH}");
     runtime.spawn(run_flusher(
         client,
         url,
+        scores_url,
         basic_auth(public_key, secret_key),
         batch_size.clamp(1, BUFFER_CAP),
         std::sync::Arc::clone(&buffer),
@@ -353,6 +387,7 @@ pub(crate) fn spawn_flusher(
 async fn run_flusher(
     client: reqwest::Client,
     url: String,
+    scores_url: String,
     auth: String,
     batch_size: usize,
     buffer: std::sync::Arc<Buffer>,
@@ -360,8 +395,11 @@ async fn run_flusher(
     drain_loop(buffer, batch_size, move |batch| {
         let client = client.clone();
         let url = url.clone();
+        let scores_url = scores_url.clone();
         let auth = auth.clone();
-        async move { post(&client, &url, &auth, batch).await }
+        async move {
+            post(&client, &url, &scores_url, &auth, batch).await;
+        }
     })
     .await;
 }
@@ -403,7 +441,11 @@ where
     }
 }
 
-/// POST one ingestion batch, applying the transport's retry contract.
+/// Ship one drain, under the transport's retry contract.
+///
+/// Every score bound for the scores API leaves first, each on its own
+/// request ([`post_score`]); the rest goes as one ingestion batch. For the
+/// batch:
 ///
 /// A 2xx settles the batch; Langfuse's 207 multi-status settles only
 /// when its body is a well-formed answer naming no failed entries. A
@@ -424,7 +466,25 @@ where
 /// transport); 5xx answers and transport failures retry up to three
 /// times on a 250 → 500 → 1000 ms ladder. A batch that exhausts the
 /// ladder is dropped with a warning and counted nowhere else.
-async fn post(client: &reqwest::Client, url: &str, auth: &str, mut batch: Vec<Value>) {
+async fn post(
+    client: &reqwest::Client,
+    url: &str,
+    scores_url: &str,
+    auth: &str,
+    mut batch: Vec<Value>,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    // The scores bound for the scores API leave the drain first, each on
+    // its own request; what remains takes the batched door as before.
+    let (direct, batched): (Vec<Value>, Vec<Value>) = batch.into_iter().partition(is_score_direct);
+    batch = batched;
+    for envelope in direct {
+        if let Some(body) = envelope.get("body") {
+            post_score(client, scores_url, auth, body).await;
+        }
+    }
     if batch.is_empty() {
         return;
     }
@@ -535,6 +595,81 @@ async fn post(client: &reqwest::Client, url: &str, auth: &str, mut batch: Vec<Va
     tracing::warn!(
         target: "loopctl::langfuse",
         "langfuse ingest retries exhausted; batch dropped"
+    );
+}
+
+/// POST one score to the scores API, under the batch transport's
+/// contract.
+///
+/// A 2xx stores the score. A 429 honors `Retry-After` and retries the
+/// same body — nothing was stored; any other 4xx is dropped with a
+/// warning, the body being wrong rather than the transport; 5xx answers
+/// and transport failures retry up to three times on the 250 → 500 →
+/// 1000 ms ladder, and a score that exhausts it is dropped with a
+/// warning. Each score travels alone: the API takes one per request, so
+/// one score's refusal costs its neighbours nothing.
+async fn post_score(client: &reqwest::Client, url: &str, auth: &str, body: &Value) {
+    let mut delay = Duration::from_millis(250);
+    for attempt in 0..4_u32 {
+        let request = client
+            .post(url)
+            .header(reqwest::header::AUTHORIZATION, auth)
+            .json(body);
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(err) => {
+                tracing::debug!(
+                    target: "loopctl::langfuse",
+                    %err, attempt, "langfuse score transport failed, will retry"
+                );
+                if attempt.saturating_add(1) < 4 {
+                    tokio::time::sleep(delay).await;
+                    delay = delay.saturating_mul(2).min(Duration::from_secs(5));
+                }
+                continue;
+            }
+        };
+        let status = response.status();
+        if status.is_success() {
+            return;
+        }
+        if status.as_u16() == 429 {
+            if let Some(advised) = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(retry_after_delay)
+            {
+                delay = advised.min(Duration::from_secs(5));
+            }
+            tracing::debug!(
+                target: "loopctl::langfuse",
+                attempt,
+                "langfuse rate-limited the scores API, will retry the score"
+            );
+        } else if status.is_client_error() {
+            tracing::warn!(
+                target: "loopctl::langfuse",
+                status = status.as_u16(),
+                "langfuse rejected a score (dropped as unrecoverable)"
+            );
+            return;
+        } else {
+            tracing::debug!(
+                target: "loopctl::langfuse",
+                status = status.as_u16(),
+                attempt,
+                "langfuse score post failed, will retry"
+            );
+        }
+        if attempt.saturating_add(1) < 4 {
+            tokio::time::sleep(delay).await;
+            delay = delay.saturating_mul(2).min(Duration::from_secs(5));
+        }
+    }
+    tracing::warn!(
+        target: "loopctl::langfuse",
+        "langfuse score retries exhausted; score dropped"
     );
 }
 
@@ -915,6 +1050,7 @@ mod tests {
         post(
             &client,
             &url,
+            &url,
             &basic_auth("pk", "sk"),
             vec![
                 json!({ "id": "e1", "type": "trace-create", "body": {} }),
@@ -963,6 +1099,7 @@ mod tests {
         let client = reqwest::Client::new();
         post(
             &client,
+            &url,
             &url,
             &basic_auth("pk", "sk"),
             vec![json!({ "id": "e1", "type": "trace-create", "body": {} })],
@@ -1051,6 +1188,7 @@ mod tests {
         let client = reqwest::Client::new();
         post(
             &client,
+            &url,
             &url,
             &basic_auth("pk", "sk"),
             vec![json!({ "n": 1 })],
@@ -1249,6 +1387,7 @@ mod tests {
         post(
             &client,
             &url,
+            &url,
             &basic_auth("pk", "sk"),
             vec![json!({ "id": "e1", "type": "trace-create", "body": {} })],
         )
@@ -1279,6 +1418,7 @@ mod tests {
         let client = reqwest::Client::new();
         post(
             &client,
+            &url,
             &url,
             &basic_auth("pk", "sk"),
             vec![json!({ "n": 1 })],

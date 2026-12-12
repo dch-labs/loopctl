@@ -6,6 +6,11 @@
 //! enqueued the moment the run opens and updated when it closes; every
 //! other span becomes one ingestion envelope at close. Metric-target
 //! events are the metrics path's signals and never render here.
+//!
+//! On the `OpenTelemetry` trace route a run's meta renders no envelope at
+//! all: the exporter beneath this layer carries the trace and its
+//! observations, and only the run's scores leave — each one request to
+//! the scores API, under the run's `OpenTelemetry` trace id.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -18,8 +23,11 @@ use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::{LookupSpan, SpanRef};
 
+use crate::TraceRoute;
 use crate::ingest::{self, IngestSink};
 use crate::mapping::{self, LangfuseField, LangfuseTarget};
+#[cfg(feature = "otel")]
+use opentelemetry::trace::TraceContextExt as _;
 
 /// The per-run rollup source for auto-scoring on run close.
 ///
@@ -57,6 +65,13 @@ pub struct LangfuseLayer {
     /// ships spans and observations with no scores at all, the shape a
     /// host tracing structure only wants.
     metrics: Option<MetricsSource>,
+
+    /// Which route carries a run's trace.
+    ///
+    /// Fixed at install from [`crate::LangfuseConfig::trace_route`]; [`TraceRoute`]
+    /// says what each route sends. Cloned with the layer, so every copy
+    /// composed from one install routes alike.
+    route: TraceRoute,
 }
 
 impl std::fmt::Debug for LangfuseLayer {
@@ -68,15 +83,15 @@ impl std::fmt::Debug for LangfuseLayer {
 }
 
 impl LangfuseLayer {
-    /// Bind the layer to its ingestion sink.
+    /// Bind the layer to its ingestion sink and trace route.
     ///
-    /// The sink arrives alongside the layer from [`crate::install`];
-    /// hosts never construct a layer without its flusher, so the
-    /// constructor stays crate-internal.
-    pub(crate) fn new(sink: IngestSink) -> Self {
+    /// Both arrive from [`crate::install`]; hosts never construct a layer
+    /// without its flusher, so the constructor stays crate-internal.
+    pub(crate) fn new(sink: IngestSink, route: TraceRoute) -> Self {
         Self {
             sink,
             metrics: None,
+            route,
         }
     }
 
@@ -93,6 +108,7 @@ impl LangfuseLayer {
         Self {
             sink: self.sink,
             metrics: Some(source),
+            route: self.route,
         }
     }
 }
@@ -124,6 +140,16 @@ struct SpanMeta {
     /// trace. Every span the engine's tree produces carries the run's id
     /// here, which is what makes turns and tools one dashboard object.
     trace_id: String,
+
+    /// Whether an `OpenTelemetry` exporter carries this run's trace.
+    ///
+    /// Decided under [`TraceRoute::OpenTelemetry`] the first time the run
+    /// span is entered — the moment the exporter, innermost, has attached
+    /// the span's context — and inherited by every observation opened
+    /// beneath the run from then on. A carried trace renders no envelope
+    /// of its own — the exporter delivers the trace and its observations
+    /// — and its run's scores name the `OpenTelemetry` trace id.
+    carried: bool,
 
     /// This observation's own id, the span id formatted the way the
     /// ingestion API accepts it.
@@ -394,6 +420,41 @@ fn ancestor_meta<'a, S: Subscriber + for<'l> LookupSpan<'l>>(
     None
 }
 
+/// The entered span's `OpenTelemetry` trace id, as the 32 hex characters
+/// Langfuse stores a trace ingested over `OTLP` under.
+///
+/// Read off the ambient context as the run span is entered: by then the
+/// bridge, innermost, has attached the span's own context, so
+/// `Context::current()` is that span's and its id is the trace the
+/// exporter will send. Nothing here reaches into the bridge's data or
+/// its dispatch — inside a layer callback the default dispatch is not
+/// the subscriber being driven, so the bridge's own accessor by span id
+/// cannot be used there; the ambient context is the bridge's public
+/// contract for exactly this scope. `None` without the layer, and when
+/// the context holds an invalid span context (a non-recording span): an
+/// id of all zeros names no trace.
+#[cfg(feature = "otel")]
+fn entered_otel_trace_id() -> Option<String> {
+    let context = opentelemetry::Context::current();
+    let span_context = context.span().span_context().clone();
+    if !span_context.is_valid() {
+        return None;
+    }
+    Some(span_context.trace_id().to_string())
+}
+
+/// The stand-in on a build without the `otel` feature: nothing to read,
+/// so no run is carried.
+///
+/// Unreachable in practice — [`crate::install`] refuses the
+/// `OpenTelemetry` route without the feature — and `None` here keeps the
+/// route decision total rather than gating its every call site on the
+/// feature.
+#[cfg(not(feature = "otel"))]
+fn entered_otel_trace_id() -> Option<String> {
+    None
+}
+
 impl<S> Layer<S> for LangfuseLayer
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
@@ -405,6 +466,7 @@ where
         let mut meta = SpanMeta {
             target,
             trace_id: uuid::Uuid::new_v4().to_string(),
+            carried: false,
             observation_id: match target {
                 LangfuseTarget::Trace => None,
                 LangfuseTarget::Observation => Some(uuid::Uuid::new_v4().to_string()),
@@ -425,6 +487,7 @@ where
                     return;
                 };
                 meta.trace_id = parent_meta.trace_id;
+                meta.carried = parent_meta.carried;
                 meta.session_id = parent_meta.session_id;
                 meta.parent_observation_id = parent_meta.observation_id;
             }
@@ -432,12 +495,37 @@ where
         for (key, value) in collected(attrs) {
             meta.absorb(&key, value);
         }
-        if matches!(meta.target, LangfuseTarget::Trace) {
+        // On the `OpenTelemetry` route nothing leaves at open: whether the
+        // exporter carries the run is settled on its first enter, and a
+        // trace-create sent now could not be taken back.
+        if matches!(meta.target, LangfuseTarget::Trace) && self.route == TraceRoute::Ingest {
             self.sink
                 .push(ingest::envelope("trace-create", &trace_body(&meta)));
         }
         let mut extensions = span.extensions_mut();
         extensions.insert(meta);
+    }
+
+    fn on_enter(&self, id: &tracing::span::Id, ctx: Context<'_, S>) {
+        // The route's decision is the run's first enter's to make: the
+        // bridge, innermost, has attached the span's context by the time
+        // this layer's `on_enter` runs, so the ambient context names the
+        // trace the exporter will send. Later enters find it settled.
+        if self.route != TraceRoute::OpenTelemetry {
+            return;
+        }
+        let Some(span) = ctx.span(id) else { return };
+        let mut extensions = span.extensions_mut();
+        let Some(meta) = extensions.get_mut::<SpanMeta>() else {
+            return;
+        };
+        if !matches!(meta.target, LangfuseTarget::Trace) || meta.carried {
+            return;
+        }
+        if let Some(trace_id) = entered_otel_trace_id() {
+            meta.trace_id = trace_id;
+            meta.carried = true;
+        }
     }
 
     fn on_record(&self, id: &tracing::span::Id, values: &Record<'_>, ctx: Context<'_, S>) {
@@ -465,17 +553,35 @@ where
         let Some(meta) = meta else { return };
         match meta.target {
             LangfuseTarget::Trace => {
-                self.sink
-                    .push(ingest::envelope("trace-create", &trace_body(&meta)));
+                // A run not carried — every run on the ingest route, and
+                // on the `OpenTelemetry` route a run no exporter took —
+                // is created (or, on the ingest route, created again)
+                // here with what it recorded; a carried run's trace id is
+                // the exporter's, and nothing of this layer's names it.
+                if !meta.carried {
+                    self.sink
+                        .push(ingest::envelope("trace-create", &trace_body(&meta)));
+                }
                 if let Some(source) = &self.metrics
                     && let Some(agent) = source()
                 {
-                    for envelope in crate::scores::score_events(&meta.trace_id, &agent) {
+                    // A carried trace's scores name the `OpenTelemetry`
+                    // trace id, which the batch never stores: they leave
+                    // as single requests to the scores API instead.
+                    let events = if meta.carried {
+                        crate::scores::score_requests(&meta.trace_id, &agent)
+                    } else {
+                        crate::scores::score_events(&meta.trace_id, &agent)
+                    };
+                    for envelope in events {
                         self.sink.push(envelope);
                     }
                 }
             }
             LangfuseTarget::Observation => {
+                if meta.carried {
+                    return;
+                }
                 let generation = meta.name == mapping::TURN_SPAN;
                 let mut body = serde_json::json!({
                     "id": meta.observation_id,
@@ -545,6 +651,7 @@ mod tests {
         SpanMeta {
             target: mapping::classify_span(name),
             trace_id: "trace-a".to_string(),
+            carried: false,
             observation_id: Some("obs-a".to_string()),
             parent_observation_id: None,
             name: name.to_string(),

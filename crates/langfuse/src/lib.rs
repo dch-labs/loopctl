@@ -30,9 +30,10 @@
 //! nothing else (Langfuse Cloud sunsets the legacy endpoint on
 //! 2026-11-16 and moves to that shape). The client cannot detect a
 //! server's write mode, so the compatibility contract lives here in the
-//! docs: hosts that need traces on a v4-default server should point
+//! docs: hosts that need traces on a v4-default server point
 //! [`loopctl-otel`](https://docs.rs/loopctl-otel) at the server's `OTLP`
-//! endpoint instead.
+//! endpoint instead, with [`TraceRoute::OpenTelemetry`] set here so the
+//! scores follow the trace.
 //!
 //! ## Privacy
 //!
@@ -53,24 +54,32 @@
 //! the span tree ships no prompt on that route either. A host's own
 //! layer that copies span fields is the host's to filter.
 //!
-//! ## OTLP alternative
+//! ## The `OpenTelemetry` route
 //!
 //! Pointing [`loopctl-otel`](https://docs.rs/loopctl-otel) at
-//! `{host}/api/public/otel` also lands traces in Langfuse, with zero code
-//! here. On a v4 server three things make that route work as intended:
-//! the endpoint is re-pathed to `/v1/traces` on its own; the configured
-//! headers carry the Basic auth pair beside the ingestion header
-//! `x-langfuse-ingestion-version: 4`, without which a `dual`-mode server
-//! stages those spans like legacy events, minutes behind the interface,
-//! rather than writing them to the events tables at once; and every
-//! engine span of a run carries `gen_ai.conversation.id`, because the
-//! server derives the session from that attribute on each observation and
-//! does not copy it down from the trace — a child without it lands
-//! outside the session. The bridge withholds the turn span's `query` by
-//! default, so the assembled prompt stays off this route as it does here.
-//! What the route does not carry is this crate's scores: they name this
-//! layer's own trace id, and a trace ingested over `OTLP` has the
-//! `OpenTelemetry` one.
+//! `{host}/api/public/otel` lands traces in Langfuse with zero code here,
+//! and on a v4 server it is the route the interface shows at once. Three
+//! things make it work as intended: the endpoint is re-pathed to
+//! `/v1/traces` on its own; the configured headers carry the Basic auth
+//! pair beside the ingestion header `x-langfuse-ingestion-version: 4`,
+//! without which a `dual`-mode server stages those spans like legacy
+//! events, minutes behind the interface, rather than writing them to the
+//! events tables directly; and every engine span of a run carries
+//! `gen_ai.conversation.id`, because the server derives the session from
+//! that attribute on each observation and does not copy it down from the
+//! trace — a child without it lands outside the session. The bridge
+//! withholds the turn span's `query` by default, so the assembled prompt
+//! stays off this route as it does here.
+//!
+//! A trace ingested over `OTLP` has its `OpenTelemetry` trace id, not
+//! this layer's, and the batched-ingest endpoint cannot score it: a
+//! `score-create` naming that id is answered `201` and then never
+//! stored. So [`TraceRoute::OpenTelemetry`] hands the run to that route:
+//! the layer sends no trace or observation envelope of its own, and posts
+//! the run's scores one request each to the scores API, under the
+//! `OpenTelemetry` trace id. It is the only route a v4 deployment in its
+//! default `events_only` mode is served whole on — that mode refuses every
+//! trace and span envelope from the batched endpoint.
 //!
 //! [`AgentMetrics`]: loopctl::metrics::AgentMetrics
 
@@ -92,7 +101,7 @@ use crate::ingest::IngestSink;
 
 /// Where and how to ingest.
 ///
-/// Four knobs cover every deployment: cloud versus self-hosted differs
+/// Five knobs cover every deployment: cloud versus self-hosted differs
 /// only by `host`, and the key pair authenticates the batched-ingest
 /// REST API. The `Debug` impl redacts both keys so configs are safe in
 /// logs.
@@ -124,6 +133,14 @@ pub struct LangfuseConfig {
     /// shared queue tolerates several batches waiting during a slow
     /// collector.
     pub batch_size: usize,
+
+    /// Which route carries a run's trace. Default
+    /// [`TraceRoute::Ingest`].
+    ///
+    /// [`TraceRoute::OpenTelemetry`] needs this crate's `otel` feature:
+    /// [`install`] refuses it otherwise, since without the context type
+    /// to read every run would silently take the ingest route.
+    pub trace_route: TraceRoute,
 }
 
 impl std::fmt::Debug for LangfuseConfig {
@@ -133,6 +150,7 @@ impl std::fmt::Debug for LangfuseConfig {
             .field("public_key", &"[redacted]")
             .field("secret_key", &"[redacted]")
             .field("batch_size", &self.batch_size)
+            .field("trace_route", &self.trace_route)
             .finish()
     }
 }
@@ -144,8 +162,43 @@ impl Default for LangfuseConfig {
             public_key: String::new(),
             secret_key: String::new(),
             batch_size: 100,
+            trace_route: TraceRoute::Ingest,
         }
     }
+}
+
+/// How a run's trace and its observations reach Langfuse.
+///
+/// Chosen per install through [`LangfuseConfig::trace_route`]; the scores
+/// always leave through this crate, whichever route carries the trace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TraceRoute {
+    /// This crate's own envelopes over the batched-ingest API.
+    ///
+    /// The default. The layer mints the trace id, creates the trace when
+    /// the run opens and again when it closes, files every turn and tool
+    /// span under it, and scores it through the same batch endpoint.
+    #[default]
+    Ingest,
+
+    /// An `OpenTelemetry` exporter carries the spans; this layer sends only
+    /// the scores.
+    ///
+    /// The run's trace is the one the exporter ingests — a
+    /// `loopctl-otel` layer pointed at the server's OTLP endpoint. The
+    /// stock layer sits on the registry itself, innermost, and attaches
+    /// each span's context as that span is entered; this layer reads the
+    /// run's trace id off the ambient context on the run span's first
+    /// enter. Under that id this layer posts the run's scores, one
+    /// request each, to the scores API: the batched-ingest endpoint
+    /// accepts a score naming an `OpenTelemetry` trace and never stores
+    /// it. No trace or observation envelope leaves on this route, so a
+    /// server in v4's default `events_only` mode — which refuses those —
+    /// is served whole. A run whose span is entered under no exporter —
+    /// none stands behind this layer — takes the
+    /// [`Ingest`](TraceRoute::Ingest) route instead, created at its
+    /// close since nothing left when it opened.
+    OpenTelemetry,
 }
 
 /// Missing-configuration complaint.
@@ -191,6 +244,18 @@ impl LangfuseConfig {
             .ok_or(LangfuseConfigError::MissingEnv("LANGFUSE_SECRET_KEY"))?;
         Ok(config)
     }
+
+    /// Carry a run's trace over `route`.
+    ///
+    /// The builder form of the `trace_route` field, for hosts that start
+    /// from [`LangfuseConfig::from_env`] and set the rest by method:
+    /// `from_env()?.with_trace_route(TraceRoute::OpenTelemetry)`. A host
+    /// building the struct literally sets the field.
+    #[must_use]
+    pub fn with_trace_route(mut self, route: TraceRoute) -> Self {
+        self.trace_route = route;
+        self
+    }
 }
 
 /// Why installation failed.
@@ -221,6 +286,15 @@ pub enum LangfuseInstallError {
     /// silently discarding events.
     #[error("langfuse ingest pipeline already shut down")]
     ShutDown,
+
+    /// The `OpenTelemetry` trace route was asked of a build without the
+    /// `otel` feature.
+    ///
+    /// Without the context type to read off the run span every run would
+    /// take the ingest route whatever the config said; refusing at
+    /// install says so once, where the host configures it.
+    #[error("TraceRoute::OpenTelemetry needs this crate's `otel` feature")]
+    NoOpenTelemetry,
 }
 
 /// Flushes pending events on drop; also the manual score surface.
@@ -250,13 +324,20 @@ pub struct LangfuseGuard {
     /// Cloned from the install-time sink, so the guard's flush and
     /// shutdown drive the same queue the layer enqueues into.
     sink: IngestSink,
+
+    /// The route every run's trace takes; decides how manual scores leave.
+    route: TraceRoute,
 }
 
 impl LangfuseGuard {
     /// Export scores for a finished run onto its trace.
     ///
-    /// `trace_id` is the run's Langfuse trace id — hosts auto-scoring via
-    /// [`LangfuseLayer::with_metrics_source`] never need this call.
+    /// `trace_id` is the run's Langfuse trace id — the one this layer
+    /// minted on the ingest route, the `OpenTelemetry` one on
+    /// [`TraceRoute::OpenTelemetry`], where each score leaves as its own
+    /// request to the scores API, exactly as the layer's own scores do.
+    /// Hosts auto-scoring via [`LangfuseLayer::with_metrics_source`]
+    /// never need this call.
     ///
     /// # Errors
     ///
@@ -268,7 +349,12 @@ impl LangfuseGuard {
         trace_id: &str,
         metrics: &AgentMetrics,
     ) -> Result<(), LangfuseInstallError> {
-        for event in scores::score_events(trace_id, metrics) {
+        let events = if self.route == TraceRoute::OpenTelemetry {
+            scores::score_requests(trace_id, metrics)
+        } else {
+            scores::score_events(trace_id, metrics)
+        };
+        for event in events {
             if !self.sink.try_push(event) {
                 return Err(LangfuseInstallError::ShutDown);
             }
@@ -347,7 +433,9 @@ impl Drop for LangfuseGuard {
 ///
 /// # Errors
 ///
-/// [`LangfuseInstallError::NoRuntime`] when no runtime is current.
+/// [`LangfuseInstallError::NoRuntime`] when no runtime is current, or
+/// [`LangfuseInstallError::NoOpenTelemetry`] when the config names the
+/// `OpenTelemetry` route on a build without the `otel` feature.
 pub fn install(
     config: LangfuseConfig,
 ) -> Result<(LangfuseLayer, LangfuseGuard), LangfuseInstallError> {
@@ -358,9 +446,19 @@ pub fn install(
         public_key,
         secret_key,
         batch_size,
+        trace_route,
     } = config;
+    if trace_route == TraceRoute::OpenTelemetry && !cfg!(feature = "otel") {
+        return Err(LangfuseInstallError::NoOpenTelemetry);
+    }
     let sink = ingest::spawn_flusher(&host, &public_key, &secret_key, batch_size, &runtime);
-    Ok((LangfuseLayer::new(sink.clone()), LangfuseGuard { sink }))
+    Ok((
+        LangfuseLayer::new(sink.clone(), trace_route),
+        LangfuseGuard {
+            sink,
+            route: trace_route,
+        },
+    ))
 }
 
 /// Convenience for hosts without a subscriber of their own: `install`
@@ -431,5 +529,22 @@ mod tests {
         let configured = LangfuseConfig::from_env().expect("present keys configure");
         assert_eq!(configured.public_key, "pk-live");
         assert_eq!(configured.secret_key, "sk-live");
+    }
+
+    #[cfg(not(feature = "otel"))]
+    #[test]
+    fn the_otel_route_is_refused_without_the_feature() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime for the install call");
+        let _entered = runtime.enter();
+        assert!(
+            matches!(
+                install(LangfuseConfig::default().with_trace_route(TraceRoute::OpenTelemetry)),
+                Err(LangfuseInstallError::NoOpenTelemetry)
+            ),
+            "the route is refused where the host configures it, not degraded run by run"
+        );
     }
 }

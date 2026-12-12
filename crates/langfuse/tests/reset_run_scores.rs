@@ -179,6 +179,7 @@ async fn a_run_failing_at_manager_reset_scores_its_own_run() {
         public_key: "pk-test".to_string(),
         secret_key: "sk-test".to_string(),
         batch_size: 100,
+        ..LangfuseConfig::default()
     })
     .expect("install");
     let source_observer = Arc::<MetricsObserver>::clone(&observer);

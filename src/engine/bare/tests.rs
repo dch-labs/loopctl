@@ -23035,6 +23035,162 @@ async fn test_a_resumed_run_settles_the_tool_calls_a_pause_left_owed() {
 
 #[cfg(feature = "testing")]
 #[tokio::test]
+async fn test_a_resumed_run_commits_the_results_a_parked_phase_assembled() {
+    use crate::message::{MessagePart, Role};
+    use crate::testing::{MockApiClient, MockResponse};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut checkpoint = checkpoint_paused_before_the_tool_phase(Vec::new());
+    checkpoint.machine.tool_result(Message::new(
+        Role::User,
+        vec![MessagePart::tool_result(
+            "call-1",
+            "echo",
+            ToolContent::Text("answered on the parked machine".to_string()),
+            false,
+        )],
+    ));
+    assert!(
+        matches!(
+            checkpoint.machine.state(),
+            crate::engine::core::MachineState::Paused { prior }
+                if matches!(*prior, crate::engine::core::MachineState::Start)
+        ),
+        "the phase completed on the parked machine, which now waits on the step after it"
+    );
+    let client = MockApiClient::new("test-model").with_responses(vec![MockResponse {
+        text: "resumed answer".to_string(),
+        tool_call: None,
+        stop_reason: "end_turn".to_string(),
+    }]);
+    let tools = ToolRegistry::new();
+    tools.register(CountingEchoTool {
+        calls: Arc::clone(&calls),
+        steering: None,
+        words: "never offered",
+    });
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        make_config(),
+        Arc::new(client),
+        tools,
+        LoopManagers::new(),
+    )
+    .expect("a phase completed while parked leaves the machine parked, so it resumes");
+    resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect("the resumed run completes");
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "a call answered on the parked machine is not dispatched again"
+    );
+
+    let messages = first_request_of(&resumed);
+    let call_at = messages
+        .iter()
+        .position(|message| {
+            message.role == Role::Assistant && !message.tool_call_parts().is_empty()
+        })
+        .expect("the model's tool call is in the request");
+    assert!(
+        matches!(
+            messages
+                .get(call_at + 1)
+                .map(|message| message.parts.first()),
+            Some(Some(MessagePart::ToolResult {
+                call_id,
+                output,
+                ..
+            })) if call_id == "call-1"
+                && output.to_string() == "answered on the parked machine",
+        ),
+        "the result answers the call directly: {messages:?}"
+    );
+    let prompt_at = messages
+        .iter()
+        .position(|message| message.role == Role::User && message.text_content() == "continue")
+        .expect("the new prompt is in the request");
+    assert!(
+        prompt_at > call_at + 1,
+        "and the new prompt follows the result"
+    );
+    let committed = resumed
+        .machine()
+        .history()
+        .iter()
+        .flat_map(|message| &message.parts)
+        .filter(
+            |part| matches!(part, MessagePart::ToolResult { call_id, .. } if call_id == "call-1"),
+        )
+        .count();
+    assert_eq!(
+        committed, 1,
+        "the result reaches the committed history exactly once"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_a_resumed_run_commits_a_message_staged_on_the_parked_machine() {
+    use crate::message::{MessagePart, Role};
+    use crate::testing::MockResponse;
+
+    let mut checkpoint = checkpoint_paused_before_the_tool_phase(Vec::new());
+    checkpoint.machine.tool_result(Message::new(
+        Role::User,
+        vec![MessagePart::tool_result(
+            "call-1",
+            "echo",
+            ToolContent::Text("done".to_string()),
+            false,
+        )],
+    ));
+    checkpoint
+        .machine
+        .inject(Message::user("the file was moved meanwhile"));
+    let mut resumed = resumed_over(
+        checkpoint,
+        vec![MockResponse {
+            text: "resumed answer".to_string(),
+            tool_call: None,
+            stop_reason: "end_turn".to_string(),
+        }],
+    );
+    resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect("the resumed run completes");
+
+    let messages = first_request_of(&resumed);
+    assert!(
+        messages.iter().any(|message| {
+            message
+                .text_content()
+                .starts_with("the file was moved meanwhile")
+        }),
+        "the staged message rides the first request: {messages:?}"
+    );
+    let history = resumed.machine().history();
+    let staged_at = history
+        .iter()
+        .position(|message| message.text_content() == "the file was moved meanwhile")
+        .expect("the staged message is committed to the history");
+    let prompt_at = history
+        .iter()
+        .position(|message| message.text_content() == "continue")
+        .expect("the new prompt is in the history");
+    assert_eq!(
+        staged_at + 1,
+        prompt_at,
+        "the staged message lands ahead of the prompt: {history:?}"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
 async fn test_checkpoint_steering_is_delivered_ahead_of_steering_offered_after_the_resume() {
     use crate::testing::{MockApiClient, MockResponse};
 

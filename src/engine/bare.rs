@@ -345,13 +345,12 @@ pub struct BareLoop<C: ApiClient> {
 
     /// Steering a checkpoint carried, for the first resumed turn.
     ///
-    /// Held here rather than injected at once because a run's start
-    /// clears the machine's pending buffer; the first turn's boundary
-    /// takes it through the same drain the slot uses, so it rides that
-    /// request exactly once — ahead of whatever the slot collected since,
-    /// so guidance the paused run never heard reaches the model before
-    /// anything newer. A checkpoint taken before that boundary carries
-    /// it on.
+    /// Held here rather than injected at once, so the first turn's
+    /// boundary takes it through the same drain the slot uses and it
+    /// rides that request exactly once — ahead of whatever the slot
+    /// collected since, so guidance the paused run never heard reaches
+    /// the model before anything newer. A checkpoint taken before that
+    /// boundary carries it on.
     deferred_steering: Vec<Message>,
 
     /// Where this loop stands toward the checkpoint it was resumed from.
@@ -2607,8 +2606,9 @@ impl<C: ApiClient> BareLoop<C> {
     /// yet drained — as a copy, not a take: every checkpoint of one parked
     /// loop carries the same undelivered steering, and a run resumed from
     /// any of them receives each message exactly once at its first turn's
-    /// boundary, since a new run's start clears the machine's pending
-    /// buffer. An ask is never pending at a step boundary, so `pending_ask`
+    /// boundary: the steering rides beside the machine, never in its
+    /// pending buffer, which the paused run committed when it parked. An
+    /// ask is never pending at a step boundary, so `pending_ask`
     /// is always `None`.
     ///
     /// # Example
@@ -2714,8 +2714,12 @@ impl<C: ApiClient> BareLoop<C> {
     /// takes the prompt; a pause already pending when it starts parks the
     /// owed step again with the calls unanswered, and a dispatch that fails
     /// hard answers each still-owed call with an interruption result, so the
-    /// history keeps no unanswered call. A run abandoned while that settle
-    /// is in flight leaves the loop refused by `run()` and
+    /// history keeps no unanswered call. What the checkpoint's machine holds
+    /// pending is committed before the prompt the same way — the results of a
+    /// phase completed while it was parked, or a message staged on it — so
+    /// nothing a checkpoint carries is dropped where the run begins. A run
+    /// abandoned while that settle is in flight leaves the loop refused by
+    /// `run()` and
     /// [`checkpoint`](Self::checkpoint) alike: the only way on is the
     /// checkpoint the loop was resumed from, and that one still carries
     /// the owed calls, so the run started from it dispatches them again.
@@ -2843,7 +2847,11 @@ impl<C: ApiClient> BareLoop<C> {
     /// and ask the model over a history ending in an unanswered tool call,
     /// which providers refuse. The step is settled the way the paused run
     /// would have settled it — dispatch, results, commit — before the run
-    /// takes the host's prompt; any other restored step owes nothing. A
+    /// takes the host's prompt. Any other restored step owes nothing to
+    /// dispatch, but what its checkpoint holds pending is committed before
+    /// the prompt all the same — the results of a phase completed while it
+    /// was parked, or a message staged on it — where `accept_input` would
+    /// otherwise clear it with the rest of the buffer. A
     /// pause already pending when the run starts parks the restored step
     /// again before this runs, calls unanswered, and they wait for the next
     /// resume. The settled turn's completion is reported with the prior
@@ -2862,6 +2870,7 @@ impl<C: ApiClient> BareLoop<C> {
     /// The dispatch's [`LoopError`] verbatim.
     async fn settle_restored_tool_step(&mut self) -> Result<(), LoopError> {
         let MachineState::AwaitingTools { turn, .. } = self.machine.state() else {
+            self.machine.commit_pending();
             return Ok(());
         };
         let MachineStep::CallTools { calls, .. } = self.machine.next_step(self.machine_policy())

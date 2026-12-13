@@ -1160,22 +1160,39 @@ fn rate_apply(tokens: u64, micro_per_mtok: u64) -> u64 {
 /// The curated table is regenerated wholesale from the listing
 /// ([`PriceTable::from_openrouter`]), so when a listing drops a tier that
 /// carried its own row — Xiaomi's `mimo-v2.5-pro`, gone in the 2026-11-24
-/// refresh while `mimo-v2.5` stayed listed, or OpenAI's `gpt-5-image-mini`,
-/// gone in the 2026-12-01 refresh while `gpt-5-image` stayed — nothing in
-/// the new data remembers the tier was a distinct product, and
-/// longest-prefix lookup would quietly price the tier at its family's
-/// rate: a wrong price, not the honest [`None`] an unknown model gets and
-/// the `cost_usd` line refuses on. These keys are that memory — a lookup
-/// falling through one of them to a shorter prefix answers `None`, while
-/// a row keyed at or under the tier (a `prices.d/` override, the
-/// documented seam for a still-served model) prices as before. Lowercase
-/// like every row key: the comparison runs on the [`normalize_model_id`]
-/// form.
-const DELISTED_TIERS: [&str; 6] = [
+/// refresh while `mimo-v2.5` stayed listed; OpenAI's `gpt-5-image-mini`,
+/// gone in the 2026-12-01 refresh while `gpt-5-image` stayed; or OpenAI's
+/// `gpt-5-pro` and `gpt-5-image` and Tencent's `hy4-preview`, gone in the
+/// 2026-12-12 refresh while `gpt-5` and `hy4` stayed — nothing in the new
+/// data remembers the tier was a distinct product, and longest-prefix
+/// lookup would quietly price the tier at its family's rate: a wrong
+/// price, not the honest [`None`] an unknown model gets and the `cost_usd`
+/// line refuses on. These keys are that memory — a lookup falling through
+/// one of them to a shorter prefix answers `None`, while a row keyed at or
+/// under the tier (a `prices.d/` override, the documented seam for a
+/// still-served model) prices as before. Lowercase like every row key: the
+/// comparison runs on the [`normalize_model_id`] form.
+///
+/// A refresh owes an entry for every tier it drops whose id extends a
+/// family name, whether or not that family is still listed. A listed family
+/// is the row the lookup inherits at once; one that left with the tier can
+/// come back — a host that still serves `o3` restores it with an override
+/// row, and `o3-pro` (last listed at 20 / 80 against `o3`'s 2 / 8) would
+/// then be priced at the family's rate. A tier that extends no family name
+/// (`hy3`, `nova-premier-v1`) needs none: no shorter key ever matches it.
+const DELISTED_TIERS: [&str; 14] = [
+    "gpt-5-image",
     "gpt-5-image-mini",
+    "gpt-5-pro",
+    "hy4-preview",
     "mimo-v2-5-pro",
     "mimo-v2.5-pro",
+    "o3-pro",
+    "openai/gpt-5-image",
     "openai/gpt-5-image-mini",
+    "openai/gpt-5-pro",
+    "openai/o3-pro",
+    "tencent/hy4-preview",
     "xiaomi/mimo-v2-5-pro",
     "xiaomi/mimo-v2.5-pro",
 ];
@@ -1795,6 +1812,162 @@ mod tests {
     }
 
     #[test]
+    fn the_tiers_the_2026_12_12_refresh_dropped_never_inherit_their_family_rate() {
+        let table = PriceTable::from_json(
+            r#"{ "table_version": "fixture", "pricing_updated": "2026-12-12",
+            "models": {
+              "gpt-5": { "input_per_mtok": 1.25, "output_per_mtok": 10.0 },
+              "openai/gpt-5": { "input_per_mtok": 1.25, "output_per_mtok": 10.0 },
+              "hy4": { "input_per_mtok": 0.417, "output_per_mtok": 1.2505 },
+              "tencent/hy4": { "input_per_mtok": 0.417, "output_per_mtok": 1.2505 } } }"#,
+        )
+        .expect("valid fixture");
+        // The 2026-12-12 refresh dropped OpenAI's gpt-5-pro rows (last listed at
+        // 15 / 120) and gpt-5-image (last listed at 10 / 10) while gpt-5 stayed at
+        // 1.25 / 10, and Tencent's hy4-preview (last listed at 0.834 / 2.501) while
+        // hy4 stayed at half that; every spelling that would fall back to the family
+        // must price None instead of the family's rate.
+        for id in [
+            "gpt-5-pro",
+            "OpenAI/GPT-5-Pro",
+            "openai/gpt-5-pro",
+            "gpt-5-pro-20251201",
+            "openai/gpt-5-pro:free",
+            "gpt-5-image",
+            "openai/gpt-5-image",
+            "gpt-5-image-20251201",
+            "hy4-preview",
+            "Tencent/HY4-Preview",
+            "tencent/hy4-preview",
+            "hy4-preview-20251201",
+            "tencent/hy4-preview:free",
+        ] {
+            assert!(
+                table.price(id).is_none(),
+                "{id} is a delisted tier, not a dated or qualified variant of its family"
+            );
+            assert!(
+                table.cost(id, Usage::new(10, 10)).is_none(),
+                "{id} costs nothing rather than its family's rate"
+            );
+        }
+        let base = table.price("gpt-5").expect("the base family is priced");
+        assert_eq!(
+            table.price("gpt-5-20251201"),
+            Some(base),
+            "a dated snapshot still inherits its family"
+        );
+        assert_eq!(
+            table.price("gpt-5-production"),
+            Some(base),
+            "a token that merely opens with the tier's letters is not the tier"
+        );
+        let hy4 = table
+            .price("hy4")
+            .expect("the family that stayed is priced");
+        assert_eq!(
+            table.price("tencent/hy4"),
+            Some(hy4),
+            "the vendor-qualified twin still resolves"
+        );
+
+        let override_json = r#"{ "table_version": "fix", "pricing_updated": "2026-12-12",
+            "models": { "gpt-5-pro": { "input_per_mtok": 15.0, "output_per_mtok": 120.0 } } }"#;
+        let layered =
+            table.with_overrides(&PriceTable::from_json(override_json).expect("valid override"));
+        let priced = layered
+            .price("gpt-5-pro")
+            .expect("an exact override row prices the delisted tier");
+        assert_eq!(
+            priced.input_micro_per_mtok, 15_000_000,
+            "the host's rate, never the family's"
+        );
+        assert_eq!(
+            layered.price("gpt-5-pro-20251201"),
+            Some(priced),
+            "and a snapshot of the tier inherits the host's row"
+        );
+    }
+
+    #[test]
+    fn the_seed_never_prices_the_dropped_gpt_5_pro_image_or_hy4_preview_at_the_family_rate() {
+        let table = PriceTable::curated();
+        for id in [
+            "gpt-5-pro",
+            "gpt-5-image",
+            "openai/gpt-5-pro",
+            "openai/gpt-5-image",
+            "hy4-preview",
+            "tencent/hy4-preview",
+        ] {
+            assert!(
+                table.price(id).is_none(),
+                "{id} is gone from the listing — unpriced, not repriced at its family's rate"
+            );
+            assert!(
+                table.cost(id, Usage::new(1_000_000, 1_000_000)).is_none(),
+                "{id} costs nothing rather than its family's rate"
+            );
+        }
+    }
+
+    #[test]
+    fn a_restored_family_does_not_revive_the_pro_tier_it_lost() {
+        // The 2026-12-12 refresh dropped o3 together with o3-pro (last listed at
+        // 20 / 80 against o3's 2 / 8), so both price None. A host that still serves
+        // o3 restores it with an override row — the documented seam — and that row
+        // must not price o3-pro at the family's rate.
+        let family_json = r#"{ "table_version": "fix", "pricing_updated": "2026-12-12",
+            "models": {
+              "o3": { "input_per_mtok": 2.0, "output_per_mtok": 8.0 },
+              "openai/o3": { "input_per_mtok": 2.0, "output_per_mtok": 8.0 } } }"#;
+        let layered = PriceTable::curated()
+            .with_overrides(&PriceTable::from_json(family_json).expect("valid override"));
+        let restored = layered
+            .price("o3")
+            .expect("the override row prices the family the host still serves");
+        assert_eq!(restored.input_micro_per_mtok, 2_000_000);
+        assert_eq!(
+            layered.price("openai/o3"),
+            Some(restored),
+            "and its vendor-qualified spelling"
+        );
+        for id in [
+            "o3-pro",
+            "OpenAI/O3-Pro",
+            "openai/o3-pro",
+            "o3-pro-20250610",
+            "openai/o3-pro:free",
+        ] {
+            assert!(
+                layered.price(id).is_none(),
+                "{id} is a delisted tier of a restored family, not a dated o3"
+            );
+            assert!(
+                layered.cost(id, Usage::new(10, 10)).is_none(),
+                "{id} costs nothing rather than the restored family's rate"
+            );
+        }
+        assert_eq!(
+            layered.price("o3-20241120"),
+            Some(restored),
+            "a dated snapshot of the restored family inherits the host's row"
+        );
+
+        let tier_json = r#"{ "table_version": "fix", "pricing_updated": "2026-12-12",
+            "models": { "o3-pro": { "input_per_mtok": 20.0, "output_per_mtok": 80.0 } } }"#;
+        let with_tier =
+            layered.with_overrides(&PriceTable::from_json(tier_json).expect("valid override"));
+        let pro = with_tier
+            .price("o3-pro")
+            .expect("an exact override row prices the tier itself");
+        assert_eq!(
+            pro.input_micro_per_mtok, 20_000_000,
+            "the host's rate, never the family's"
+        );
+    }
+
+    #[test]
     fn a_delisted_image_mini_tier_never_inherits_the_image_family_rate() {
         let table = PriceTable::from_json(
             r#"{ "table_version": "fixture", "pricing_updated": "2026-12-01",
@@ -1877,10 +2050,20 @@ mod tests {
                 "{id} is gone from the listing — unpriced, not repriced at gpt-5-image's rate"
             );
         }
-        let image = table
-            .price("gpt-5-image")
-            .expect("the image family is still listed and keeps its own row");
-        assert_eq!(image.input_micro_per_mtok, 10_000_000);
+        // The 2026-12-12 refresh then dropped gpt-5-image as well, so the mini
+        // tier's own family is gone: it still answers None, through two delisted
+        // tiers, and never at gpt-5's rate — the row a bare prefix would find.
+        for id in ["gpt-5-image", "openai/gpt-5-image"] {
+            assert!(
+                table.price(id).is_none(),
+                "{id} is gone from the listing — unpriced, not repriced at gpt-5's rate"
+            );
+        }
+        let base = table.price("gpt-5").expect("the base family is priced");
+        assert_ne!(
+            base.input_micro_per_mtok, 10_000_000,
+            "the row a delisted tier must never be priced at is another family's"
+        );
     }
 
     #[test]

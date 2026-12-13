@@ -5,7 +5,7 @@
 //!
 //! | loopctl | Langfuse |
 //! |---|---|
-//! | one `agent.run` span | one **trace**, `session_id` grouping runs |
+//! | one `agent.run` span | one **trace**, created when the run opens and updated when it closes; `session_id` grouping runs |
 //! | `agent.turn` span | observation (kind `generation`) under the trace, with model and usage |
 //! | `agent.tool` span | observation under the run, beside its turn (the engine dispatches tool spans from the run scope) |
 //! | [`AgentMetrics`] rollup | **scores** on the trace |

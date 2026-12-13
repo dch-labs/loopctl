@@ -176,9 +176,9 @@ async fn the_cloud_would_receive_traces_observations_and_scores() {
         let result = engine.run("langfuse e2e", &RunConfig::default()).await;
         assert!(result.is_ok(), "run must succeed: {:?}", result.err());
 
-        // A failed run rides the same pipeline: its trace envelope must
-        // close at level ERROR — the `outcome`/`error.type` legs of the
-        // mapping, unpinned by the clean run above.
+        // A failed run rides the same pipeline: its trace must close on
+        // its failure — the `outcome`/`error.type` legs of the mapping,
+        // unpinned by the clean run above.
         let failing_client = Arc::new(
             MockApiClient::new("test-model")
                 .with_errors(vec![Some("provider exploded".to_string())]),
@@ -212,6 +212,11 @@ async fn the_cloud_would_receive_traces_observations_and_scores() {
         .iter()
         .filter(|e| e["type"] == "trace-create")
         .collect();
+    assert!(
+        !types.contains(&"trace-update"),
+        "the legacy endpoint has no trace update event: a run's close is a second \
+         create; got {types:?}"
+    );
     let observations: Vec<&Value> = events
         .iter()
         .filter(|e| e["type"] == "span-create" || e["type"] == "generation-create")
@@ -221,27 +226,62 @@ async fn the_cloud_would_receive_traces_observations_and_scores() {
         .filter(|e| e["type"] == "score-create")
         .collect();
 
+    // A trace is created twice: when its run opens, and again when the run
+    // closes, carrying what the run recorded in between — the outcome.
+    let opened: Vec<&&Value> = traces
+        .iter()
+        .filter(|t| t["body"]["metadata"].get("outcome").is_none())
+        .collect();
+    let closed: Vec<&&Value> = traces
+        .iter()
+        .filter(|t| t["body"]["metadata"].get("outcome").is_some())
+        .collect();
     assert_eq!(
-        traces.len(),
+        opened.len(),
         2,
         "one trace per run — the clean run and the failed one; got types {types:?}"
     );
-    let clean_trace = traces
+    assert_eq!(
+        closed.len(),
+        2,
+        "each run's close is a second create for its trace"
+    );
+    for close in &closed {
+        let id = close["body"]["id"].as_str().expect("trace id");
+        assert!(
+            opened.iter().any(|o| o["body"]["id"] == id),
+            "the close names the trace its run opened: {close}"
+        );
+    }
+    let errored: Vec<&&Value> = closed
         .iter()
-        .find(|t| t["body"]["level"].is_null())
-        .expect("the clean run's trace carries no level");
-    let errored: Vec<&&Value> = traces
-        .iter()
-        .filter(|t| t["body"]["level"] == "ERROR")
+        .filter(|c| c["body"]["metadata"]["outcome"] == "error")
+        .copied()
         .collect();
     assert_eq!(
         errored.len(),
         1,
-        "exactly the failed run closes its trace at level ERROR"
+        "exactly the failed run's trace closes on its failure"
     );
     assert_eq!(
-        errored[0]["body"]["name"], "agent.run",
-        "the ERROR trace is the failed run's"
+        errored[0]["body"]["metadata"]["error.type"], "api",
+        "with the error the run's span recorded"
+    );
+    assert!(
+        traces.iter().all(|t| t["body"].get("level").is_none()),
+        "a trace has no level: the failure rides in its metadata"
+    );
+    let failed_trace_id_now = errored[0]["body"]["id"].as_str().expect("failed trace id");
+    let clean_trace = opened
+        .iter()
+        .find(|t| t["body"]["id"] != failed_trace_id_now)
+        .expect("the clean run's trace");
+    let clean_trace_id = clean_trace["body"]["id"].as_str().expect("clean trace id");
+    assert!(
+        closed
+            .iter()
+            .any(|c| c["body"]["id"] == clean_trace_id && c["body"]["metadata"]["outcome"] == "ok"),
+        "the clean run's close records its success"
     );
     assert!(
         observations

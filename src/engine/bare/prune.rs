@@ -79,7 +79,11 @@ impl<C: ApiClient> BareLoop<C> {
     /// settled calibration ratio cannot distort the gate's verdict.
     /// A pruned feed clears the usage anchor (the wire changed
     /// wholesale) and hands the cleared originals to the demotion
-    /// sink, oldest first.
+    /// sink, oldest first. A rewrite the machine refuses — it would
+    /// leave the request of an open tool phase in doubt — returns
+    /// `false` as well: nothing is installed, so the figure measured
+    /// before the call is still the right one, while an adopted
+    /// rewrite is recounted from the history as it then stands.
     ///
     /// # Errors
     ///
@@ -122,7 +126,9 @@ impl<C: ApiClient> BareLoop<C> {
                 turn,
             ) => {}
         }
-        self.machine.adopt_pruned(pruned, history_len);
+        if !self.machine.try_adopt_pruned(pruned, history_len) {
+            return Ok(false);
+        }
         self.anchor = None;
         tracing::debug!(
             target: "loopctl::metrics",

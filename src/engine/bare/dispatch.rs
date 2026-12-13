@@ -418,22 +418,36 @@ impl<C: ApiClient> BareLoop<C> {
     /// A tool that is not found in the registry produces a soft error result
     /// (not a hard [`LoopError`]), allowing the model to recover.
     ///
+    /// Every result is committed to the driving machine as it completes:
+    /// after each call on the sequential path, after each wave on the
+    /// parallel path, and ahead of any hard error a sibling raises. A batch
+    /// that fails therefore leaves the calls it had already answered with
+    /// their results on the machine, and only the ones still owed without.
+    /// The return value carries every result in call order on success and
+    /// only the error on failure. `positions` carries each call's place in its
+    /// tool phase, one per call, so a result is committed under its own call
+    /// however the waves order the commits — never by the call's id, which two
+    /// calls of one response may share.
+    ///
     /// # Errors
     ///
     /// Returns [`LoopError::Cancelled`] if the cancel signal fires mid-batch,
     /// [`LoopError::LoopDetected`] if the detection manager signals a hard
     /// stop, or any hard error propagated from an individual tool dispatch.
     pub(super) async fn dispatch_tools(
-        &self,
+        &mut self,
         tool_calls: &[ToolCall],
+        positions: &[usize],
         turn_idx: usize,
     ) -> Result<Vec<ToolDispatchResult>, LoopError> {
         match self.dispatch_mode().mode {
             crate::config::ParallelMode::Parallel => {
-                self.dispatch_tools_parallel(tool_calls, turn_idx).await
+                self.dispatch_tools_parallel(tool_calls, positions, turn_idx)
+                    .await
             }
             crate::config::ParallelMode::Sequential => {
-                self.dispatch_tools_sequential(tool_calls, turn_idx).await
+                self.dispatch_tools_sequential(tool_calls, positions, turn_idx)
+                    .await
             }
         }
     }
@@ -444,23 +458,28 @@ impl<C: ApiClient> BareLoop<C> {
     /// [`execute_tool_call`](Self::execute_tool_call) before the next
     /// begins. The cancel signal is checked between calls so a Ctrl-C
     /// mid-batch aborts the remaining calls rather than running them all.
+    /// A call's result is committed to the machine the moment it completes,
+    /// before the next call begins.
     ///
     /// # Errors
     ///
     /// Returns [`LoopError::Cancelled`] if the cancel signal fires between
     /// calls, or any hard error from
-    /// [`execute_tool_call`](Self::execute_tool_call).
+    /// [`execute_tool_call`](Self::execute_tool_call). The results of the
+    /// calls that completed before the error are already on the machine.
     async fn dispatch_tools_sequential(
-        &self,
+        &mut self,
         tool_calls: &[ToolCall],
+        positions: &[usize],
         turn_idx: usize,
     ) -> Result<Vec<ToolDispatchResult>, LoopError> {
         let mut results = Vec::with_capacity(tool_calls.len());
-        for call in tool_calls {
+        for (index, call) in tool_calls.iter().enumerate() {
             if self.is_cancelled() {
                 return Err(LoopError::Cancelled);
             }
             let result = self.execute_tool_call(call.clone(), turn_idx).await?;
+            self.commit_dispatch_result(&result, Self::phase_position(positions, index));
             results.push(result);
         }
         Ok(results)
@@ -476,7 +495,8 @@ impl<C: ApiClient> BareLoop<C> {
     /// Each call runs through [`execute_tool_call`](Self::execute_tool_call)
     /// — the same end-to-end path as sequential — so observers,
     /// detection, hooks, and health all fire identically regardless of
-    /// dispatch mode.
+    /// dispatch mode, and a wave's results are committed to the machine once
+    /// the wave settles, in call order, before the next wave begins.
     ///
     /// Falls back to the sequential path when there are fewer than 2 calls.
     ///
@@ -489,21 +509,25 @@ impl<C: ApiClient> BareLoop<C> {
     /// # Hard-error semantics
     ///
     /// A hard error from any call in a wave (cancellation, loop detection, or
-    /// recovery exhaustion) aborts the entire batch immediately. Results from
-    /// sibling calls in the same wave — including ones that already resolved
-    /// successfully — are **discarded**; only the error propagates. This
-    /// matches the sequential path's "first hard error wins" semantics: no
-    /// partial results are returned. Soft errors (`is_error: true`) do *not*
-    /// trigger this — they are collected alongside successful results so the
-    /// model can see all of a turn's outcomes. Pinned by
+    /// recovery exhaustion) aborts the entire batch: the first error in wave
+    /// order wins and only the error propagates, as on the sequential path,
+    /// so no partial results are returned. The sibling calls of that wave
+    /// that resolved successfully have their results committed to the machine
+    /// before the error propagates, so nothing that completed is lost; the
+    /// calls of later waves never run. Soft errors (`is_error: true`) do
+    /// *not* trigger this — they are collected alongside successful results
+    /// so the model can see all of a turn's outcomes. Pinned by
     /// `parallel_hard_error_discards_sibling_results`.
     async fn dispatch_tools_parallel(
-        &self,
+        &mut self,
         tool_calls: &[ToolCall],
+        positions: &[usize],
         turn_idx: usize,
     ) -> Result<Vec<ToolDispatchResult>, LoopError> {
         if tool_calls.len() < 2 {
-            return self.dispatch_tools_sequential(tool_calls, turn_idx).await;
+            return self
+                .dispatch_tools_sequential(tool_calls, positions, turn_idx)
+                .await;
         }
 
         let plan = ToolDependencyGraph::from_calls(tool_calls, &self.tools).plan();
@@ -520,6 +544,7 @@ impl<C: ApiClient> BareLoop<C> {
                 return Err(LoopError::Cancelled);
             }
 
+            let this = &*self;
             let mut tasks = Vec::with_capacity(wave.len());
             for &idx in wave {
                 let tc = tool_calls.get(idx).cloned();
@@ -527,21 +552,34 @@ impl<C: ApiClient> BareLoop<C> {
                 let turn = turn_idx;
                 tasks.push(async move {
                     let _permit = sem.acquire_owned().await.ok()?;
-                    Some(self.execute_tool_call(tc?, turn).await)
+                    Some(this.execute_tool_call(tc?, turn).await)
                 });
             }
 
             let outcomes = futures::future::join_all(tasks).await;
+            let mut failure = None;
             for (outcome, &idx) in outcomes.into_iter().zip(wave) {
                 match outcome {
-                    None => return Err(LoopError::Cancelled),
+                    None => {
+                        failure.get_or_insert(LoopError::Cancelled);
+                    }
                     Some(Ok(result)) => {
                         if let Some(slot) = results.get_mut(idx) {
                             *slot = Some(result);
                         }
                     }
-                    Some(Err(e)) => return Err(e),
+                    Some(Err(e)) => {
+                        failure.get_or_insert(e);
+                    }
                 }
+            }
+            for &idx in wave {
+                if let Some(Some(result)) = results.get(idx) {
+                    self.commit_dispatch_result(result, Self::phase_position(positions, idx));
+                }
+            }
+            if let Some(error) = failure {
+                return Err(error);
             }
         }
 
@@ -555,6 +593,20 @@ impl<C: ApiClient> BareLoop<C> {
                 r.unwrap_or_else(|| Self::missing_result(tool_calls.get(idx)))
             })
             .collect())
+    }
+
+    /// The place in its tool phase of the call at `index` of a dispatched
+    /// batch.
+    ///
+    /// One position per call is the caller's contract. A batch that carries
+    /// none falls back to the index itself, which is the position only when
+    /// the batch is the whole phase.
+    fn phase_position(positions: &[usize], index: usize) -> usize {
+        debug_assert!(
+            index < positions.len(),
+            "one phase position per dispatched call"
+        );
+        positions.get(index).copied().unwrap_or(index)
     }
 
     /// Build the defensive soft-error result for a parallel-dispatch slot that
@@ -1826,6 +1878,11 @@ mod tests {
         }
     }
 
+    /// Phase positions for a batch that is a whole phase: its own order.
+    fn in_phase_order(calls: &[ToolCall]) -> Vec<usize> {
+        (0..calls.len()).collect()
+    }
+
     fn safe_tool(name: &str) -> crate::tool::FnTool {
         crate::tool::FnTool::new(
             name.into(),
@@ -2069,7 +2126,7 @@ mod tests {
             spans: Arc::clone(&spans),
             delay: std::time::Duration::from_millis(100),
         });
-        let bare = make_parallel_loop(registry);
+        let mut bare = make_parallel_loop(registry);
 
         let calls = vec![
             make_call("1", "slow", Value::Null),
@@ -2077,7 +2134,7 @@ mod tests {
             make_call("3", "slow", Value::Null),
         ];
         let results = bare
-            .dispatch_tools(&calls, 0)
+            .dispatch_tools(&calls, &in_phase_order(&calls), 0)
             .await
             .expect("should succeed");
         assert_eq!(results.len(), 3);
@@ -2124,7 +2181,7 @@ mod tests {
                 .with_result("result_c")
                 .with_delay(std::time::Duration::from_millis(40)),
         );
-        let bare = make_parallel_loop(registry);
+        let mut bare = make_parallel_loop(registry);
 
         // Call order: c (slowest), a (fastest), b. Results must come back in
         // input order [c, a, b], not completion order [a, b, c].
@@ -2134,7 +2191,7 @@ mod tests {
             make_call("3", "b", Value::Null),
         ];
         let results = bare
-            .dispatch_tools(&calls, 0)
+            .dispatch_tools(&calls, &in_phase_order(&calls), 0)
             .await
             .expect("should succeed");
         assert_eq!(results.len(), 3);
@@ -2157,7 +2214,7 @@ mod tests {
                 .with_concurrency_safe(true)
                 .with_error(),
         );
-        let bare = make_parallel_loop(registry);
+        let mut bare = make_parallel_loop(registry);
 
         let calls = vec![
             make_call("1", "ok", Value::Null),
@@ -2165,7 +2222,7 @@ mod tests {
             make_call("3", "ok", Value::Null),
         ];
         let results = bare
-            .dispatch_tools(&calls, 0)
+            .dispatch_tools(&calls, &in_phase_order(&calls), 0)
             .await
             .expect("soft errors should not fail the batch");
         assert_eq!(results.len(), 3);
@@ -2218,7 +2275,7 @@ mod tests {
         });
 
         let err = bare
-            .dispatch_tools(&calls, 0)
+            .dispatch_tools(&calls, &in_phase_order(&calls), 0)
             .await
             .expect_err("hard error should abort the batch");
         assert!(
@@ -2239,14 +2296,14 @@ mod tests {
                 .with_result("ok_a"),
         );
         let client = Arc::new(MockClient::new("test"));
-        let bare = BareLoop::new(client, registry, config);
+        let mut bare = BareLoop::new(client, registry, config);
 
         let calls = vec![
             make_call("1", "a", Value::Null),
             make_call("2", "a", Value::Null),
         ];
         let results = bare
-            .dispatch_tools(&calls, 0)
+            .dispatch_tools(&calls, &in_phase_order(&calls), 0)
             .await
             .expect("should succeed");
         assert_eq!(results.len(), 2);
@@ -2290,7 +2347,10 @@ mod tests {
         let cancelled = Arc::clone(&bare.cancelled);
 
         let calls = vec![make_call("1", "error_tool", Value::Null)];
-        let call_handle = tokio::spawn(async move { bare.dispatch_tools(&calls, 0).await });
+        let call_handle = tokio::spawn(async move {
+            bare.dispatch_tools(&calls, &in_phase_order(&calls), 0)
+                .await
+        });
 
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         cancelled.cancel();
@@ -2382,7 +2442,7 @@ mod tests {
 
         let calls = vec![make_call("1", "error_tool", Value::Null)];
         let _ = bare
-            .dispatch_tools(&calls, 0)
+            .dispatch_tools(&calls, &in_phase_order(&calls), 0)
             .await
             .expect("dispatch should not hard-error");
 

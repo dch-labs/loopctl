@@ -1173,21 +1173,25 @@ fn rate_apply(tokens: u64, micro_per_mtok: u64) -> u64 {
 /// still-served model) prices as before. Lowercase like every row key: the
 /// comparison runs on the [`normalize_model_id`] form.
 ///
-/// A refresh owes an entry for every tier it drops while a shorter prefix
-/// of the id stays listed — the row the lookup would otherwise inherit. A
-/// tier whose family left with it (`o3` and `o3-pro`, the same refresh)
-/// needs none: no row is left to fall back to, and the lookup answers
-/// `None` on its own.
-const DELISTED_TIERS: [&str; 12] = [
+/// A refresh owes an entry for every tier it drops whose id extends a
+/// family name, whether or not that family is still listed. A listed family
+/// is the row the lookup inherits at once; one that left with the tier can
+/// come back — a host that still serves `o3` restores it with an override
+/// row, and `o3-pro` (last listed at 20 / 80 against `o3`'s 2 / 8) would
+/// then be priced at the family's rate. A tier that extends no family name
+/// (`hy3`, `nova-premier-v1`) needs none: no shorter key ever matches it.
+const DELISTED_TIERS: [&str; 14] = [
     "gpt-5-image",
     "gpt-5-image-mini",
     "gpt-5-pro",
     "hy4-preview",
     "mimo-v2-5-pro",
     "mimo-v2.5-pro",
+    "o3-pro",
     "openai/gpt-5-image",
     "openai/gpt-5-image-mini",
     "openai/gpt-5-pro",
+    "openai/o3-pro",
     "tencent/hy4-preview",
     "xiaomi/mimo-v2-5-pro",
     "xiaomi/mimo-v2.5-pro",
@@ -1905,6 +1909,62 @@ mod tests {
                 "{id} costs nothing rather than its family's rate"
             );
         }
+    }
+
+    #[test]
+    fn a_restored_family_does_not_revive_the_pro_tier_it_lost() {
+        // The 2026-12-12 refresh dropped o3 together with o3-pro (last listed at
+        // 20 / 80 against o3's 2 / 8), so both price None. A host that still serves
+        // o3 restores it with an override row — the documented seam — and that row
+        // must not price o3-pro at the family's rate.
+        let family_json = r#"{ "table_version": "fix", "pricing_updated": "2026-12-12",
+            "models": {
+              "o3": { "input_per_mtok": 2.0, "output_per_mtok": 8.0 },
+              "openai/o3": { "input_per_mtok": 2.0, "output_per_mtok": 8.0 } } }"#;
+        let layered = PriceTable::curated()
+            .with_overrides(&PriceTable::from_json(family_json).expect("valid override"));
+        let restored = layered
+            .price("o3")
+            .expect("the override row prices the family the host still serves");
+        assert_eq!(restored.input_micro_per_mtok, 2_000_000);
+        assert_eq!(
+            layered.price("openai/o3"),
+            Some(restored),
+            "and its vendor-qualified spelling"
+        );
+        for id in [
+            "o3-pro",
+            "OpenAI/O3-Pro",
+            "openai/o3-pro",
+            "o3-pro-20250610",
+            "openai/o3-pro:free",
+        ] {
+            assert!(
+                layered.price(id).is_none(),
+                "{id} is a delisted tier of a restored family, not a dated o3"
+            );
+            assert!(
+                layered.cost(id, Usage::new(10, 10)).is_none(),
+                "{id} costs nothing rather than the restored family's rate"
+            );
+        }
+        assert_eq!(
+            layered.price("o3-20241120"),
+            Some(restored),
+            "a dated snapshot of the restored family inherits the host's row"
+        );
+
+        let tier_json = r#"{ "table_version": "fix", "pricing_updated": "2026-12-12",
+            "models": { "o3-pro": { "input_per_mtok": 20.0, "output_per_mtok": 80.0 } } }"#;
+        let with_tier =
+            layered.with_overrides(&PriceTable::from_json(tier_json).expect("valid override"));
+        let pro = with_tier
+            .price("o3-pro")
+            .expect("an exact override row prices the tier itself");
+        assert_eq!(
+            pro.input_micro_per_mtok, 20_000_000,
+            "the host's rate, never the family's"
+        );
     }
 
     #[test]

@@ -313,7 +313,9 @@ un-parks the machine to that step and restores all of it; the run you start on t
 a new run over the committed history, so the model's first resumed call sees what the pre-empted
 one would have, plus the new input — and tool calls the pause left owed are dispatched and answered
 before that input is taken, unless a pause is already pending when that run starts, in which case
-the owed step is parked again with its calls unanswered. The checkpoint carries the gate's
+the owed step is parked again with its calls unanswered. Whatever the checkpoint's machine holds
+pending — the results of a phase completed while it was parked, or a message staged on it — is
+committed before that input too. The checkpoint carries the gate's
 tallies, never the gate or its policy: attach a gate again with `with_budget_gate(..)` before
 the first `run()`, and the tallies are counted into it the moment it is attached — without one the
 resumed run is unbudgeted. The wall-clock line is the exception: measured from each run's own

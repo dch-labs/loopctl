@@ -146,6 +146,7 @@ async fn no_exported_body_carries_the_turn_prompt() {
         public_key: "pk-test".to_string(),
         secret_key: "sk-test".to_string(),
         batch_size: 100,
+        ..LangfuseConfig::default()
     })
     .expect("install");
     // No filter: every level the engine emits is of interest, which is the

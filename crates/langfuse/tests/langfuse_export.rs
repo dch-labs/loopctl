@@ -155,6 +155,7 @@ async fn the_cloud_would_receive_traces_observations_and_scores() {
         public_key: "pk-test".to_string(),
         secret_key: "sk-test".to_string(),
         batch_size: 100,
+        ..LangfuseConfig::default()
     })
     .expect("install");
     let source_observer = Arc::<MetricsObserver>::clone(&observer);

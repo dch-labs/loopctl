@@ -97,6 +97,7 @@ async fn install_simple_exports_a_trace_for_a_real_run() {
         public_key: "pk-test".to_string(),
         secret_key: "sk-test".to_string(),
         batch_size: 100,
+        ..LangfuseConfig::default()
     })
     .expect("install_simple claims the global subscriber");
 

@@ -289,6 +289,7 @@ async fn a_run_in_flight_already_has_its_trace() {
         public_key: "pk-test".to_string(),
         secret_key: "sk-test".to_string(),
         batch_size: 100,
+        ..LangfuseConfig::default()
     })
     .expect("install");
     let subscriber = Registry::default().with(layer);
@@ -410,6 +411,7 @@ async fn a_run_that_fails_carries_its_failure_in_its_trace_metadata() {
         public_key: "pk-test".to_string(),
         secret_key: "sk-test".to_string(),
         batch_size: 100,
+        ..LangfuseConfig::default()
     })
     .expect("install");
     let subscriber = Registry::default().with(layer);

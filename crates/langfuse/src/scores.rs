@@ -23,6 +23,54 @@ pub fn score_events(trace_id: &str, metrics: &loopctl::metrics::AgentMetrics) ->
         .collect()
 }
 
+/// Bodies for one trace's standard score set, each shaped for one
+/// request to the scores API.
+///
+/// The [`OpenTelemetry`](crate::TraceRoute::OpenTelemetry) trace route's
+/// wire shape. That API takes one score per request, a categorical score
+/// as its label in `value` under the `CATEGORICAL` discriminator — the
+/// batch event's shape, and the only one the scores API stores: a body
+/// naming `stringValue` instead is refused with a 400, measured on a v4
+/// server — and a numeric score stating its `dataType` too, so a reader
+/// never infers it. No event id and no source ride along: the API mints
+/// the score's own id and records the source itself.
+#[must_use]
+pub fn score_bodies(trace_id: &str, metrics: &loopctl::metrics::AgentMetrics) -> Vec<Value> {
+    metrics_to_scores(metrics)
+        .into_iter()
+        .map(|score| score_body(trace_id, &score))
+        .collect()
+}
+
+/// Envelopes carrying those bodies through the flusher to the scores API.
+pub(crate) fn score_requests(
+    trace_id: &str,
+    metrics: &loopctl::metrics::AgentMetrics,
+) -> Vec<Value> {
+    score_bodies(trace_id, metrics)
+        .into_iter()
+        .map(|body| ingest::score_envelope(&body))
+        .collect()
+}
+
+/// One scores-API request body.
+#[must_use]
+fn score_body(trace_id: &str, score: &LangfuseScore) -> Value {
+    let mut body = json!({
+        "traceId": trace_id,
+        "name": score.name,
+    });
+    if let Some(value) = score.value {
+        ingest::set(&mut body, "value", json!(value));
+        ingest::set(&mut body, "dataType", json!("NUMERIC"));
+    }
+    if let Some(text) = &score.string_value {
+        ingest::set(&mut body, "value", json!(text));
+        ingest::set(&mut body, "dataType", json!("CATEGORICAL"));
+    }
+    body
+}
+
 /// One `score-create` envelope.
 ///
 /// Numeric scores carry `value` directly. A categorical score carries its
@@ -90,5 +138,48 @@ mod tests {
             categorical["body"]["value"].is_string(),
             "a numeric value under dataType CATEGORICAL is refused by the server"
         );
+    }
+
+    #[test]
+    fn score_bodies_are_one_scores_api_request_each() {
+        let mut metrics = AgentMetrics {
+            run_success: true,
+            ..AgentMetrics::default()
+        };
+        metrics.tokens.input = 10;
+        let hex = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let bodies = score_bodies(hex, &metrics);
+        let numeric = bodies
+            .iter()
+            .find(|body| body["name"] == "input_tokens")
+            .expect("input_tokens");
+        assert_eq!(numeric["traceId"], hex);
+        assert_eq!(numeric["value"], 10.0);
+        assert_eq!(numeric["dataType"], "NUMERIC");
+        assert!(
+            numeric.get("id").is_none() && numeric.get("source").is_none(),
+            "the scores API mints the id and records the source itself: {numeric}"
+        );
+        let categorical = bodies
+            .iter()
+            .find(|body| body["name"] == "outcome")
+            .expect("outcome");
+        assert_eq!(
+            categorical["value"], "success",
+            "the label in `value`, the one shape the scores API stores"
+        );
+        assert_eq!(categorical["dataType"], "CATEGORICAL");
+        assert!(
+            categorical.get("stringValue").is_none(),
+            "`stringValue` is the batch event's spelling, refused by the scores API: \
+             {categorical}"
+        );
+        let requests = score_requests(hex, &metrics);
+        assert_eq!(
+            requests.len(),
+            bodies.len(),
+            "one envelope per body, each marked for the scores API"
+        );
+        assert!(requests.iter().all(ingest::is_score_direct));
     }
 }

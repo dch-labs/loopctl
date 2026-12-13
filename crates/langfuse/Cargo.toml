@@ -22,14 +22,31 @@ tracing = "0.1.43"
 tracing-subscriber = { version = "0.3.22", default-features = false, features = ["registry", "std"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 thiserror = "2.0.20"
+# The `otel` feature's only dependency: the ambient context a run span's
+# OpenTelemetry trace id is read off on that route.
+opentelemetry = { version = "0.33.1", default-features = false, features = [
+    "trace",
+], optional = true }
 
 [dev-dependencies]
 loopctl = { path = "../..", version = "=0.7.0", features = ["testing"] }
+opentelemetry = { version = "0.33.1", default-features = false, features = [
+    "trace",
+    "testing",
+] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = [
+    "trace",
+    "testing",
+] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "time"] }
 tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
 
 [features]
 default = []
+# Read the run span's OpenTelemetry trace id off the ambient context, so
+# a trace carried by an OpenTelemetry exporter can be scored under its own id.
+otel = ["dep:opentelemetry"]
 
 [lints]
 workspace = true

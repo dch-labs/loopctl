@@ -1227,9 +1227,9 @@
       "output_per_mtok": 0.9
     },
     "glm-4-7": {
-      "cache_read_per_mtok": 0.08,
-      "input_per_mtok": 0.4,
-      "output_per_mtok": 1.75
+      "cache_read_per_mtok": 0.11,
+      "input_per_mtok": 0.6,
+      "output_per_mtok": 2.2
     },
     "glm-4-7-flash": {
       "input_per_mtok": 0.0605,
@@ -1261,9 +1261,9 @@
       "output_per_mtok": 0.9
     },
     "glm-4.7": {
-      "cache_read_per_mtok": 0.08,
-      "input_per_mtok": 0.4,
-      "output_per_mtok": 1.75
+      "cache_read_per_mtok": 0.11,
+      "input_per_mtok": 0.6,
+      "output_per_mtok": 2.2
     },
     "glm-4.7-flash": {
       "input_per_mtok": 0.0605,
@@ -1280,9 +1280,9 @@
       "output_per_mtok": 2.9524
     },
     "glm-5-2": {
-      "cache_read_per_mtok": 0.006,
-      "input_per_mtok": 0.007,
-      "output_per_mtok": 5.8
+      "cache_read_per_mtok": 0.14,
+      "input_per_mtok": 0.62,
+      "output_per_mtok": 2.42
     },
     "glm-5-3": {
       "cache_read_per_mtok": 0.0689,
@@ -1325,9 +1325,9 @@
       "output_per_mtok": 2.9524
     },
     "glm-5.2": {
-      "cache_read_per_mtok": 0.006,
-      "input_per_mtok": 0.007,
-      "output_per_mtok": 5.8
+      "cache_read_per_mtok": 0.14,
+      "input_per_mtok": 0.62,
+      "output_per_mtok": 2.42
     },
     "glm-5.3": {
       "cache_read_per_mtok": 0.0689,
@@ -1787,10 +1787,10 @@
       "output_per_mtok": 1.2
     },
     "gpt-5-6-sol": {
-      "cache_read_per_mtok": 0.5,
-      "cache_write_per_mtok": 6.25,
-      "input_per_mtok": 5,
-      "output_per_mtok": 30
+      "cache_read_per_mtok": 0.55,
+      "cache_write_per_mtok": 6.875,
+      "input_per_mtok": 5.5,
+      "output_per_mtok": 33
     },
     "gpt-5-6-sol-pro": {
       "cache_read_per_mtok": 0.5,
@@ -1916,10 +1916,10 @@
       "output_per_mtok": 1.2
     },
     "gpt-5.6-sol": {
-      "cache_read_per_mtok": 0.5,
-      "cache_write_per_mtok": 6.25,
-      "input_per_mtok": 5,
-      "output_per_mtok": 30
+      "cache_read_per_mtok": 0.55,
+      "cache_write_per_mtok": 6.875,
+      "input_per_mtok": 5.5,
+      "output_per_mtok": 33
     },
     "gpt-5.6-sol-pro": {
       "cache_read_per_mtok": 0.5,
@@ -3298,10 +3298,10 @@
       "output_per_mtok": 1.2
     },
     "openai/gpt-5-6-sol": {
-      "cache_read_per_mtok": 0.5,
-      "cache_write_per_mtok": 6.25,
-      "input_per_mtok": 5,
-      "output_per_mtok": 30
+      "cache_read_per_mtok": 0.55,
+      "cache_write_per_mtok": 6.875,
+      "input_per_mtok": 5.5,
+      "output_per_mtok": 33
     },
     "openai/gpt-5-6-sol-pro": {
       "cache_read_per_mtok": 0.5,
@@ -3427,10 +3427,10 @@
       "output_per_mtok": 1.2
     },
     "openai/gpt-5.6-sol": {
-      "cache_read_per_mtok": 0.5,
-      "cache_write_per_mtok": 6.25,
-      "input_per_mtok": 5,
-      "output_per_mtok": 30
+      "cache_read_per_mtok": 0.55,
+      "cache_write_per_mtok": 6.875,
+      "input_per_mtok": 5.5,
+      "output_per_mtok": 33
     },
     "openai/gpt-5.6-sol-pro": {
       "cache_read_per_mtok": 0.5,
@@ -3786,9 +3786,9 @@
       "output_per_mtok": 1
     },
     "qwen/qwen3-5-397b-a17b": {
-      "cache_read_per_mtok": 0.22,
-      "input_per_mtok": 0.45,
-      "output_per_mtok": 3
+      "cache_read_per_mtok": 0.12,
+      "input_per_mtok": 0.6,
+      "output_per_mtok": 3.6
     },
     "qwen/qwen3-5-9b": {
       "cache_read_per_mtok": 0.0765,
@@ -3852,9 +3852,9 @@
       "output_per_mtok": 6
     },
     "qwen/qwen3-8-27b": {
-      "cache_read_per_mtok": 0.018,
-      "input_per_mtok": 0.04,
-      "output_per_mtok": 1.35
+      "cache_read_per_mtok": 0.059,
+      "input_per_mtok": 0.06,
+      "output_per_mtok": 1.96
     },
     "qwen/qwen3-8-flash": {
       "cache_read_per_mtok": 0.016,
@@ -3903,9 +3903,9 @@
       "output_per_mtok": 1.1
     },
     "qwen/qwen3-vl-235b-a22b-instruct": {
-      "cache_read_per_mtok": 0.1,
-      "input_per_mtok": 0.21,
-      "output_per_mtok": 1.9
+      "cache_read_per_mtok": 0.11,
+      "input_per_mtok": 0.2,
+      "output_per_mtok": 0.88
     },
     "qwen/qwen3-vl-30b-a3b-instruct": {
       "input_per_mtok": 0.15,
@@ -3930,9 +3930,9 @@
       "output_per_mtok": 1
     },
     "qwen/qwen3.5-397b-a17b": {
-      "cache_read_per_mtok": 0.22,
-      "input_per_mtok": 0.45,
-      "output_per_mtok": 3
+      "cache_read_per_mtok": 0.12,
+      "input_per_mtok": 0.6,
+      "output_per_mtok": 3.6
     },
     "qwen/qwen3.5-9b": {
       "cache_read_per_mtok": 0.0765,
@@ -3996,9 +3996,9 @@
       "output_per_mtok": 6
     },
     "qwen/qwen3.8-27b": {
-      "cache_read_per_mtok": 0.018,
-      "input_per_mtok": 0.04,
-      "output_per_mtok": 1.35
+      "cache_read_per_mtok": 0.059,
+      "input_per_mtok": 0.06,
+      "output_per_mtok": 1.96
     },
     "qwen/qwen3.8-flash": {
       "cache_read_per_mtok": 0.016,
@@ -4078,9 +4078,9 @@
       "output_per_mtok": 1
     },
     "qwen3-5-397b-a17b": {
-      "cache_read_per_mtok": 0.22,
-      "input_per_mtok": 0.45,
-      "output_per_mtok": 3
+      "cache_read_per_mtok": 0.12,
+      "input_per_mtok": 0.6,
+      "output_per_mtok": 3.6
     },
     "qwen3-5-9b": {
       "cache_read_per_mtok": 0.0765,
@@ -4144,9 +4144,9 @@
       "output_per_mtok": 6
     },
     "qwen3-8-27b": {
-      "cache_read_per_mtok": 0.018,
-      "input_per_mtok": 0.04,
-      "output_per_mtok": 1.35
+      "cache_read_per_mtok": 0.059,
+      "input_per_mtok": 0.06,
+      "output_per_mtok": 1.96
     },
     "qwen3-8-flash": {
       "cache_read_per_mtok": 0.016,
@@ -4195,9 +4195,9 @@
       "output_per_mtok": 1.1
     },
     "qwen3-vl-235b-a22b-instruct": {
-      "cache_read_per_mtok": 0.1,
-      "input_per_mtok": 0.21,
-      "output_per_mtok": 1.9
+      "cache_read_per_mtok": 0.11,
+      "input_per_mtok": 0.2,
+      "output_per_mtok": 0.88
     },
     "qwen3-vl-30b-a3b-instruct": {
       "input_per_mtok": 0.15,
@@ -4222,9 +4222,9 @@
       "output_per_mtok": 1
     },
     "qwen3.5-397b-a17b": {
-      "cache_read_per_mtok": 0.22,
-      "input_per_mtok": 0.45,
-      "output_per_mtok": 3
+      "cache_read_per_mtok": 0.12,
+      "input_per_mtok": 0.6,
+      "output_per_mtok": 3.6
     },
     "qwen3.5-9b": {
       "cache_read_per_mtok": 0.0765,
@@ -4288,9 +4288,9 @@
       "output_per_mtok": 6
     },
     "qwen3.8-27b": {
-      "cache_read_per_mtok": 0.018,
-      "input_per_mtok": 0.04,
-      "output_per_mtok": 1.35
+      "cache_read_per_mtok": 0.059,
+      "input_per_mtok": 0.06,
+      "output_per_mtok": 1.96
     },
     "qwen3.8-flash": {
       "cache_read_per_mtok": 0.016,
@@ -4755,9 +4755,9 @@
       "output_per_mtok": 0.9
     },
     "z-ai/glm-4-7": {
-      "cache_read_per_mtok": 0.08,
-      "input_per_mtok": 0.4,
-      "output_per_mtok": 1.75
+      "cache_read_per_mtok": 0.11,
+      "input_per_mtok": 0.6,
+      "output_per_mtok": 2.2
     },
     "z-ai/glm-4-7-flash": {
       "input_per_mtok": 0.0605,
@@ -4789,9 +4789,9 @@
       "output_per_mtok": 0.9
     },
     "z-ai/glm-4.7": {
-      "cache_read_per_mtok": 0.08,
-      "input_per_mtok": 0.4,
-      "output_per_mtok": 1.75
+      "cache_read_per_mtok": 0.11,
+      "input_per_mtok": 0.6,
+      "output_per_mtok": 2.2
     },
     "z-ai/glm-4.7-flash": {
       "input_per_mtok": 0.0605,
@@ -4808,9 +4808,9 @@
       "output_per_mtok": 2.9524
     },
     "z-ai/glm-5-2": {
-      "cache_read_per_mtok": 0.006,
-      "input_per_mtok": 0.007,
-      "output_per_mtok": 5.8
+      "cache_read_per_mtok": 0.14,
+      "input_per_mtok": 0.62,
+      "output_per_mtok": 2.42
     },
     "z-ai/glm-5-3": {
       "cache_read_per_mtok": 0.0689,
@@ -4853,9 +4853,9 @@
       "output_per_mtok": 2.9524
     },
     "z-ai/glm-5.2": {
-      "cache_read_per_mtok": 0.006,
-      "input_per_mtok": 0.007,
-      "output_per_mtok": 5.8
+      "cache_read_per_mtok": 0.14,
+      "input_per_mtok": 0.62,
+      "output_per_mtok": 2.42
     },
     "z-ai/glm-5.3": {
       "cache_read_per_mtok": 0.0689,
@@ -4893,6 +4893,6 @@
       "output_per_mtok": 4
     }
   },
-  "pricing_updated": "2026-12-12",
-  "table_version": "openrouter-2026-12-12"
+  "pricing_updated": "2026-12-13",
+  "table_version": "openrouter-2026-12-13"
 }

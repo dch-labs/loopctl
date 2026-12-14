@@ -19,6 +19,7 @@
     clippy::clone_on_ref_ptr,
     clippy::unwrap_used,
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::missing_panics_doc,
     clippy::panic,
     clippy::too_many_lines
@@ -370,9 +371,6 @@ async fn capture_run(responses: Vec<MockResponse>) -> Vec<Captured> {
 /// As [`capture_run`], with the mock client also reporting usage
 /// detail on every turn when `with_usage` is set.
 async fn capture_run_with(responses: Vec<MockResponse>, with_usage: bool) -> Vec<Captured> {
-    let captures = Arc::new(Captures::default());
-    let subscriber = tracing_subscriber::registry().with(CaptureLayer(Arc::clone(&captures)));
-    let guard = tracing::subscriber::set_default(subscriber);
     let mut client = MockApiClient::new("test-model").with_responses(responses);
     if with_usage {
         client = client.with_usage(
@@ -382,19 +380,44 @@ async fn capture_run_with(responses: Vec<MockResponse>, with_usage: bool) -> Vec
                 .with_reasoning(4),
         );
     }
+    let (spans, completed) = capture_run_of(client, SessionConfig::default()).await;
+    assert!(completed, "scripted run completes");
+    spans
+}
+
+/// Run `client`'s script on a loop built with `config` under a fresh
+/// capture subscriber, and return the engine spans with whether the run
+/// completed.
+///
+/// The outcome is the caller's to judge, so a scenario that scripts a
+/// failing run still gets its spans. The loop carries [`EchoTool`] alone;
+/// a scenario that needs another tool starts from [`capture_run_of_tools`].
+async fn capture_run_of(client: MockApiClient, config: SessionConfig) -> (Vec<Captured>, bool) {
     let registry = ToolRegistry::new();
     registry.register(EchoTool);
-    let mut agent = BareLoop::new(Arc::new(client), registry, SessionConfig::default());
-    agent
-        .run("span me", &RunConfig::default())
-        .await
-        .expect("scripted run completes");
+    capture_run_of_tools(client, config, registry).await
+}
+
+/// As [`capture_run_of`], over a loop whose tool registry is the caller's.
+async fn capture_run_of_tools(
+    client: MockApiClient,
+    config: SessionConfig,
+    registry: ToolRegistry,
+) -> (Vec<Captured>, bool) {
+    let captures = Arc::new(Captures::default());
+    let subscriber = tracing_subscriber::registry().with(CaptureLayer(Arc::clone(&captures)));
+    let guard = tracing::subscriber::set_default(subscriber);
+    let mut agent = BareLoop::new(Arc::new(client), registry, config);
+    let completed = agent.run("span me", &RunConfig::default()).await.is_ok();
     drop(guard);
     let spans = captures.spans.lock().expect("spans lock").clone();
-    spans
-        .into_iter()
-        .filter(|s| s.name.starts_with("agent."))
-        .collect()
+    (
+        spans
+            .into_iter()
+            .filter(|s| s.name.starts_with("agent."))
+            .collect(),
+        completed,
+    )
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -911,6 +934,597 @@ async fn the_engine_emits_the_documented_span_tree() {
     );
 }
 
+/// Serializes the tests that flip the content switches: the switches are
+/// process-wide and this binary's tests run in parallel.
+///
+/// An async mutex, because a test holds it across its run's awaits, and
+/// one that cannot be poisoned: a test that fails while holding it never
+/// turns its neighbours into lock failures that hide their own reasons.
+static CONTENT_SWITCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Puts the content switches back to their defaults when a test leaves
+/// them — by return or by a failed assertion — so no later test inherits
+/// an on switch.
+struct RestoreContentSwitches;
+
+impl Drop for RestoreContentSwitches {
+    fn drop(&mut self) {
+        loopctl::tracing_spans::set_turn_content_capture(false);
+        loopctl::tracing_spans::set_tool_content_capture(false);
+    }
+}
+
+/// The turn spans of `spans`, in the order the run opened them.
+fn turn_spans(spans: &[Captured]) -> Vec<&Captured> {
+    spans
+        .iter()
+        .filter(|span| span.name == loopctl::tracing_spans::TURN_SPAN)
+        .collect()
+}
+
+/// A tool-call turn whose call carries arguments, then the terminal reply.
+fn tool_turn_with_arguments_then_terminal() -> Vec<MockResponse> {
+    vec![
+        MockResponse {
+            text: "calling echo".to_string(),
+            tool_call: Some(MockToolCall {
+                id: "call_1".to_string(),
+                name: "echo".to_string(),
+                input: serde_json::json!({"path": "app.log"}),
+            }),
+            stop_reason: "tool_use".to_string(),
+        },
+        MockResponse {
+            text: "finished".to_string(),
+            tool_call: None,
+            stop_reason: "end_turn".to_string(),
+        },
+    ]
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn no_content_key_leaves_a_span_while_the_switches_are_off() {
+    let _lock = CONTENT_SWITCH_LOCK.lock().await;
+    let (spans, completed) = capture_run_of(
+        MockApiClient::new("test-model").with_responses(tool_turn_then_terminal()),
+        SessionConfig::default().with_system_prompt("you are the span probe"),
+    )
+    .await;
+    assert!(completed, "scripted run completes");
+    assert!(
+        spans
+            .iter()
+            .any(|span| span.name == loopctl::tracing_spans::TOOL_SPAN),
+        "the run dispatched a tool, so there is a tool span to stay bare"
+    );
+    for span in &spans {
+        for key in [
+            fields::INPUT_VALUE,
+            fields::OUTPUT_VALUE,
+            fields::SYSTEM_INSTRUCTIONS,
+        ] {
+            assert!(
+                span.field(key).is_none(),
+                "{} carries no `{key}` with the switches off: {:?}",
+                span.name,
+                span.values
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_turn_switch_puts_the_turn_input_and_reply_on_the_turn_span() {
+    let _lock = CONTENT_SWITCH_LOCK.lock().await;
+    let _restore = RestoreContentSwitches;
+    loopctl::tracing_spans::set_turn_content_capture(true);
+    let (spans, completed) = capture_run_of(
+        MockApiClient::new("test-model").with_responses(tool_turn_then_terminal()),
+        SessionConfig::default(),
+    )
+    .await;
+    assert!(completed, "scripted run completes");
+    let turns = turn_spans(&spans);
+    assert_eq!(
+        turns.len(),
+        2,
+        "the script runs a tool turn and a terminal turn"
+    );
+    assert_eq!(
+        turns[0].field(fields::INPUT_VALUE),
+        Some("span me"),
+        "the first turn's input is the run's prompt: {:?}",
+        turns[0].values
+    );
+    assert_eq!(
+        turns[0].field(fields::QUERY),
+        Some("span me"),
+        "and `query` still rides beside it"
+    );
+    assert_eq!(
+        turns[0].field(fields::OUTPUT_VALUE),
+        Some("calling echo"),
+        "a tool-call turn's reply is the text that came with the call"
+    );
+    assert_eq!(
+        turns[1].field(fields::INPUT_VALUE),
+        Some("done"),
+        "a continuation turn's input is the tool result it was served: {:?}",
+        turns[1].values
+    );
+    assert_eq!(
+        turns[1].field(fields::OUTPUT_VALUE),
+        Some("finished"),
+        "and its reply is the final text"
+    );
+    assert!(
+        spans
+            .iter()
+            .filter(|span| span.name != loopctl::tracing_spans::TURN_SPAN)
+            .all(|span| span.field(fields::INPUT_VALUE).is_none()
+                && span.field(fields::OUTPUT_VALUE).is_none()),
+        "no other span carries the turn's content"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_tool_switch_puts_the_arguments_and_the_result_on_the_tool_span() {
+    let _lock = CONTENT_SWITCH_LOCK.lock().await;
+    let _restore = RestoreContentSwitches;
+    loopctl::tracing_spans::set_tool_content_capture(true);
+    let (spans, completed) = capture_run_of(
+        MockApiClient::new("test-model").with_responses(tool_turn_with_arguments_then_terminal()),
+        SessionConfig::default(),
+    )
+    .await;
+    assert!(completed, "scripted run completes");
+    let tool = spans
+        .iter()
+        .find(|span| span.name == loopctl::tracing_spans::TOOL_SPAN)
+        .expect("the dispatch has a span");
+    assert_eq!(
+        tool.field(fields::INPUT_VALUE),
+        Some(r#"{\"path\":\"app.log\"}"#),
+        "the call's arguments, as the model wrote them — Debug-rendered by \
+         the capture layer, outer quotes stripped: {:?}",
+        tool.values
+    );
+    assert_eq!(
+        tool.field(fields::OUTPUT_VALUE),
+        Some("done"),
+        "and the result the model was served"
+    );
+    assert!(
+        turn_spans(&spans)
+            .iter()
+            .all(|turn| turn.field(fields::INPUT_VALUE).is_none()),
+        "the tool switch alone admits nothing onto a turn span"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_system_instructions_ride_the_first_turn_span_alone() {
+    let _lock = CONTENT_SWITCH_LOCK.lock().await;
+    let _restore = RestoreContentSwitches;
+    loopctl::tracing_spans::set_turn_content_capture(true);
+    let scripted = || MockApiClient::new("test-model").with_responses(tool_turn_then_terminal());
+    let (spans, completed) = capture_run_of(
+        scripted(),
+        SessionConfig::default().with_system_prompt("you are the span probe"),
+    )
+    .await;
+    assert!(completed, "scripted run completes");
+    let turns = turn_spans(&spans);
+    assert_eq!(
+        turns[0].field(fields::SYSTEM_INSTRUCTIONS),
+        Some("you are the span probe"),
+        "the run's first turn carries them: {:?}",
+        turns[0].values
+    );
+    assert!(
+        turns[1..]
+            .iter()
+            .all(|turn| turn.field(fields::SYSTEM_INSTRUCTIONS).is_none()),
+        "and no later turn does: {:?}",
+        turns[1].values
+    );
+    let (bare, _) = capture_run_of(scripted(), SessionConfig::default()).await;
+    assert!(
+        bare.iter()
+            .all(|span| span.field(fields::SYSTEM_INSTRUCTIONS).is_none()),
+        "with no system prompt configured, the key is never recorded"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_turn_the_model_never_answered_exports_no_reply() {
+    let _lock = CONTENT_SWITCH_LOCK.lock().await;
+    let _restore = RestoreContentSwitches;
+    loopctl::tracing_spans::set_turn_content_capture(true);
+    let (spans, completed) = capture_run_of(
+        MockApiClient::new("test-model").with_errors(vec![Some("provider exploded".to_string())]),
+        SessionConfig::default(),
+    )
+    .await;
+    assert!(!completed, "the run fails when the model never answers");
+    let turns = turn_spans(&spans);
+    assert!(!turns.is_empty(), "the attempt has a span");
+    assert!(
+        turns
+            .iter()
+            .all(|turn| turn.field(fields::OUTPUT_VALUE).is_none()),
+        "no reply was assembled, so none is exported: {:?}",
+        turns[0].values
+    );
+    assert_eq!(
+        turns[0].field(fields::INPUT_VALUE),
+        Some("span me"),
+        "while the turn's input is still there"
+    );
+}
+
+/// A tool that answers with an image alone, so its result carries no text.
+struct ImageOnlyTool;
+
+impl Tool for ImageOnlyTool {
+    fn name(&self) -> &'static str {
+        "image_only"
+    }
+    fn description(&self) -> &'static str {
+        "Answers with an image alone"
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema::new(
+            self.name().to_string(),
+            self.description().to_string(),
+            serde_json::json!({"type": "object"}),
+        )
+    }
+    fn call(
+        &self,
+        _input: serde_json::Value,
+        _ctx: &ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send + '_>> {
+        Box::pin(async {
+            Ok(ToolOutput::success(
+                loopctl::message::ToolContent::from_multipart(vec![
+                    loopctl::message::ToolContentPart::image(
+                        loopctl::message::ImageSource::new_base64("image/png", "aGVsbG8="),
+                    ),
+                ]),
+            ))
+        })
+    }
+}
+
+/// A compactor that answers every pass with one short summary, so the
+/// pass applies and a turn deferred to it is served on a second span.
+struct SummarisingCompactor;
+
+impl loopctl::compact::ContextCompactor for SummarisingCompactor {
+    fn compact(
+        &self,
+        _messages: Vec<Message>,
+        _target_tokens: u64,
+        _context: loopctl::compact::CompactionContext,
+    ) -> Pin<Box<dyn Future<Output = loopctl::compact::CompactionOutcome> + Send + '_>> {
+        Box::pin(async {
+            use loopctl::compact::TokenCounter;
+            let summary = vec![Message::user("compacted summary")];
+            let tokens = loopctl::compact::HeuristicTokenCounter.count(&summary);
+            loopctl::compact::CompactionOutcome::compacted(
+                summary,
+                tokens.saturating_mul(10),
+                tokens,
+            )
+        })
+    }
+}
+
+/// A tool that offers long guidance and asks for the pause while it runs,
+/// so the run parks with the guidance still undrained — the leftover a
+/// checkpoint then carries into the resumed loop's first turn.
+struct SteerThenPauseTool {
+    /// The loop's steering handle.
+    steering: Arc<Steering>,
+    /// The loop's pause signal.
+    pause: Arc<loopctl::cancel::PauseSignal>,
+    /// The guidance to offer.
+    guidance: String,
+}
+
+impl Tool for SteerThenPauseTool {
+    fn name(&self) -> &'static str {
+        "steer_then_pause"
+    }
+    fn description(&self) -> &'static str {
+        "Steers, then asks for the pause"
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema::new(
+            self.name().to_string(),
+            self.description().to_string(),
+            serde_json::json!({"type": "object"}),
+        )
+    }
+    fn call(
+        &self,
+        _input: serde_json::Value,
+        _ctx: &ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send + '_>> {
+        Box::pin(async {
+            assert!(
+                self.steering.push(Message::user(self.guidance.clone())),
+                "the run is in flight, so the slot takes the guidance"
+            );
+            self.pause.pause();
+            Ok(ToolOutput::text("steered"))
+        })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_tool_call_response_without_text_exports_an_empty_reply() {
+    let _lock = CONTENT_SWITCH_LOCK.lock().await;
+    let _restore = RestoreContentSwitches;
+    loopctl::tracing_spans::set_turn_content_capture(true);
+    let (spans, completed) = capture_run_of(
+        MockApiClient::new("test-model").with_responses(vec![
+            MockResponse {
+                text: String::new(),
+                tool_call: Some(MockToolCall {
+                    id: "call_1".to_string(),
+                    name: "echo".to_string(),
+                    input: serde_json::json!({}),
+                }),
+                stop_reason: "tool_use".to_string(),
+            },
+            MockResponse {
+                text: "finished".to_string(),
+                tool_call: None,
+                stop_reason: "end_turn".to_string(),
+            },
+        ]),
+        SessionConfig::default(),
+    )
+    .await;
+    assert!(completed, "scripted run completes");
+    let turns = turn_spans(&spans);
+    assert_eq!(
+        turns.len(),
+        2,
+        "the script runs a tool turn and a terminal turn"
+    );
+    assert_eq!(
+        turns[0].field(fields::OUTPUT_VALUE),
+        Some(""),
+        "a response that asked for a tool and said nothing exports an empty \
+         reply — the model answered, with no visible text: {:?}",
+        turns[0].values
+    );
+    assert_eq!(
+        turns[0].field(fields::INPUT_VALUE),
+        Some("span me"),
+        "beside its input, as on any turn"
+    );
+    assert_eq!(
+        turns[1].field(fields::OUTPUT_VALUE),
+        Some("finished"),
+        "and the terminal turn's reply is its text"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_dispatch_that_ends_in_a_hard_error_exports_its_arguments_and_no_result() {
+    let _lock = CONTENT_SWITCH_LOCK.lock().await;
+    let _restore = RestoreContentSwitches;
+    loopctl::tracing_spans::set_tool_content_capture(true);
+    let captures = Arc::new(Captures::default());
+    let subscriber = tracing_subscriber::registry().with(CaptureLayer(Arc::clone(&captures)));
+    let guard = tracing::subscriber::set_default(subscriber);
+    let client = Arc::new(
+        MockApiClient::new("test-model").with_responses(vec![MockResponse {
+            text: String::new(),
+            tool_call: Some(MockToolCall {
+                id: "call_1".to_string(),
+                name: "stalled".to_string(),
+                input: serde_json::json!({"path": "app.log"}),
+            }),
+            stop_reason: "tool_use".to_string(),
+        }]),
+    );
+    let registry = ToolRegistry::new();
+    registry.register(StalledTool);
+    let mut agent = BareLoop::new(client, registry, SessionConfig::default());
+    let cancel_signal = agent.cancel_signal();
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cancel_signal.cancel();
+    });
+    let outcome = agent.run("span me", &RunConfig::default()).await;
+    canceller.await.expect("the canceller joins");
+    drop(guard);
+    assert!(
+        outcome.is_err(),
+        "the mid-dispatch cancel fails the run: {outcome:?}"
+    );
+    let spans = captures.spans.lock().expect("spans lock").clone();
+    let tool = spans
+        .iter()
+        .find(|span| span.name == loopctl::tracing_spans::TOOL_SPAN)
+        .expect("the stalled dispatch has a span");
+    assert_eq!(
+        tool.field(fields::INPUT_VALUE),
+        Some(r#"{\"path\":\"app.log\"}"#),
+        "the call's arguments were recorded as the attempt was entered: {:?}",
+        tool.values
+    );
+    assert!(
+        tool.field(fields::OUTPUT_VALUE).is_none(),
+        "and a dispatch that ended in a hard error exports no result: {:?}",
+        tool.values
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_image_only_tool_result_exports_an_empty_output() {
+    let _lock = CONTENT_SWITCH_LOCK.lock().await;
+    let _restore = RestoreContentSwitches;
+    loopctl::tracing_spans::set_tool_content_capture(true);
+    let registry = ToolRegistry::new();
+    registry.register(ImageOnlyTool);
+    let (spans, completed) = capture_run_of_tools(
+        MockApiClient::new("test-model").with_responses(vec![
+            MockResponse {
+                text: "calling image_only".to_string(),
+                tool_call: Some(MockToolCall {
+                    id: "call_1".to_string(),
+                    name: "image_only".to_string(),
+                    input: serde_json::json!({}),
+                }),
+                stop_reason: "tool_use".to_string(),
+            },
+            MockResponse {
+                text: "finished".to_string(),
+                tool_call: None,
+                stop_reason: "end_turn".to_string(),
+            },
+        ]),
+        SessionConfig::default(),
+        registry,
+    )
+    .await;
+    assert!(completed, "scripted run completes");
+    let tool = spans
+        .iter()
+        .find(|span| span.name == loopctl::tracing_spans::TOOL_SPAN);
+    assert!(
+        tool.is_some(),
+        "the dispatch has a span: {:?}",
+        spans
+            .iter()
+            .map(|span| (&span.name, &span.values))
+            .collect::<Vec<_>>()
+    );
+    let Some(tool) = tool else {
+        return;
+    };
+    assert_eq!(
+        tool.field(fields::OUTPUT_VALUE),
+        Some(""),
+        "a result that is only images exports an empty string, which says no \
+         text rather than no result: {:?}",
+        tool.values
+    );
+    assert_eq!(
+        tool.field(fields::INPUT_VALUE),
+        Some(r#"{}"#),
+        "beside its arguments, as on any call"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_first_turn_deferred_to_compaction_carries_the_instructions_on_each_of_its_spans() {
+    let _lock = CONTENT_SWITCH_LOCK.lock().await;
+    let _restore = RestoreContentSwitches;
+    loopctl::tracing_spans::set_turn_content_capture(true);
+    let captures = Arc::new(Captures::default());
+    let subscriber = tracing_subscriber::registry().with(CaptureLayer(Arc::clone(&captures)));
+    let guard = tracing::subscriber::set_default(subscriber);
+
+    let pausing_client =
+        Arc::new(
+            MockApiClient::new("test-model").with_responses(vec![MockResponse {
+                text: "steering, then stopping".to_string(),
+                tool_call: Some(MockToolCall {
+                    id: "call_1".to_string(),
+                    name: "steer_then_pause".to_string(),
+                    input: serde_json::json!({}),
+                }),
+                stop_reason: "tool_use".to_string(),
+            }]),
+        );
+    let mut pausing = BareLoop::new(
+        pausing_client,
+        ToolRegistry::new(),
+        SessionConfig::default().with_system_prompt("s".repeat(200)),
+    );
+    let steering = pausing.steering();
+    let pause = pausing.pause_signal();
+    pausing.tool_registry().register(SteerThenPauseTool {
+        steering,
+        pause,
+        guidance: "x ".repeat(1_000),
+    });
+    let paused_run = pausing.run("span me", &RunConfig::default()).await;
+    assert!(
+        paused_run.is_ok(),
+        "the pause lands once the tool phase is done: {paused_run:?}"
+    );
+    let checkpoint = pausing.checkpoint().expect("the loop parked between steps");
+
+    let resumed_client =
+        Arc::new(MockApiClient::new("test-model").with_responses(tool_turn_then_terminal()));
+    let resumed_registry = ToolRegistry::new();
+    resumed_registry.register(EchoTool);
+    let managers = loopctl::managers::LoopManagers::new().with_context_manager(Arc::new(
+        loopctl::compact::ContextManager::new(Arc::new(SummarisingCompactor)),
+    ));
+    let mut resumed = BareLoop::resume(
+        checkpoint,
+        tiny_window_config(300),
+        resumed_client,
+        resumed_registry,
+        managers,
+    )
+    .expect("the parked checkpoint resumes");
+    let outcome = resumed.run("continue", &RunConfig::default()).await;
+    drop(guard);
+    assert!(
+        outcome.is_ok(),
+        "the compaction applies and the deferred turn is then served: {outcome:?}"
+    );
+    let spans = captures.spans.lock().expect("spans lock").clone();
+    let events = captures.events.lock().expect("events lock").clone();
+    let resumed_turns: Vec<&Captured> = spans
+        .iter()
+        .filter(|span| {
+            span.name == loopctl::tracing_spans::TURN_SPAN
+                && span.field(fields::INPUT_VALUE) == Some("continue")
+        })
+        .collect();
+    assert_eq!(
+        resumed_turns.len(),
+        2,
+        "the resumed run's first turn is deferred to compaction once the carried steering \
+         joins it — the span closed before its request, then the served one; spans {:?}, \
+         events {:?}",
+        spans
+            .iter()
+            .map(|span| (&span.name, &span.values))
+            .collect::<Vec<_>>(),
+        events
+            .iter()
+            .map(|event| (&event.name, &event.values))
+            .collect::<Vec<_>>()
+    );
+    let system = "s".repeat(200);
+    for span in &resumed_turns {
+        assert_eq!(
+            span.field(fields::SYSTEM_INSTRUCTIONS),
+            Some(system.as_str()),
+            "each turn-0 span carries the run's system instructions, as each carries \
+             its input: {:?}",
+            span.values
+        );
+        assert_eq!(
+            span.field(fields::TURN),
+            Some("0"),
+            "and the turn is the run's first"
+        );
+    }
+}
+
 /// The field-name constants are the exporter contract; pin every one.
 #[test]
 fn field_constants_carry_their_genai_spellings() {
@@ -919,6 +1533,9 @@ fn field_constants_carry_their_genai_spellings() {
     assert_eq!(fields::REQUEST_MODEL, "gen_ai.request.model");
     assert_eq!(fields::TURN, "turn");
     assert_eq!(fields::QUERY, "query");
+    assert_eq!(fields::INPUT_VALUE, "input.value");
+    assert_eq!(fields::OUTPUT_VALUE, "output.value");
+    assert_eq!(fields::SYSTEM_INSTRUCTIONS, "gen_ai.system_instructions");
     assert_eq!(fields::TOOL_NAME, "gen_ai.tool.name");
     assert_eq!(fields::TOOL_CALL_ID, "gen_ai.tool.call.id");
     assert_eq!(fields::USAGE_INPUT_TOKENS, "gen_ai.usage.input_tokens");

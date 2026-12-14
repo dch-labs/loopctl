@@ -71,8 +71,8 @@
 //!
 //! None of them carry message content — names, counts, token figures,
 //! and model ids only — so turning this layer on is not turning content
-//! capture on. The `query` field below remains the only content-bearing
-//! field in the crate, at the same DEBUG opt-in. Figures are honest
+//! capture on: beyond `query`, content rides a span only under the host
+//! switches of [the next section](#content-on-the-spans). Figures are honest
 //! counts on one scale — the engine's provider-token figure, never the
 //! compaction manager's raw counts: a pass where no compaction ran
 //! reports the conversation unchanged (`after == before`), a failed
@@ -92,8 +92,26 @@
 //! [`set_prompt_capture`], which keeps the tree at DEBUG and leaves the text
 //! out. Provider body capture remains [`forensics`](crate::provider)'s
 //! explicit, separately-targeted feature.
+//!
+//! # Content on the spans
+//!
+//! `query` aside, a span carries content only under a host switch, and both
+//! switches are off by default — a host filtering at `DEBUG` for the tree
+//! exports exactly the metadata it always did. With
+//! [`set_turn_content_capture`] on, a turn span carries the turn's input as
+//! [`fields::INPUT_VALUE`] and its reply as [`fields::OUTPUT_VALUE`], and
+//! every span the run opens for its first turn also the system
+//! instructions as [`fields::SYSTEM_INSTRUCTIONS`]; with
+//! [`set_tool_content_capture`] on, a
+//! tool span carries the call's arguments and result under the same two
+//! keys. These are the names a collector fills an observation's input and
+//! output from, which `query` cannot give it. Every content field passes
+//! the host's [redaction pass](set_content_redactor) when one is set, and
+//! is cut at [`content_max_bytes`].
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tracing::Level;
 
@@ -149,6 +167,34 @@ pub mod fields {
     /// [`set_prompt_capture`](super::set_prompt_capture) before its first
     /// run; at INFO and above the span (and the text) never materializes.
     pub const QUERY: &str = "query";
+
+    /// An operation's input — a turn's assembled input, a tool call's
+    /// arguments — behind the content switches.
+    ///
+    /// The key a collector reads an observation's input from. On the turn
+    /// span it carries the same string [`QUERY`] does; on the tool span, the
+    /// call's arguments as the model wrote them. It leaves only under
+    /// [`set_turn_content_capture`](super::set_turn_content_capture) or
+    /// [`set_tool_content_capture`](super::set_tool_content_capture).
+    pub const INPUT_VALUE: &str = "input.value";
+
+    /// An operation's output — a turn's reply, a tool call's result —
+    /// behind the content switches.
+    ///
+    /// The key a collector reads an observation's output from. On the turn
+    /// span it is the model's visible reply, empty when the response held
+    /// only tool calls; on the tool span, the result the model will see. It
+    /// leaves under the same two switches as [`INPUT_VALUE`].
+    pub const OUTPUT_VALUE: &str = "output.value";
+
+    /// The run's system instructions, on its first-turn spans alone.
+    ///
+    /// The `OTel GenAI` key for the system prompt. Recorded on every span
+    /// the run opens for its first turn — a first turn deferred to
+    /// compaction or retried by the overflow salvage opens more than one —
+    /// and on no later turn's, where a reader looks for it, and only under
+    /// [`set_turn_content_capture`](super::set_turn_content_capture).
+    pub const SYSTEM_INSTRUCTIONS: &str = "gen_ai.system_instructions";
 
     /// Tool name as `OTel GenAI` spells it for `execute_tool` spans.
     ///
@@ -401,8 +447,12 @@ pub fn agent_run_span(session_id: uuid::Uuid, model: &str) -> tracing::Span {
 /// the turn under the conversation from the span's own attributes — and,
 /// because the span is DEBUG, an explicit host opt-in for content capture,
 /// the input text, which opens unset and arrives through
-/// [`record_turn_query`] once the turn is assembled.
-/// It opens unset rather than empty for the same reason every other
+/// [`record_turn_query`] once the turn is assembled — as do the content
+/// fields [`fields::INPUT_VALUE`], [`fields::OUTPUT_VALUE`] and
+/// [`fields::SYSTEM_INSTRUCTIONS`], which arrive through
+/// [`record_turn_input`], [`record_turn_output`] and
+/// [`record_system_instructions`] under the turn content switch alone.
+/// Each opens unset rather than empty for the same reason every other
 /// late-filled field here does: a recorded `tracing` field is *added* to
 /// the `OTel` attribute list, not swapped in, so an opening value ships
 /// alongside the recorded one and the backend receives the key twice.
@@ -419,6 +469,9 @@ pub fn turn_span(ctx: &TurnStartContext, session_id: uuid::Uuid) -> tracing::Spa
         "turn" = ctx.turn,
         "gen_ai.conversation.id" = %session_id,
         "query" = tracing::field::Empty,
+        "input.value" = tracing::field::Empty,
+        "output.value" = tracing::field::Empty,
+        "gen_ai.system_instructions" = tracing::field::Empty,
         "gen_ai.request.model" = tracing::field::Empty,
         "outcome" = tracing::field::Empty,
         "duration_ms" = tracing::field::Empty,
@@ -435,7 +488,10 @@ pub fn turn_span(ctx: &TurnStartContext, session_id: uuid::Uuid) -> tracing::Spa
 /// Carries the `GenAI` `execute_tool` shape — name and provider-assigned
 /// call id — the conversation id as `session_id` (see [`turn_span`]), and
 /// [`fields::OUTCOME`], [`fields::DURATION_MS`], and [`fields::ERROR_TYPE`]
-/// declared empty for the post-settle record.
+/// declared empty for the post-settle record. The call's arguments and
+/// result open unset as [`fields::INPUT_VALUE`] and
+/// [`fields::OUTPUT_VALUE`] and arrive through [`record_tool_input`] and
+/// [`record_tool_output`] under the tool content switch alone.
 #[must_use = "the Span must be entered or recorded to take effect"]
 pub fn tool_span(ctx: &ToolPreContext, session_id: uuid::Uuid) -> tracing::Span {
     tracing::span!(
@@ -446,6 +502,8 @@ pub fn tool_span(ctx: &ToolPreContext, session_id: uuid::Uuid) -> tracing::Span 
         "gen_ai.conversation.id" = %session_id,
         "gen_ai.tool.name" = ctx.tool.as_str(),
         "gen_ai.tool.call.id" = ctx.tool_call_id.as_str(),
+        "input.value" = tracing::field::Empty,
+        "output.value" = tracing::field::Empty,
         "outcome" = tracing::field::Empty,
         "duration_ms" = tracing::field::Empty,
         "error.type" = tracing::field::Empty,
@@ -479,6 +537,307 @@ pub fn set_prompt_capture(on: bool) {
 /// `set_prompt_capture(true)`.
 pub fn prompt_capture() -> bool {
     PROMPT_CAPTURE.load(Ordering::Relaxed)
+}
+
+/// Whether the turn span carries the turn's input and reply.
+///
+/// Off by default, so the exported turn span is what it has been since
+/// [`PROMPT_CAPTURE`]: `query` when the prompt is captured, and metadata
+/// otherwise. Process-wide under the same rules — a host sets it once,
+/// before its first run, for the strictest policy it serves — and read
+/// back through [`turn_content_capture`].
+static TURN_CONTENT: AtomicBool = AtomicBool::new(false);
+
+/// Whether the tool span carries the call's arguments and result.
+///
+/// Off by default, so the exported tool span is what it has always been:
+/// name, call id, outcome, duration and error class. Process-wide like
+/// [`TURN_CONTENT`], and read back through [`tool_content_capture`].
+static TOOL_CONTENT: AtomicBool = AtomicBool::new(false);
+
+/// The most one recorded content field carries, in bytes, until a host sets
+/// its own figure.
+///
+/// `16 KiB`: generous for a prompt, and far below what one tool result can
+/// reach, which is why no unbounded setting exists.
+const DEFAULT_CONTENT_MAX_BYTES: usize = 16 * 1024;
+
+/// The most one recorded content field carries, in bytes.
+///
+/// Starts at [`DEFAULT_CONTENT_MAX_BYTES`], and every record reads the
+/// value current at that moment.
+static CONTENT_MAX_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_CONTENT_MAX_BYTES);
+
+/// The redaction pass a host installs over recorded span content.
+///
+/// A function from the text about to be recorded to the text that is
+/// recorded. Held by `Arc`, so a record clones the pass out and runs it
+/// unlocked; installed through [`set_content_redactor`].
+pub type ContentRedactor = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
+/// The host's redaction pass over recorded content, when it set one.
+///
+/// Behind a lock because a host may install one while runs are in flight;
+/// a record clones the pass out and runs it unlocked, so a slow redactor
+/// never holds the switch.
+static CONTENT_REDACTOR: Mutex<Option<ContentRedactor>> = Mutex::new(None);
+
+/// Sets whether a turn span carries the turn's input and reply.
+///
+/// Process-wide like [`set_prompt_capture`], and read at each record as
+/// that record is made — the input at the turn's assembly, the
+/// instructions at the request, the reply at the response — so a call
+/// between two of those moments reaches the later records only. Call it
+/// before the first run; a host whose sinks capture no prompt or response
+/// leaves it off.
+///
+/// ```
+/// use loopctl::tracing_spans::{set_turn_content_capture, turn_content_capture};
+///
+/// assert!(!turn_content_capture(), "off by default");
+/// set_turn_content_capture(true);
+/// assert!(turn_content_capture(), "reads back what was set");
+/// set_turn_content_capture(false);
+/// ```
+pub fn set_turn_content_capture(on: bool) {
+    TURN_CONTENT.store(on, Ordering::Relaxed);
+}
+
+/// Whether the turn span currently records its content.
+///
+/// The reading a host's self-check pins: `false` until
+/// `set_turn_content_capture(true)`.
+pub fn turn_content_capture() -> bool {
+    TURN_CONTENT.load(Ordering::Relaxed)
+}
+
+/// Sets whether a tool span carries the call's arguments and result.
+///
+/// The tool span's counterpart of [`set_turn_content_capture`], under the
+/// same rules and for the same caller.
+///
+/// ```
+/// use loopctl::tracing_spans::{set_tool_content_capture, tool_content_capture};
+///
+/// assert!(!tool_content_capture(), "off by default");
+/// set_tool_content_capture(true);
+/// assert!(tool_content_capture(), "reads back what was set");
+/// set_tool_content_capture(false);
+/// ```
+pub fn set_tool_content_capture(on: bool) {
+    TOOL_CONTENT.store(on, Ordering::Relaxed);
+}
+
+/// Whether the tool span currently records its content.
+///
+/// The reading a host's self-check pins: `false` until
+/// `set_tool_content_capture(true)`.
+pub fn tool_content_capture() -> bool {
+    TOOL_CONTENT.load(Ordering::Relaxed)
+}
+
+/// Sets the most one recorded content field carries, in bytes.
+///
+/// Applied at the next record. Zero records nothing at all, with the
+/// switches left as they are — the way a host keeps their readings while
+/// exporting no text. A field past the cap is cut on a character boundary
+/// and followed by a marker naming the full size, in addition to the cap.
+///
+/// ```
+/// use loopctl::tracing_spans::{content_max_bytes, set_content_max_bytes};
+///
+/// assert_eq!(content_max_bytes(), 16 * 1024, "the default cap");
+/// set_content_max_bytes(0);
+/// assert_eq!(content_max_bytes(), 0, "reads back what was set");
+/// set_content_max_bytes(16 * 1024);
+/// ```
+pub fn set_content_max_bytes(max: usize) {
+    CONTENT_MAX_BYTES.store(max, Ordering::Relaxed);
+}
+
+/// The most one recorded content field carries, in bytes.
+///
+/// `16 KiB` until a host sets its own figure; the reading a host's
+/// self-check pins beside the two switches.
+#[must_use]
+pub fn content_max_bytes() -> usize {
+    CONTENT_MAX_BYTES.load(Ordering::Relaxed)
+}
+
+/// Sets the redaction pass every recorded content field goes through.
+///
+/// `None`, the default, records the text as the engine produced it. With
+/// a pass set, each field goes through it before the cut — so a host that
+/// redacts secrets for one of its sinks can do the same for span content —
+/// and the size a cut names is the redacted text's. The pass runs where
+/// the record does, on the engine's own thread, so it should be quick.
+pub fn set_content_redactor(redactor: Option<ContentRedactor>) {
+    *CONTENT_REDACTOR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = redactor;
+}
+
+/// The text a content field records: `None` when the cap leaves nothing,
+/// the whole text within the cap, and past it the text cut at the last
+/// character boundary the cap contains, followed by a marker naming the cut
+/// and the full size. The marker rides in addition to the cap, and the size
+/// it names is the redacted text's — what would have been recorded.
+fn capped(text: &str) -> Option<Cow<'_, str>> {
+    let max = content_max_bytes();
+    if max == 0 {
+        return None;
+    }
+    let redacted = redact(text);
+    if redacted.len() <= max {
+        return Some(redacted);
+    }
+    let mut end = max;
+    while end > 0 && !redacted.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    let full = redacted.len();
+    let Some(head) = redacted.get(..end) else {
+        return Some(redacted);
+    };
+    Some(Cow::Owned(format!(
+        "{head}\n[loopctl: cut at {end} of {full} bytes]"
+    )))
+}
+
+/// The text with the host's redaction pass applied, when one is set.
+///
+/// Borrowed when no pass is set, so a host that records nothing it must
+/// not pays no allocation for the switch being on.
+fn redact(text: &str) -> Cow<'_, str> {
+    let redactor = CONTENT_REDACTOR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map(Arc::clone);
+    match redactor {
+        Some(redact) => Cow::Owned(redact(text)),
+        None => Cow::Borrowed(text),
+    }
+}
+
+/// Whether `span` is the engine's `name` span: that name, on the engine
+/// target.
+///
+/// The guard behind every content record and [`record_turn_model`], so a
+/// stray call in another span's scope — a host's own `agent.turn` on
+/// another target included — is a no-op rather than a field on the wrong
+/// span.
+fn is_span(span: &tracing::Span, name: &str) -> bool {
+    span.metadata()
+        .is_some_and(|meta| meta.name() == name && meta.target() == TARGET)
+}
+
+/// Record `text` under `field` on `span`, when `span` is the engine's
+/// `name` span and the cap leaves something to record.
+///
+/// The one record site behind every content function, so the guard, the
+/// redaction and the cut cannot diverge between them.
+fn record_content(span: &tracing::Span, name: &str, field: &str, text: &str) {
+    if !is_span(span, name) {
+        return;
+    }
+    if let Some(value) = capped(text) {
+        span.record(field, value.as_ref());
+    }
+}
+
+/// Records the turn's input onto the current turn span, as `input.value`.
+///
+/// The same string [`record_turn_query`] records, from the one assembly
+/// the engine makes for the turn-start observers, so a collector reading
+/// this key and a host reading `query` never disagree about what the turn
+/// was asked. Under the turn content switch alone, cut at
+/// [`content_max_bytes`]; with the switch off, or outside a turn span, the
+/// call records nothing.
+pub fn record_turn_input(text: &str) {
+    if !turn_content_capture() {
+        return;
+    }
+    record_content(
+        &tracing::Span::current(),
+        TURN_SPAN,
+        fields::INPUT_VALUE,
+        text,
+    );
+}
+
+/// Records the turn's reply onto the current turn span, as `output.value`.
+///
+/// The model's visible text for the turn, empty when the response held
+/// only tool calls, recorded from the same string the response observers
+/// receive. A turn that ends before the model answered records nothing
+/// here, which says *no reply* rather than *an empty one*. Under the turn
+/// content switch alone, cut at [`content_max_bytes`].
+pub fn record_turn_output(text: &str) {
+    if !turn_content_capture() {
+        return;
+    }
+    record_content(
+        &tracing::Span::current(),
+        TURN_SPAN,
+        fields::OUTPUT_VALUE,
+        text,
+    );
+}
+
+/// Records the run's system instructions onto the current turn span.
+///
+/// Recorded on every span the run opens for its first turn — where a
+/// reader looks for them — and on no later turn's: a first turn deferred
+/// to compaction or retried by the overflow salvage opens more than one,
+/// and each carries them as each carries `query`. Under the turn content
+/// switch alone, cut at [`content_max_bytes`].
+pub fn record_system_instructions(text: &str) {
+    if !turn_content_capture() {
+        return;
+    }
+    record_content(
+        &tracing::Span::current(),
+        TURN_SPAN,
+        fields::SYSTEM_INSTRUCTIONS,
+        text,
+    );
+}
+
+/// Records a tool call's arguments onto the current tool span.
+///
+/// The call's input as the model wrote it, serialized. Under the tool
+/// content switch alone, cut at [`content_max_bytes`]; with the switch
+/// off, or outside a tool span, the call records nothing.
+pub fn record_tool_input(text: &str) {
+    if !tool_content_capture() {
+        return;
+    }
+    record_content(
+        &tracing::Span::current(),
+        TOOL_SPAN,
+        fields::INPUT_VALUE,
+        text,
+    );
+}
+
+/// Records a tool call's result onto the current tool span.
+///
+/// The result the model will see, as text — the settled attempt's, so a
+/// retried call reports what it settled with. A multipart result renders
+/// its text parts alone, and one that is only images records an empty
+/// string, which says *no text* rather than *no result*. Under the tool
+/// content switch alone, cut at [`content_max_bytes`].
+pub fn record_tool_output(text: &str) {
+    if !tool_content_capture() {
+        return;
+    }
+    record_content(
+        &tracing::Span::current(),
+        TOOL_SPAN,
+        fields::OUTPUT_VALUE,
+        text,
+    );
 }
 
 /// Records the turn's assembled input onto the current turn span.
@@ -524,10 +883,7 @@ pub fn record_turn_query(query: &str) {
 /// `agent.turn`-named span on another target is never written.
 pub fn record_turn_model(model: &str) {
     let span = tracing::Span::current();
-    if span
-        .metadata()
-        .is_none_or(|meta| meta.name() != TURN_SPAN || meta.target() != TARGET)
-    {
+    if !is_span(&span, TURN_SPAN) {
         return;
     }
     span.record(fields::REQUEST_MODEL, model);
@@ -837,13 +1193,17 @@ mod tests {
     use tracing_subscriber::layer::{Context, SubscriberExt};
 
     use super::{
-        TurnStartContext, error_type, fields, prompt_capture, record_turn_query,
-        set_prompt_capture, turn_span,
+        DEFAULT_CONTENT_MAX_BYTES, TARGET, ToolPreContext, TurnStartContext, content_max_bytes,
+        error_type, fields, prompt_capture, record_system_instructions, record_tool_input,
+        record_tool_output, record_turn_input, record_turn_model, record_turn_output,
+        record_turn_query, set_content_max_bytes, set_content_redactor, set_prompt_capture,
+        set_tool_content_capture, set_turn_content_capture, tool_content_capture, tool_span,
+        turn_content_capture, turn_span,
     };
     use crate::error::LoopError;
 
-    /// Serializes the switch tests: the prompt-capture switch is
-    /// process-wide and the crate's tests run in parallel.
+    /// Serializes the switch tests: the capture switches are process-wide
+    /// and the crate's tests run in parallel.
     static SWITCH_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     /// Puts the switch back to its default when a test leaves it — by
@@ -854,6 +1214,20 @@ mod tests {
     impl Drop for RestoreCapture {
         fn drop(&mut self) {
             set_prompt_capture(true);
+        }
+    }
+
+    /// Puts the content switches, the cap and the redactor back to their
+    /// defaults when a test leaves them, on the same terms as
+    /// [`RestoreCapture`].
+    struct RestoreContent;
+
+    impl Drop for RestoreContent {
+        fn drop(&mut self) {
+            set_turn_content_capture(false);
+            set_tool_content_capture(false);
+            set_content_max_bytes(DEFAULT_CONTENT_MAX_BYTES);
+            set_content_redactor(None);
         }
     }
 
@@ -909,18 +1283,55 @@ mod tests {
     /// this span's; the switch lock keeps the switch itself still while
     /// the span is live.
     fn recorded_on_a_turn_span(record: impl FnOnce(&tracing::Span)) -> Vec<String> {
+        recorded_within(
+            || {
+                turn_span(
+                    &TurnStartContext {
+                        turn: 0,
+                        query: String::new(),
+                    },
+                    uuid::Uuid::nil(),
+                )
+            },
+            record,
+        )
+    }
+
+    /// As [`recorded_on_a_turn_span`], inside a fresh `agent.tool` span.
+    fn recorded_on_a_tool_span(record: impl FnOnce(&tracing::Span)) -> Vec<String> {
+        recorded_within(
+            || {
+                tool_span(
+                    &ToolPreContext {
+                        prior_run: false,
+                        turn: 0,
+                        tool: "echo".to_string(),
+                        tool_call_id: "call-1".to_string(),
+                    },
+                    uuid::Uuid::nil(),
+                )
+            },
+            record,
+        )
+    }
+
+    /// Builds a span with `build` under a subscriber keeping what it
+    /// records, runs `record` with that span current, and returns the
+    /// `name=value` entries it collected.
+    ///
+    /// The span is built once the subscriber is the thread's default: one
+    /// constructed before that belongs to no subscriber, and records on it
+    /// go nowhere.
+    fn recorded_within(
+        build: impl FnOnce() -> tracing::Span,
+        record: impl FnOnce(&tracing::Span),
+    ) -> Vec<String> {
         let collector = RecordCollector::default();
         let subscriber = tracing_subscriber::registry().with(RecordCollector {
             seen: Arc::clone(&collector.seen),
         });
         let guard = tracing::subscriber::set_default(subscriber);
-        let span = turn_span(
-            &TurnStartContext {
-                turn: 0,
-                query: String::new(),
-            },
-            uuid::Uuid::nil(),
-        );
+        let span = build();
         let entered = span.enter();
         record(&span);
         drop(entered);
@@ -992,6 +1403,261 @@ mod tests {
         assert!(!prompt_capture(), "reads back off");
         set_prompt_capture(true);
         assert!(prompt_capture(), "reads back on");
+    }
+
+    #[test]
+    fn the_switches_default_off_and_read_back_what_was_set() {
+        let _lock = SWITCH_TEST_LOCK.lock().expect("switch lock poisoned");
+        let _restore = RestoreContent;
+        assert!(!turn_content_capture(), "the turn switch is off by default");
+        assert!(!tool_content_capture(), "the tool switch is off by default");
+        assert_eq!(
+            content_max_bytes(),
+            DEFAULT_CONTENT_MAX_BYTES,
+            "and the cap is 16 KiB"
+        );
+        set_turn_content_capture(true);
+        assert!(turn_content_capture(), "the turn switch reads back on");
+        set_tool_content_capture(true);
+        assert!(tool_content_capture(), "the tool switch reads back on");
+        set_content_max_bytes(2_048);
+        assert_eq!(
+            content_max_bytes(),
+            2_048,
+            "the cap reads back what was set"
+        );
+    }
+
+    #[test]
+    fn a_turn_span_records_nothing_content_until_the_switch_is_on() {
+        let _lock = SWITCH_TEST_LOCK.lock().expect("switch lock poisoned");
+        let _restore = RestoreContent;
+        let turn = recorded_on_a_turn_span(|_| {
+            record_turn_input("the prompt");
+            record_turn_output("the reply");
+            record_system_instructions("the system prompt");
+        });
+        assert!(
+            turn.is_empty(),
+            "no content leaves a turn span with the switch off: {turn:?}"
+        );
+        let tool = recorded_on_a_tool_span(|_| {
+            record_tool_input("{}");
+            record_tool_output("done");
+        });
+        assert!(
+            tool.is_empty(),
+            "nor a tool span with its switch off: {tool:?}"
+        );
+    }
+
+    #[test]
+    fn the_turn_switch_puts_the_input_and_the_reply_under_the_named_keys() {
+        let _lock = SWITCH_TEST_LOCK.lock().expect("switch lock poisoned");
+        let _restore = RestoreContent;
+        set_turn_content_capture(true);
+        let recorded = recorded_on_a_turn_span(|_| {
+            record_turn_input("the prompt");
+            record_turn_output("the reply");
+            record_system_instructions("the system prompt");
+        });
+        assert_eq!(
+            recorded,
+            vec![
+                format!("{}=the prompt", fields::INPUT_VALUE),
+                format!("{}=the reply", fields::OUTPUT_VALUE),
+                format!("{}=the system prompt", fields::SYSTEM_INSTRUCTIONS),
+            ],
+            "each function records under its own key, and nothing else"
+        );
+    }
+
+    #[test]
+    fn the_tool_switch_puts_the_arguments_and_the_result_under_the_named_keys() {
+        let _lock = SWITCH_TEST_LOCK.lock().expect("switch lock poisoned");
+        let _restore = RestoreContent;
+        set_tool_content_capture(true);
+        let recorded = recorded_on_a_tool_span(|_| {
+            record_tool_input(r#"{"path":"app.log"}"#);
+            record_tool_output("the result");
+        });
+        assert_eq!(
+            recorded,
+            vec![
+                format!("{}={{\"path\":\"app.log\"}}", fields::INPUT_VALUE),
+                format!("{}=the result", fields::OUTPUT_VALUE),
+            ],
+            "the arguments and the result leave under the collector's keys"
+        );
+    }
+
+    #[test]
+    fn content_past_the_cap_is_cut_on_a_character_boundary_and_says_so() {
+        let _lock = SWITCH_TEST_LOCK.lock().expect("switch lock poisoned");
+        let _restore = RestoreContent;
+        set_turn_content_capture(true);
+        set_content_max_bytes(10);
+        let recorded = recorded_on_a_turn_span(|_| {
+            record_turn_input("abcdefghijKLM");
+            record_turn_output("abcdefgh€ijkl");
+            record_system_instructions("short");
+        });
+        assert_eq!(
+            recorded,
+            vec![
+                format!(
+                    "{}=abcdefghij\n[loopctl: cut at 10 of 13 bytes]",
+                    fields::INPUT_VALUE
+                ),
+                format!(
+                    "{}=abcdefgh\n[loopctl: cut at 8 of 15 bytes]",
+                    fields::OUTPUT_VALUE
+                ),
+                format!("{}=short", fields::SYSTEM_INSTRUCTIONS),
+            ],
+            "a field past the cap is cut at its last whole character, and only that one"
+        );
+    }
+
+    #[test]
+    fn a_zero_cap_records_nothing() {
+        let _lock = SWITCH_TEST_LOCK.lock().expect("switch lock poisoned");
+        let _restore = RestoreContent;
+        set_turn_content_capture(true);
+        set_content_max_bytes(0);
+        let recorded = recorded_on_a_turn_span(|_| {
+            record_turn_input("the prompt");
+            record_turn_output("");
+        });
+        assert!(
+            recorded.is_empty(),
+            "a zero cap records nothing, an empty reply included: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_reply_is_recorded_as_empty_rather_than_left_absent() {
+        let _lock = SWITCH_TEST_LOCK.lock().expect("switch lock poisoned");
+        let _restore = RestoreContent;
+        set_turn_content_capture(true);
+        let recorded = recorded_on_a_turn_span(|_| record_turn_output(""));
+        assert_eq!(
+            recorded,
+            vec![format!("{}=", fields::OUTPUT_VALUE)],
+            "a reply with no text is exported as an empty string: the model answered, \
+             and said nothing visible"
+        );
+    }
+
+    #[test]
+    fn the_system_instructions_record_on_a_turn_span_under_the_turn_switch() {
+        let _lock = SWITCH_TEST_LOCK.lock().expect("switch lock poisoned");
+        let _restore = RestoreContent;
+        set_turn_content_capture(true);
+        let recorded = recorded_on_a_turn_span(|_| record_system_instructions("the system prompt"));
+        assert_eq!(
+            recorded,
+            vec![format!("{}=the system prompt", fields::SYSTEM_INSTRUCTIONS)],
+            "the system prompt leaves under its own key"
+        );
+        set_turn_content_capture(false);
+        set_tool_content_capture(true);
+        let tool = recorded_on_a_tool_span(|_| record_system_instructions("the system prompt"));
+        assert!(
+            tool.is_empty(),
+            "the tool switch admits no system instructions: {tool:?}"
+        );
+    }
+
+    #[test]
+    fn a_record_on_another_span_is_a_no_op() {
+        let _lock = SWITCH_TEST_LOCK.lock().expect("switch lock poisoned");
+        let _restore = RestoreContent;
+        set_turn_content_capture(true);
+        set_tool_content_capture(true);
+        let every_record = |_: &tracing::Span| {
+            record_turn_input("the prompt");
+            record_turn_output("the reply");
+            record_system_instructions("the system prompt");
+            record_tool_input("{}");
+            record_tool_output("done");
+            record_turn_model("m");
+        };
+        let on_run = recorded_within(
+            || {
+                tracing::span!(
+                    target: TARGET,
+                    tracing::Level::DEBUG,
+                    "agent.run",
+                    "input.value" = tracing::field::Empty,
+                    "output.value" = tracing::field::Empty,
+                    "gen_ai.system_instructions" = tracing::field::Empty,
+                    "gen_ai.request.model" = tracing::field::Empty,
+                )
+            },
+            every_record,
+        );
+        assert!(
+            on_run.is_empty(),
+            "a span of another name is never written, whatever it declares: {on_run:?}"
+        );
+        let foreign = recorded_within(
+            || {
+                tracing::span!(
+                    target: "elsewhere",
+                    tracing::Level::DEBUG,
+                    "agent.turn",
+                    "input.value" = tracing::field::Empty,
+                    "output.value" = tracing::field::Empty,
+                    "gen_ai.system_instructions" = tracing::field::Empty,
+                    "gen_ai.request.model" = tracing::field::Empty,
+                )
+            },
+            every_record,
+        );
+        assert!(
+            foreign.is_empty(),
+            "an engine-named span on another target is never written: {foreign:?}"
+        );
+    }
+
+    #[test]
+    fn a_redactor_runs_over_every_content_field_before_the_cut() {
+        let _lock = SWITCH_TEST_LOCK.lock().expect("switch lock poisoned");
+        let _restore = RestoreContent;
+        set_turn_content_capture(true);
+        set_tool_content_capture(true);
+        set_content_max_bytes(20);
+        set_content_redactor(Some(Arc::new(|text: &str| {
+            text.replace("secret", "[redacted]")
+        })));
+        let turn = recorded_on_a_turn_span(|_| {
+            record_turn_input("a secret prompt");
+            record_turn_output("a secret reply that runs past the cap");
+        });
+        assert_eq!(
+            turn,
+            vec![
+                format!("{}=a [redacted] prompt", fields::INPUT_VALUE),
+                format!(
+                    "{}=a [redacted] reply t\n[loopctl: cut at 20 of 41 bytes]",
+                    fields::OUTPUT_VALUE
+                ),
+            ],
+            "every field is redacted first, and the cut then names the redacted size"
+        );
+        let tool = recorded_on_a_tool_span(|_| {
+            record_tool_input(r#"{"k":"secret"}"#);
+            record_tool_output("secret done");
+        });
+        assert_eq!(
+            tool,
+            vec![
+                format!("{}={{\"k\":\"[redacted]\"}}", fields::INPUT_VALUE),
+                format!("{}=[redacted] done", fields::OUTPUT_VALUE),
+            ],
+            "a tool span's content goes through the same pass"
+        );
     }
 
     #[test]

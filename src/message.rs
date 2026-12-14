@@ -1588,6 +1588,18 @@ mod tests {
     }
 
     #[test]
+    fn test_tool_result_image_only_multipart_renders_no_text() {
+        let result = ToolContent::from_multipart(vec![ToolContentPart::image(
+            ImageSource::new_base64("image/png", "aGVsbG8="),
+        )]);
+        assert_eq!(
+            result.to_string(),
+            "",
+            "a result carrying only images renders no text: Display keeps text parts alone"
+        );
+    }
+
+    #[test]
     fn test_role_system_serializes_snake_case() {
         let s = serde_json::to_string(&Role::System).expect("System serializes");
         assert_eq!(s, "\"system\"");

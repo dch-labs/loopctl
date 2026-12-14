@@ -108,15 +108,18 @@ pub enum LangfuseField {
     /// it means either vocabulary can flag a failed span.
     Outcome,
 
-    /// Never exported from the turn span — the assembled-prompt field.
+    /// Never exported — the engine's content fields.
     ///
     /// The engine records `query` on DEBUG turn spans for hosts that
-    /// opt into content capture; the exporter never uploads that text
-    /// (or the PII inside it), so the field maps here instead of
-    /// falling through to free-form metadata. The suppression is
-    /// scoped to the turn span: a `query` recorded on any other span
-    /// is that span's own vocabulary (a search tool's argument, say)
-    /// and rides the metadata path like any other field.
+    /// opt into content capture, and under the content switches a turn's
+    /// input and reply, a tool call's arguments and result, and the
+    /// system instructions; the exporter never uploads that text (or the
+    /// PII inside it), so each maps here instead of falling through to
+    /// free-form metadata. The `query` suppression is scoped to the turn
+    /// span: a `query` recorded on any other span is that span's own
+    /// vocabulary (a search tool's argument, say) and rides the metadata
+    /// path like any other field. The content keys are content wherever
+    /// they appear, the tool span included, and never ride an envelope.
     Suppressed,
 }
 
@@ -125,10 +128,12 @@ pub enum LangfuseField {
 /// `None` means "free-form metadata under the emitted name" — the pass-
 /// through path, correct for every `gen_ai.*` key Langfuse has no column
 /// for (tool names, call ids, durations) and every loopctl extra. The
-/// one exception is the turn span's `query`, which maps to
-/// [`LangfuseField::Suppressed`] so the assembled prompt never reaches
-/// that pass-through path — the field collector honors that verdict on
-/// the turn span only, leaving a `query` on any other span free-form.
+/// exceptions are the engine's content fields — the turn span's `query`
+/// and the three content keys a host switches on — which map to
+/// [`LangfuseField::Suppressed`] so no prompt, reply, arguments, result
+/// or system instructions ever reach that pass-through path; the field
+/// collector honors the `query` verdict on the turn span only, leaving a
+/// `query` on any other span free-form.
 #[must_use]
 pub fn first_class(field: &str) -> Option<LangfuseField> {
     match field {
@@ -141,7 +146,9 @@ pub fn first_class(field: &str) -> Option<LangfuseField> {
         "gen_ai.response.reasoning_tokens" => Some(LangfuseField::UsageReasoning),
         "error.type" => Some(LangfuseField::ErrorType),
         "outcome" => Some(LangfuseField::Outcome),
-        "query" => Some(LangfuseField::Suppressed),
+        "query" | "input.value" | "output.value" | "gen_ai.system_instructions" => {
+            Some(LangfuseField::Suppressed)
+        }
         _ => None,
     }
 }
@@ -337,6 +344,17 @@ mod tests {
         assert_eq!(first_class("gen_ai.tool.name"), None);
         assert_eq!(first_class("duration_ms"), None);
         assert_eq!(first_class("query"), Some(LangfuseField::Suppressed));
+        for content in [
+            loopctl::tracing_spans::fields::INPUT_VALUE,
+            loopctl::tracing_spans::fields::OUTPUT_VALUE,
+            loopctl::tracing_spans::fields::SYSTEM_INSTRUCTIONS,
+        ] {
+            assert_eq!(
+                first_class(content),
+                Some(LangfuseField::Suppressed),
+                "{content} is content wherever it appears"
+            );
+        }
     }
 
     #[test]

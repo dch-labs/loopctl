@@ -212,15 +212,23 @@ pub struct OtelConfig {
     /// name. Default: the turn span's `query` alone.
     ///
     /// The bridge copies every recorded field as an attribute under its
-    /// own name, and `query` is the assembled prompt — the turn's input
-    /// with every steering injection — which a host enables `DEBUG` to get
+    /// own name, and `query` is the turn's input — the user's prompt on
+    /// the first turn, the previous reply or tool result afterwards, with
+    /// every steering injection — which a host enables `DEBUG` to get
     /// the span tree and may still not want leaving the process, as
     /// `loopctl-langfuse` withholds it on its own route. A named field is
     /// dropped from every span that carries it, loopctl's or the host's
     /// own; nothing else moves, so a withheld turn span keeps its index,
-    /// usage, and conversation id. Clear the list to export the prompt,
-    /// which is what this bridge did before the field existed; add a name
-    /// to withhold more. An empty or whitespace-only name is ignored.
+    /// usage, and conversation id. Clear the list to export the turn
+    /// input, which is what this bridge did before the field existed; add
+    /// a name to withhold more. An empty or whitespace-only name is ignored.
+    ///
+    /// The content switches are a second door for the same text: with
+    /// [`loopctl::tracing_spans::set_turn_content_capture`] on, a turn span
+    /// carries the turn's input as `input.value` beside `query`, and
+    /// that key is not withheld here — the switch is the host's own opt-in.
+    /// A host that wants the replies (`output.value`) but not the turn
+    /// inputs adds `input.value` to this list.
     pub withheld_fields: Vec<String>,
 }
 
@@ -1413,5 +1421,238 @@ mod tests {
             "the SDK resolves it, path included"
         );
         assert_eq!(metrics_endpoint(""), "");
+    }
+
+    /// A tool that answers with a fixed output, so a scripted run has a
+    /// tool span to export.
+    struct EchoTool;
+
+    impl loopctl::tool::Tool for EchoTool {
+        fn name(&self) -> &'static str {
+            "echo"
+        }
+
+        fn description(&self) -> &'static str {
+            "Echoes a fixed output"
+        }
+
+        fn schema(&self) -> loopctl::tool::ToolSchema {
+            loopctl::tool::ToolSchema::new(
+                self.name().to_string(),
+                self.description().to_string(),
+                serde_json::json!({"type": "object"}),
+            )
+        }
+
+        fn call(
+            &self,
+            _input: serde_json::Value,
+            _ctx: &loopctl::tool::ToolContext,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<loopctl::tool::ToolOutput, loopctl::tool::ToolError>,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { Ok(loopctl::tool::ToolOutput::text("done")) })
+        }
+    }
+
+    /// Puts the content switches back to their defaults when a test
+    /// leaves them — by return or by a failed assertion.
+    struct RestoreContentSwitches;
+
+    impl Drop for RestoreContentSwitches {
+        fn drop(&mut self) {
+            loopctl::tracing_spans::set_turn_content_capture(false);
+            loopctl::tracing_spans::set_tool_content_capture(false);
+        }
+    }
+
+    /// A tool-call turn whose call carries arguments, then the terminal
+    /// reply it enables.
+    fn scripted_client() -> loopctl::testing::MockApiClient {
+        loopctl::testing::MockApiClient::new("test-model").with_responses(vec![
+            loopctl::testing::MockResponse {
+                text: "calling echo".to_string(),
+                tool_call: Some(loopctl::testing::MockToolCall {
+                    id: "call_1".to_string(),
+                    name: "echo".to_string(),
+                    input: serde_json::json!({"path": "app.log"}),
+                }),
+                stop_reason: "tool_use".to_string(),
+            },
+            loopctl::testing::MockResponse {
+                text: "finished".to_string(),
+                tool_call: None,
+                stop_reason: "end_turn".to_string(),
+            },
+        ])
+    }
+
+    /// Export one scripted run through the crate's own bridge layer and
+    /// its export transform to an in-memory exporter, and return the
+    /// finished spans.
+    ///
+    /// The subscriber is the thread's default for the run alone: the
+    /// bridge opens an `OTel` span per engine span and records span fields
+    /// as attributes, the transform renames them as it does for a
+    /// collector's exporter, and the recorder stands in for that exporter.
+    /// One that refuses to hand back its spans yields none, which the
+    /// caller's first assertion reports.
+    async fn exported_spans_of_a_run() -> Vec<opentelemetry_sdk::trace::SpanData> {
+        let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(SpecExporter::new(exporter.clone(), Vec::new()))
+            .build();
+        let subscriber = tracing_subscriber::registry().with(compose_layer_inner(&provider));
+        let guard = tracing::subscriber::set_default(subscriber);
+        let registry = loopctl::tool::ToolRegistry::new();
+        registry.register(EchoTool);
+        let mut agent = loopctl::engine::BareLoop::new(
+            Arc::new(scripted_client()),
+            registry,
+            loopctl::config::SessionConfig::default().with_system_prompt("you are the span probe"),
+        );
+        let run = loopctl::engine::core::Loop::run(
+            &mut agent,
+            "span me",
+            &loopctl::engine::RunConfig::default(),
+        )
+        .await;
+        assert!(
+            run.is_ok(),
+            "the scripted run completes: {:?}",
+            run.as_ref().err()
+        );
+        drop(agent);
+        drop(guard);
+        assert!(
+            provider.force_flush().is_ok(),
+            "every span reached the exporter"
+        );
+        let Ok(spans) = exporter.get_finished_spans() else {
+            return Vec::new();
+        };
+        spans
+    }
+
+    /// The value of `key` on an exported span, as the wire carries it.
+    fn attribute_of(span: &opentelemetry_sdk::trace::SpanData, key: &str) -> Option<String> {
+        span.attributes
+            .iter()
+            .filter(|kv| kv.key.as_str() == key)
+            .map(|kv| match &kv.value {
+                opentelemetry::Value::String(text) => text.to_string(),
+                other => other.to_string(),
+            })
+            .next()
+    }
+
+    /// The names of the exported spans, for a failure message.
+    fn names_of(spans: &[opentelemetry_sdk::trace::SpanData]) -> Vec<String> {
+        spans.iter().map(|span| span.name.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn the_exported_spans_carry_the_content_keys_only_under_the_switches() {
+        let _restore = RestoreContentSwitches;
+        loopctl::tracing_spans::set_turn_content_capture(false);
+        loopctl::tracing_spans::set_tool_content_capture(false);
+        let bare = exported_spans_of_a_run().await;
+        assert!(
+            bare.iter()
+                .any(|span| span.name.starts_with("execute_tool")),
+            "the run exported its tool span: {:?}",
+            names_of(&bare)
+        );
+        for span in &bare {
+            for key in [
+                loopctl::tracing_spans::fields::INPUT_VALUE,
+                loopctl::tracing_spans::fields::OUTPUT_VALUE,
+                loopctl::tracing_spans::fields::SYSTEM_INSTRUCTIONS,
+            ] {
+                assert!(
+                    attribute_of(span, key).is_none(),
+                    "{} carries no `{key}` with the switches off",
+                    span.name
+                );
+            }
+        }
+
+        loopctl::tracing_spans::set_turn_content_capture(true);
+        loopctl::tracing_spans::set_tool_content_capture(true);
+        let content = exported_spans_of_a_run().await;
+        let first_turn = content.iter().find(|span| {
+            span.name == "agent.turn" && attribute_of(span, "turn").as_deref() == Some("0")
+        });
+        assert!(
+            first_turn.is_some(),
+            "turn 0's span was exported: {:?}",
+            names_of(&content)
+        );
+        let Some(first_turn) = first_turn else {
+            return;
+        };
+        assert_eq!(
+            attribute_of(first_turn, loopctl::tracing_spans::fields::INPUT_VALUE).as_deref(),
+            Some("span me"),
+            "the turn's input is on the wire under its own name"
+        );
+        assert_eq!(
+            attribute_of(first_turn, loopctl::tracing_spans::fields::OUTPUT_VALUE).as_deref(),
+            Some("calling echo"),
+            "and so is its reply"
+        );
+        assert_eq!(
+            attribute_of(
+                first_turn,
+                loopctl::tracing_spans::fields::SYSTEM_INSTRUCTIONS
+            )
+            .as_deref(),
+            Some("you are the span probe"),
+            "and the run's system instructions ride its first turn"
+        );
+        let tool = content
+            .iter()
+            .find(|span| span.name.starts_with("execute_tool"));
+        assert!(
+            tool.is_some(),
+            "the tool span was exported: {:?}",
+            names_of(&content)
+        );
+        let Some(tool) = tool else {
+            return;
+        };
+        assert_eq!(
+            attribute_of(tool, loopctl::tracing_spans::fields::INPUT_VALUE).as_deref(),
+            Some(r#"{"path":"app.log"}"#),
+            "the call's arguments are on the wire under the collector's input key"
+        );
+        assert_eq!(
+            attribute_of(tool, loopctl::tracing_spans::fields::OUTPUT_VALUE).as_deref(),
+            Some("done"),
+            "and its result under the output key"
+        );
+        for span in &content {
+            for key in [
+                loopctl::tracing_spans::fields::INPUT_VALUE,
+                loopctl::tracing_spans::fields::OUTPUT_VALUE,
+                loopctl::tracing_spans::fields::SYSTEM_INSTRUCTIONS,
+            ] {
+                let times = span
+                    .attributes
+                    .iter()
+                    .filter(|kv| kv.key.as_str() == key)
+                    .count();
+                assert!(
+                    times <= 1,
+                    "{} carries `{key}` at most once, never twice: {times}",
+                    span.name
+                );
+            }
+        }
     }
 }

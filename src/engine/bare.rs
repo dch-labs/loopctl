@@ -3407,7 +3407,7 @@ impl<C: ApiClient> BareLoop<C> {
         let turn_start = self.managers.clock().monotonic();
         self.turn_wall_start = Some(turn_start);
         let turn_input = self.turn_input(turn);
-        crate::tracing_spans::record_turn_query(&turn_input);
+        self.record_turn_start_on_span(turn, &turn_input);
         let (messages, tools) = self.take_prepared_turn(turn).await;
         let mut raw_payload = self
             .count_context(&self.machine.full_history())

@@ -504,13 +504,37 @@ impl<C: ApiClient> BareLoop<C> {
     /// `input_tokens`/`output_tokens` and recorded on the run's `Turn`, so
     /// the [`on_turn_end`](Self::notify_turn_end) event carries the counts as
     /// concrete `u64`s for observers that prefer the later, more complete
-    /// event.
+    /// event. The reply is recorded onto the turn span first, as
+    /// `output.value` under the content switch — from this same string, so
+    /// the observers and the span never disagree about what the model said.
     pub(super) fn notify_response(&self, turn: usize, text: &str, usage: Option<Usage>) {
+        crate::tracing_spans::record_turn_output(text);
         self.managers.observers().on_response(&ResponseContext {
             turn,
             text: text.to_string(),
             usage,
         });
+    }
+
+    /// Record the turn's opening onto its turn span: the assembled input
+    /// as `query` and, under the content switch, as `input.value`, and on
+    /// a run's first turn the system instructions as
+    /// `gen_ai.system_instructions`.
+    ///
+    /// One entry for the records, so the consumers of the single assembly
+    /// the engine makes for the turn-start observers cannot drift apart.
+    /// The instructions ride every span the run opens for its first turn,
+    /// as `query` does: a first turn deferred to compaction or retried by
+    /// the overflow salvage opens more than one, and each carries them.
+    /// Called with the turn span current.
+    pub(super) fn record_turn_start_on_span(&self, turn: usize, turn_input: &str) {
+        crate::tracing_spans::record_turn_query(turn_input);
+        crate::tracing_spans::record_turn_input(turn_input);
+        if turn == 0
+            && let Some(system) = self.session.config.system_prompt.as_deref()
+        {
+            crate::tracing_spans::record_system_instructions(system);
+        }
     }
 
     /// Fire [`on_tool_call_received`](crate::observer::LoopObserver::on_tool_call_received)

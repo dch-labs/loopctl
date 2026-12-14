@@ -274,10 +274,13 @@ impl SpanMeta {
     /// `outcome = "error"` set the failure flag with the value kept in
     /// metadata for dashboards. The turn span's `query` maps to the
     /// suppressed slot and is dropped: the assembled prompt never rides
-    /// the export. Suppression is scoped to the turn span — a `query`
-    /// recorded on any other span is that span's own field (a search
-    /// tool's argument, say) and lands in metadata like any other key.
-    /// Every other key lands in metadata under its emitted name.
+    /// the export. That suppression is scoped to the turn span — a
+    /// `query` recorded on any other span is that span's own field (a
+    /// search tool's argument, say) and lands in metadata like any other
+    /// key. The content keys the host switches on — `input.value`,
+    /// `output.value`, `gen_ai.system_instructions` — are dropped on every
+    /// span, the tool span's arguments and result included. Every other
+    /// key lands in metadata under its emitted name.
     fn absorb(&mut self, key: &str, value: serde_json::Value) {
         match mapping::first_class(key) {
             Some(LangfuseField::SessionId) => {
@@ -318,7 +321,8 @@ impl SpanMeta {
                 self.metadata.insert(key.to_string(), value);
             }
             Some(LangfuseField::Suppressed) => {
-                if self.name != mapping::TURN_SPAN {
+                let scoped_to_turn = key == loopctl::tracing_spans::fields::QUERY;
+                if scoped_to_turn && self.name != mapping::TURN_SPAN {
                     self.metadata.insert(key.to_string(), value);
                 }
             }
@@ -583,47 +587,7 @@ where
                     return;
                 }
                 let generation = meta.name == mapping::TURN_SPAN;
-                let mut body = serde_json::json!({
-                    "id": meta.observation_id,
-                    "traceId": meta.trace_id,
-                    "name": meta.name,
-                    "startTime": ingest::rfc3339(meta.start),
-                    "endTime": ingest::rfc3339_now(),
-                    "metadata": serde_json::Value::Object(
-                        serde_json::Map::<String, serde_json::Value>::from_iter(meta.metadata),
-                    ),
-                });
-                if !generation {
-                    ingest::set(
-                        &mut body,
-                        "type",
-                        serde_json::Value::String("span".to_string()),
-                    );
-                }
-                if let Some(parent) = meta.parent_observation_id {
-                    ingest::set(
-                        &mut body,
-                        "parentObservationId",
-                        serde_json::Value::String(parent),
-                    );
-                }
-                if let Some(model) = meta.model {
-                    ingest::set(&mut body, "model", serde_json::Value::String(model));
-                }
-                if !meta.usage.is_empty() {
-                    ingest::set(
-                        &mut body,
-                        "usageDetails",
-                        serde_json::Value::Object(meta.usage.into_iter().collect()),
-                    );
-                }
-                if meta.errored {
-                    ingest::set(
-                        &mut body,
-                        "level",
-                        serde_json::Value::String("ERROR".to_string()),
-                    );
-                }
+                let body = observation_body(meta, generation);
                 self.sink.push(ingest::envelope(
                     if generation {
                         "generation-create"
@@ -635,6 +599,57 @@ where
             }
         }
     }
+}
+
+/// The batch-ingest body of one closed observation.
+///
+/// Everything a collector reads rides here by name — the observation's
+/// id, trace, name and times, the metadata the field collector kept, and
+/// the model, usage, level and parent a turn or tool span may carry — so
+/// a test against this body is a test against what leaves the process.
+fn observation_body(meta: SpanMeta, generation: bool) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "id": meta.observation_id,
+        "traceId": meta.trace_id,
+        "name": meta.name,
+        "startTime": ingest::rfc3339(meta.start),
+        "endTime": ingest::rfc3339_now(),
+        "metadata": serde_json::Value::Object(
+            serde_json::Map::<String, serde_json::Value>::from_iter(meta.metadata),
+        ),
+    });
+    if !generation {
+        ingest::set(
+            &mut body,
+            "type",
+            serde_json::Value::String("span".to_string()),
+        );
+    }
+    if let Some(parent) = meta.parent_observation_id {
+        ingest::set(
+            &mut body,
+            "parentObservationId",
+            serde_json::Value::String(parent),
+        );
+    }
+    if let Some(model) = meta.model {
+        ingest::set(&mut body, "model", serde_json::Value::String(model));
+    }
+    if !meta.usage.is_empty() {
+        ingest::set(
+            &mut body,
+            "usageDetails",
+            serde_json::Value::Object(meta.usage.into_iter().collect()),
+        );
+    }
+    if meta.errored {
+        ingest::set(
+            &mut body,
+            "level",
+            serde_json::Value::String("ERROR".to_string()),
+        );
+    }
+    body
 }
 
 #[cfg(test)]
@@ -684,5 +699,61 @@ mod tests {
             "a query on a non-turn span is that span's own vocabulary, \
              not the prompt — dropping it would lose a host's metadata"
         );
+    }
+
+    #[test]
+    fn the_ingest_envelope_carries_no_content_field() {
+        let turn_fields = [
+            ("query", json!("the assembled prompt")),
+            (
+                loopctl::tracing_spans::fields::INPUT_VALUE,
+                json!("the assembled prompt"),
+            ),
+            (
+                loopctl::tracing_spans::fields::OUTPUT_VALUE,
+                json!("the reply"),
+            ),
+            (
+                loopctl::tracing_spans::fields::SYSTEM_INSTRUCTIONS,
+                json!("the system prompt"),
+            ),
+        ];
+        let tool_fields = [
+            (
+                loopctl::tracing_spans::fields::INPUT_VALUE,
+                json!(r#"{"path":"app.log"}"#),
+            ),
+            (
+                loopctl::tracing_spans::fields::OUTPUT_VALUE,
+                json!("the result"),
+            ),
+        ];
+        for (name, fields) in [
+            (mapping::TURN_SPAN, &turn_fields[..]),
+            (mapping::TOOL_SPAN, &tool_fields[..]),
+        ] {
+            let mut meta = meta_for(name);
+            for (key, value) in fields {
+                meta.absorb(key, value.clone());
+            }
+            let body = observation_body(meta, name == mapping::TURN_SPAN).to_string();
+            for key in [
+                loopctl::tracing_spans::fields::INPUT_VALUE,
+                loopctl::tracing_spans::fields::OUTPUT_VALUE,
+                loopctl::tracing_spans::fields::SYSTEM_INSTRUCTIONS,
+            ] {
+                assert!(
+                    !body.contains(key),
+                    "{name}: `{key}` never rides an envelope: {body}"
+                );
+            }
+            for (key, value) in fields {
+                let text = value.as_str().unwrap_or_default();
+                assert!(
+                    !body.contains(text),
+                    "{name}: the text recorded under `{key}` never rides an envelope: {body}"
+                );
+            }
+        }
     }
 }

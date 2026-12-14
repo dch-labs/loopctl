@@ -687,9 +687,13 @@ impl<C: ApiClient> BareLoop<C> {
     /// across the dispatch `await`, which a work-stealing runtime could
     /// migrate — and records the settled outcome, duration, and error
     /// class while the handle is alive, so a collector sees the span
-    /// complete. The inner path's `loopctl.tools.calls` counter event is
-    /// the same fact at the metric signal; the span adds parentage and
-    /// the `GenAI` field names.
+    /// complete. Under the tool content switch the wrapped attempt also
+    /// records the call's arguments as it is entered and the settled
+    /// result before it returns — and with the switch off serializes
+    /// neither — so a dispatch that ends in a hard error exports its
+    /// arguments and no result. The inner path's `loopctl.tools.calls`
+    /// counter event is the same fact at the metric signal; the span adds
+    /// parentage and the `GenAI` field names.
     async fn execute_tool_call(
         &self,
         tc: ToolCall,
@@ -704,10 +708,21 @@ impl<C: ApiClient> BareLoop<C> {
             },
             self.session.id,
         );
-        let settled = self
-            .execute_tool_call_inner(tc, turn_idx)
-            .instrument(span.clone())
-            .await;
+        let arguments = crate::tracing_spans::tool_content_capture().then(|| tc.input.to_string());
+        let settled = async move {
+            if let Some(arguments) = &arguments {
+                crate::tracing_spans::record_tool_input(arguments);
+            }
+            let settled = self.execute_tool_call_inner(tc, turn_idx).await;
+            if let Ok(result) = &settled
+                && crate::tracing_spans::tool_content_capture()
+            {
+                crate::tracing_spans::record_tool_output(&result.output.to_string());
+            }
+            settled
+        }
+        .instrument(span.clone())
+        .await;
         match &settled {
             Ok(result) => {
                 span.record(

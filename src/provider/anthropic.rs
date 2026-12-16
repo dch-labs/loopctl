@@ -638,6 +638,10 @@ impl ApiClient for AnthropicClient {
         self.base_url.clone()
     }
 
+    fn supports_model_override(&self) -> bool {
+        true
+    }
+
     fn set_model(&self, model: &str) -> bool {
         if model.trim().is_empty() {
             return false;
@@ -7778,6 +7782,19 @@ mod tests {
         assert!(
             max.contains("\"budget_tokens\":32768") && max.contains("\"max_tokens\":32769"),
             "Max maps to the ladder's 32768 budget and the headroom rule raises max_tokens to budget + 1: {max}"
+        );
+    }
+
+    #[test]
+    fn supports_model_override_is_the_honest_true() {
+        let client = AnthropicClient::builder()
+            .with_api_key("k")
+            .with_base_url("https://api.example.com")
+            .build()
+            .expect("client builds");
+        assert!(
+            client.supports_model_override(),
+            "the wire builds the body around the model a request names"
         );
     }
 

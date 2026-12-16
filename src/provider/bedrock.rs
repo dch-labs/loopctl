@@ -5414,6 +5414,21 @@ mod tests {
     }
 
     #[test]
+    fn supports_model_override_keeps_the_honest_false() {
+        let client = BedrockClientBuilder::default()
+            .region("us-east-1")
+            .access_key_id("k")
+            .secret_access_key("s")
+            .model("amazon.titan-text-v1")
+            .build()
+            .unwrap();
+        assert!(
+            !client.supports_model_override(),
+            "the trait's defaults refuse a named model, so the probe must not claim one"
+        );
+    }
+
+    #[test]
     fn set_model_updates_the_model() {
         let client = BedrockClientBuilder::default()
             .region("us-east-1")

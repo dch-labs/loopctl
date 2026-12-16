@@ -545,6 +545,10 @@ impl ApiClient for GeminiClient {
         self.base_url.clone()
     }
 
+    fn supports_model_override(&self) -> bool {
+        true
+    }
+
     fn set_model(&self, model: &str) -> bool {
         if model.trim().is_empty() {
             return false;
@@ -5671,6 +5675,19 @@ mod tests {
             request.contains("/models/gemini-2.5-pro:streamGenerateContent")
                 && request.contains("\"thinkingBudget\":0"),
             "the off rung is mapped whatever model the request names — whether that model accepts 0 is the provider's to answer: {request}"
+        );
+    }
+
+    #[test]
+    fn supports_model_override_is_the_honest_true() {
+        let client = GeminiClient::builder()
+            .with_api_key("k")
+            .with_base_url("https://api.example.com")
+            .build()
+            .expect("client builds");
+        assert!(
+            client.supports_model_override(),
+            "the wire builds the URL around the model a request names"
         );
     }
 

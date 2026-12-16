@@ -320,7 +320,10 @@ pub struct RequestOptions {
     /// an override behave exactly as before. Set via
     /// [`with_model`](Self::with_model); the fallback machinery uses this
     /// seam to route requests to the active fallback model without
-    /// mutating shared client state.
+    /// mutating shared client state. A client that takes no per-request
+    /// model refuses the request rather than serve its default under
+    /// another name ([`supports_model_override`](crate::api::ApiClient::supports_model_override)
+    /// says which).
     pub model: Option<String>,
 
     /// The thinking effort to ask the model for, as

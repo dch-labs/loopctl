@@ -227,7 +227,7 @@ fn banned_changelog_phrases() -> &'static [String] {
             ("locked", " names"),
             ("task", " later"),
             ("proven by ", "mutation"),
-            ("need", " credentials"),
+            ("recordings need", " credentials"),
         ]
         .iter()
         .map(|(head, tail)| format!("{head}{tail}").to_lowercase())
@@ -529,12 +529,16 @@ fn changelog_ships_changes_not_planning_metadata() {
         names_planning_prose(&pending_recording),
         "what a recording still needs is roadmap narration, not a change: {pending_recording}"
     );
-    assert!(
-        !names_planning_prose(
-            "credential headers arrive redacted; a request that needs a key names the variable"
-        ),
-        "credentials as a wire subject are a change; only the recording to-do is not"
-    );
+    for change in [
+        "- **Private endpoints no longer need credentials** — a self-hosted preset sends its placeholder key and ignores the ambient one.",
+        "credential headers arrive redacted; a request that needs a key names the variable",
+        "the recorder now requires credentials before it writes a cassette",
+    ] {
+        assert!(
+            !names_planning_prose(change),
+            "a credential requirement that changed, or credentials as a wire subject, is a change and must not read as provenance: {change}"
+        );
+    }
 
     let mut leaks = Vec::new();
     scan(&root().join("CHANGELOG.md"), &mut leaks, &|line| {

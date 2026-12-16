@@ -1227,6 +1227,10 @@ impl ApiClient for MockApiClient {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    fn supports_model_override(&self) -> bool {
+        true
+    }
+
     /// Serve the scripted listing, or the trait default's loud refusal.
     ///
     /// Unscripted, the message matches the trait default verbatim: the

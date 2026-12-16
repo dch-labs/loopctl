@@ -989,6 +989,10 @@ impl ApiClient for OpenAiClient {
         self.base_url.clone()
     }
 
+    fn supports_model_override(&self) -> bool {
+        true
+    }
+
     fn set_model(&self, model: &str) -> bool {
         if model.trim().is_empty() {
             return false;
@@ -6798,6 +6802,19 @@ mod tests {
         assert!(
             none.contains("\"reasoning_effort\":\"none\""),
             "the None rung is the wire's own off spelling: {none}"
+        );
+    }
+
+    #[test]
+    fn supports_model_override_is_the_honest_true() {
+        let client = OpenAiClient::builder()
+            .with_api_key("k")
+            .with_base_url("https://api.example.com/v1")
+            .build()
+            .expect("client builds");
+        assert!(
+            client.supports_model_override(),
+            "the wire builds the body around the model a request names"
         );
     }
 

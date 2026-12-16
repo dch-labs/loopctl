@@ -20593,7 +20593,9 @@ async fn test_engine_refuses_a_document_for_a_model_without_the_modality() {
     agent
         .run("what does the spec say?", &RunConfig::default())
         .await
-        .expect("unreported modalities are not a refusal; the wire refuses the part by name");
+        .expect(
+            "unreported modalities are not a refusal; the part is the wire's to carry or refuse",
+        );
     assert_eq!(
         seen.lock().unwrap().len(),
         1,

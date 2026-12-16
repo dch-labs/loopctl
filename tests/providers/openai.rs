@@ -131,8 +131,7 @@ async fn rate_limit_error_replays_from_cassette() {
         .with_stream_usage(scenario.stream_usage)
         .build()
         .unwrap();
-    let request =
-        loopctl::api::StreamRequest::new(vec![loopctl::message::Message::user(scenario.prompt)]);
+    let request = cassette::scenario_request(&scenario);
     let stream = client.stream_messages(&request);
     let mut stream = std::pin::pin!(stream);
     let mut rate_limit = None;
@@ -192,8 +191,7 @@ async fn model_override_replays_from_cassette() {
         .with_stream_usage(scenario.stream_usage)
         .build()
         .unwrap();
-    let request =
-        loopctl::api::StreamRequest::new(vec![loopctl::message::Message::user(scenario.prompt)]);
+    let request = cassette::scenario_request(&scenario);
     let options = loopctl::structured::RequestOptions::new().with_model(&expected_model);
     let stream = client.stream_messages_with_options(&request, options);
     let mut stream = std::pin::pin!(stream);

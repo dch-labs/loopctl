@@ -729,9 +729,12 @@ impl ApiClient for AnthropicClient {
                 Err(effort_tool_choice_conflict_error())
             }));
         }
-        if let Err(error) = super::refuse_images_outside_user(&request.messages, "anthropic")
-            .and_then(|()| super::refuse_documents(&request.messages, "anthropic"))
-            .and_then(|()| super::refuse_provider_tools(&options))
+        if let Err(error) = super::ensure_carried(
+            &request.messages,
+            "anthropic",
+            super::CarriedMedia::ImagesAndDocuments,
+        )
+        .and_then(|()| super::refuse_provider_tools(&options))
         {
             return Box::pin(futures::stream::once(async move { Err(error) }));
         }
@@ -824,9 +827,12 @@ impl ApiClient for AnthropicClient {
         {
             return Box::pin(async move { Err(effort_tool_choice_conflict_error()) });
         }
-        if let Err(error) = super::refuse_images_outside_user(&request.messages, "anthropic")
-            .and_then(|()| super::refuse_documents(&request.messages, "anthropic"))
-            .and_then(|()| super::refuse_provider_tools(&options))
+        if let Err(error) = super::ensure_carried(
+            &request.messages,
+            "anthropic",
+            super::CarriedMedia::ImagesAndDocuments,
+        )
+        .and_then(|()| super::refuse_provider_tools(&options))
         {
             return Box::pin(async move { Err(error) });
         }
@@ -2421,7 +2427,8 @@ fn native_thinking_block(text: &str, signature: Option<&str>, redacted: Option<&
 ///   back natively while the effective effort budgets a thinking
 ///   block, because Anthropic requires the original block ahead of
 ///   tool use on continuation requests; an image part rides in a user
-///   message as a base64 `image` block, in part order beside the text —
+///   message as a base64 `image` block and a document as a base64
+///   `document` block under its title, each in part order beside the text —
 ///   one anywhere else is refused before the body is built.
 pub(super) fn convert_message(
     m: &Message,
@@ -2441,7 +2448,7 @@ pub(super) fn convert_message(
     let mut tool_calls: Vec<Value> = Vec::new();
     let mut tool_results: Vec<Value> = Vec::new();
     let mut thinking_blocks: Vec<Value> = Vec::new();
-    let mut has_image = false;
+    let mut has_media = false;
 
     for p in &m.parts {
         match p {
@@ -2498,13 +2505,12 @@ pub(super) fn convert_message(
                 super::record_reasoning_block("skipped");
                 super::record_reasoning_skip();
             }
-            MessagePart::Image { .. } => has_image = true,
-            MessagePart::Document { .. } => {}
+            MessagePart::Image { .. } | MessagePart::Document { .. } => has_media = true,
         }
     }
 
     let has_tool_content = !(tool_calls.is_empty() && tool_results.is_empty());
-    let content_blocks: Vec<Value> = if has_image {
+    let content_blocks: Vec<Value> = if has_media {
         m.parts.iter().filter_map(content_block).collect()
     } else {
         text_parts
@@ -2513,24 +2519,22 @@ pub(super) fn convert_message(
             .collect()
     };
 
-    if !has_tool_content && !has_image && text_parts.len() == 1 && !thinking_blocks.is_empty() {
+    if !has_tool_content && !has_media && text_parts.len() == 1 && !thinking_blocks.is_empty() {
         let text = text_parts.first().copied().unwrap_or_default();
         let mut blocks = thinking_blocks;
         blocks.push(serde_json::json!({ "type": "text", "text": text }));
         serde_json::json!({ "role": role, "content": blocks })
-    } else if !has_tool_content && !has_image && text_parts.len() == 1 {
-        // Single text — Anthropic allows plain string content.
+    } else if !has_tool_content && !has_media && text_parts.len() == 1 {
         let text = text_parts.first().copied().unwrap_or_default();
         serde_json::json!({ "role": role, "content": text })
     } else if !has_tool_content {
-        // Multiple parts — array of text and image blocks.
         let mut blocks = thinking_blocks;
         blocks.extend(content_blocks);
         serde_json::json!({ "role": role, "content": blocks })
     } else {
         let mut blocks = thinking_blocks;
         blocks.extend(tool_results);
-        if has_image {
+        if has_media {
             blocks.extend(content_blocks);
         } else if !text_parts.is_empty() {
             let text = text_parts.join("");
@@ -2542,11 +2546,13 @@ pub(super) fn convert_message(
     }
 }
 
-/// One text or image part as an Anthropic content block.
+/// One text, image, or document part as an Anthropic content block.
 ///
-/// The image is a base64 `source` under its media type — the only form the
-/// Messages API reads from a request body — and text is the `text` block it
-/// always was; any other part is not content and answers `None`.
+/// An image or a document is a base64 `source` under its media type — the
+/// only form the Messages API reads from a request body — and text is the
+/// `text` block it always was. A document carries its title when the host
+/// gave one; an untitled one leaves the key out, as the part's own JSON
+/// does. Any other part is not content and answers `None`.
 fn content_block(p: &MessagePart) -> Option<Value> {
     match p {
         MessagePart::Text { text } => Some(serde_json::json!({ "type": "text", "text": text })),
@@ -2558,6 +2564,24 @@ fn content_block(p: &MessagePart) -> Option<Value> {
                 "data": source.data,
             },
         })),
+        MessagePart::Document {
+            source,
+            media_type,
+            title,
+        } => {
+            let mut block = serde_json::json!({
+                "type": "document",
+                "source": {
+                    "type": "base64",
+                    "media_type": media_type.as_mime(),
+                    "data": source.data,
+                },
+            });
+            if let (Some(title), Some(block)) = (title, block.as_object_mut()) {
+                block.insert("title".to_string(), Value::String(title.clone()));
+            }
+            Some(block)
+        }
         _ => None,
     }
 }

@@ -41,8 +41,7 @@ async fn minimal_text_replays_from_cassette() {
         .with_model(scenario.model)
         .build()
         .unwrap();
-    let request =
-        loopctl::api::StreamRequest::new(vec![loopctl::message::Message::user(scenario.prompt)]);
+    let request = cassette::scenario_request(&scenario);
     let stream = client.stream_messages(&request);
     let mut stream = std::pin::pin!(stream);
     let mut events = Vec::new();
@@ -153,8 +152,7 @@ async fn rate_limit_error_replays_from_cassette() {
         .with_model(scenario.model)
         .build()
         .unwrap();
-    let request =
-        loopctl::api::StreamRequest::new(vec![loopctl::message::Message::user(scenario.prompt)]);
+    let request = cassette::scenario_request(&scenario);
     let stream = client.stream_messages(&request);
     let mut stream = std::pin::pin!(stream);
     let mut rate_limit = None;

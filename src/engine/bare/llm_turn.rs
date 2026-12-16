@@ -182,8 +182,8 @@ impl<C: ApiClient> BareLoop<C> {
     /// what remains (`RequestBudget`), so a client that probes the wire
     /// for metadata cannot hold a turn for twice the timeout. Modalities the
     /// model never stated permit the request — unreported is not "text
-    /// only" — and the wire then refuses a document part by name, as
-    /// every client in this crate does.
+    /// only" — and a wire that carries no document (Bedrock's two paths)
+    /// then refuses the part by name; the three PDF-carrying wires send it.
     ///
     /// # Errors
     ///

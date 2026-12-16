@@ -43,22 +43,18 @@ use cassette::Scenario;
 use futures::StreamExt;
 use loopctl::api::ApiClient;
 
-/// Drive one scenario's request against a client and collect the
-/// event stream to its end.
+/// Drive one scenario's request against a client and collect the event
+/// stream to its end.
 ///
-/// Builds the request from the scenario's fixed prompt (plus the
-/// shared weather tool for tool scenarios), polls the stream to
-/// completion, and fails on any errored event — the caller asserts
-/// on the collected shape.
+/// The request comes from `cassette::scenario_request`, so a replay sends
+/// exactly what the record driver sent; the stream is polled to completion
+/// and any errored event fails the test — the caller asserts on the
+/// collected shape.
 pub(crate) async fn collect_events(
     client: &dyn ApiClient,
     scenario: &Scenario,
 ) -> Vec<loopctl::stream::StreamEvent> {
-    let mut request =
-        loopctl::api::StreamRequest::new(vec![loopctl::message::Message::user(scenario.prompt)]);
-    if scenario.tools {
-        request = request.with_tools(Some(vec![cassette::get_weather_tool()]));
-    }
+    let request = cassette::scenario_request(scenario);
     let stream = client.stream_messages(&request);
     let mut stream = std::pin::pin!(stream);
     let mut events = Vec::new();

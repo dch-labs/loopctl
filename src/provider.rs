@@ -338,34 +338,128 @@ pub(super) async fn read_bounded_body(
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
 pub(super) const MAX_ERROR_BODY: usize = 8 * 1024;
 
-/// Refuse image parts outside user messages before a wire is touched.
+/// The media a wire carries in a user message.
 ///
-/// Every wire carries an image in a user message and nowhere else, and the
-/// providers reject one anywhere else; a configuration error naming the wire
-/// is what a host can act on, raised before any bytes leave rather than as
-/// the provider's `400` after. The three image-carrying wires call this at
-/// their entry points, so no request shape change can slip one through.
+/// Read by [`ensure_carried`] at every entry point, so what a request may
+/// hold is stated once per wire rather than left to a converter's match
+/// arms, where a part without an arm vanishes silently.
+#[cfg(any(
+    feature = "openai",
+    feature = "anthropic",
+    feature = "gemini",
+    feature = "bedrock"
+))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CarriedMedia {
+    /// Images and PDF documents: the OpenAI, Anthropic and Gemini wires.
+    ///
+    /// Every entry point on the three wires passes it, so a user message
+    /// may hold either, in part order beside its text.
+    ImagesAndDocuments,
+
+    /// Images alone: Bedrock's Anthropic path.
+    ///
+    /// The path carries a user image through the shared Messages converter
+    /// and translates no document, so a document is refused by name there
+    /// as on any wire that carries none.
+    #[cfg(feature = "bedrock")]
+    Images,
+
+    /// Neither images nor documents: Bedrock's Converse path.
+    ///
+    /// The path has no media translation, so a user message there carries
+    /// text and tool results alone.
+    None,
+}
+
+/// Whether every part of every message can ride this wire.
+///
+/// Runs at each entry point before any conversion, so a part the wire cannot
+/// translate fails the request instead of vanishing from it — the contract
+/// every `*_with_options` method keeps. A user message carries text, tool
+/// results, and the media `carried` names, in part order — but no media
+/// beside a tool call, a shape no engine builds and one the OpenAI wire's
+/// tool-call branch would send without the media. An image or a document in
+/// any other message is refused on every wire, since no provider accepts one
+/// there; so is one on a wire `carried` leaves out. The first part a wire
+/// cannot carry, in message order, names the refusal. Every other part is
+/// left to its converter — a thinking part rides a user message on the OpenAI
+/// wire as replayed reasoning, for one — so this decides media alone.
 ///
 /// # Errors
 ///
-/// [`ApiError::config_validation`] naming the wire and the role when a
-/// message that is not a user message carries an image part.
-#[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
-pub(super) fn refuse_images_outside_user(
+/// [`ApiError::config_validation`] naming the wire, the part, and the role of
+/// the message it rides.
+#[cfg(any(
+    feature = "openai",
+    feature = "anthropic",
+    feature = "gemini",
+    feature = "bedrock"
+))]
+pub(super) fn ensure_carried(
     messages: &[crate::message::Message],
     wire: &str,
+    carried: CarriedMedia,
 ) -> Result<(), ApiError> {
+    use crate::message::{MessagePart, Role};
     for message in messages {
-        let carries_image = message
+        let in_user = matches!(message.role, Role::User);
+        let beside_tool_call = message
             .parts
             .iter()
-            .any(|part| matches!(part, crate::message::MessagePart::Image { .. }));
-        if carries_image && !matches!(message.role, crate::message::Role::User) {
-            return Err(ApiError::config_validation(format!(
-                "the {wire} wire carries image parts in user messages only; one rides a {} message",
-                message.role
-            )));
+            .any(|part| matches!(part, MessagePart::ToolCall { .. }));
+        for part in &message.parts {
+            let (kind, rides) = match part {
+                MessagePart::Image { .. } => ("image", carried != CarriedMedia::None),
+                MessagePart::Document { .. } => {
+                    ("document", carried == CarriedMedia::ImagesAndDocuments)
+                }
+                _ => continue,
+            };
+            ensure_media(wire, in_user, message.role, rides, kind)?;
+            if beside_tool_call {
+                return Err(ApiError::config_validation(format!(
+                    "the {wire} wire carries no {kind} part beside a tool call; one rides a {} message with one",
+                    message.role
+                )));
+            }
         }
+    }
+    Ok(())
+}
+
+/// Refuse an image or document part that its message, or its wire, cannot
+/// carry.
+///
+/// The role is judged before the wire, so a media part in the wrong message
+/// is named for that fault whichever wire was about to refuse it anyway.
+///
+/// # Errors
+///
+/// [`ApiError::config_validation`] naming the wire and the part when the part
+/// rides a message that is not a user message, or the wire carries none.
+#[cfg(any(
+    feature = "openai",
+    feature = "anthropic",
+    feature = "gemini",
+    feature = "bedrock"
+))]
+fn ensure_media(
+    wire: &str,
+    in_user: bool,
+    role: crate::message::Role,
+    carried: bool,
+    kind: &str,
+) -> Result<(), ApiError> {
+    if !in_user {
+        return Err(ApiError::config_validation(format!(
+            "the {wire} wire carries {kind} parts in user messages only; one rides a {role} message"
+        )));
+    }
+    if !carried {
+        return Err(ApiError::config_validation(format!(
+            "the {wire} wire carries no {kind} parts; one rides a {role} message"
+        )));
     }
     Ok(())
 }
@@ -388,75 +482,6 @@ pub(super) fn refuse_provider_tools(
     options: &crate::structured::RequestOptions,
 ) -> Result<(), ApiError> {
     crate::api::unsupported_provider_tools_error(options, false).map_or(Ok(()), Err)
-}
-
-/// Refuse every document part, on every wire.
-///
-/// No wire has a translation for a document yet. Dropping one would leave
-/// a model that never sees what the host attached — and a user message
-/// whose only part is a document would reach its provider with no content
-/// at all, which every provider rejects — so a request carrying one is
-/// refused before the wire with a configuration error naming the wire, the
-/// same shape as Bedrock's image refusal.
-///
-/// # Errors
-///
-/// [`ApiError::config_validation`] naming the wire when any message carries
-/// a document part.
-#[cfg(any(
-    feature = "openai",
-    feature = "anthropic",
-    feature = "gemini",
-    feature = "bedrock"
-))]
-pub(super) fn refuse_documents(
-    messages: &[crate::message::Message],
-    wire: &str,
-) -> Result<(), ApiError> {
-    for message in messages {
-        if message
-            .parts
-            .iter()
-            .any(|part| matches!(part, crate::message::MessagePart::Document { .. }))
-        {
-            return Err(ApiError::config_validation(format!(
-                "the {wire} carries no document parts yet; one rides a {} message",
-                message.role
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Refuse every image part on a wire that carries none yet.
-///
-/// Bedrock's Converse path has no translation for an image, and dropping one
-/// would leave a model that never sees what the host pinned — the fault the
-/// user-message fix removed elsewhere — so a request carrying one is refused
-/// before the wire with a configuration error naming the path.
-///
-/// # Errors
-///
-/// [`ApiError::config_validation`] naming the wire when any message carries
-/// an image part.
-#[cfg(feature = "bedrock")]
-pub(super) fn refuse_images(
-    messages: &[crate::message::Message],
-    wire: &str,
-) -> Result<(), ApiError> {
-    for message in messages {
-        if message
-            .parts
-            .iter()
-            .any(|part| matches!(part, crate::message::MessagePart::Image { .. }))
-        {
-            return Err(ApiError::config_validation(format!(
-                "the {wire} carries no image parts yet; one rides a {} message",
-                message.role
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// Read the diagnostic body of an error response, capped at

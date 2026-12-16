@@ -226,6 +226,8 @@ fn banned_changelog_phrases() -> &'static [String] {
             ("task", " locked"),
             ("locked", " names"),
             ("task", " later"),
+            ("proven by ", "mutation"),
+            ("need", " credentials"),
         ]
         .iter()
         .map(|(head, tail)| format!("{head}{tail}").to_lowercase())
@@ -510,6 +512,28 @@ fn changelog_ships_changes_not_planning_metadata() {
              vocabulary gaps close in the descriptions."
         ),
         "a change stated as a change must not read as provenance"
+    );
+    let mutation_proof = format!(
+        "each guard was {} by {} — a loosened check fails its test",
+        "proven", "mutation"
+    );
+    assert!(
+        names_planning_prose(&mutation_proof),
+        "how a guard was proven is review-round provenance, not a change: {mutation_proof}"
+    );
+    let pending_recording = format!(
+        "the recordings {}{} and are pending",
+        "need", " credentials"
+    );
+    assert!(
+        names_planning_prose(&pending_recording),
+        "what a recording still needs is roadmap narration, not a change: {pending_recording}"
+    );
+    assert!(
+        !names_planning_prose(
+            "credential headers arrive redacted; a request that needs a key names the variable"
+        ),
+        "credentials as a wire subject are a change; only the recording to-do is not"
     );
 
     let mut leaks = Vec::new();

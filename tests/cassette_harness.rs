@@ -565,3 +565,155 @@ fn unconfigured_environment_defaults_to_replay() {
         "the explicit opt-in selects record"
     );
 }
+
+/// The files that drive a cassette scenario against a wire and build the
+/// request themselves, beyond the per-provider replay modules.
+///
+/// Each either calls `cassette::scenario_request` or delegates to
+/// `collect_events`, which does — never a hand-built message — so a replay
+/// sends the bytes the record driver sent.
+const SCENARIO_DRIVERS: [&str; 4] = [
+    "tests/provider_e2e.rs",
+    "tests/common/conformance.rs",
+    "tests/provider_conformance.rs",
+    "tests/providers.rs",
+];
+
+/// Every `.rs` file under the per-provider replay modules, sorted.
+///
+/// Read from the directory rather than listed, so a new provider module is
+/// scanned the moment it lands.
+fn provider_replay_modules() -> Vec<std::path::PathBuf> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("providers");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("cannot list {}: {e}", dir.display()))
+        .map(|entry| entry.expect("each providers entry reads").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .collect();
+    files.sort();
+    files
+}
+
+/// Whether `text` assembles a scenario's message by hand.
+///
+/// The shape a driver falls back to when it skips `cassette::scenario_request`:
+/// a `Message::user` over the scenario's own prompt, which reads the
+/// `document` flag not at all — a cassette recorded with the document could
+/// then never be replayed. Matched on the prefix, so a borrowed, cloned, or
+/// stringified prompt is caught as well.
+fn hand_builds_a_scenario_message(text: &str) -> bool {
+    text.contains("Message::user(scenario.prompt")
+        || text.contains("Message::user(&scenario.prompt")
+}
+
+#[test]
+fn scenario_request_honours_the_document_and_tools_flags() {
+    use loopctl::message::MessagePart;
+
+    let plain = cassette::Scenario {
+        provider: "openai",
+        name: "pin_plain",
+        model: "pin-model",
+        prompt: "Say hello.",
+        tools: false,
+        stream_usage: false,
+        document: false,
+    };
+    let request = cassette::scenario_request(&plain);
+    assert!(
+        request.tools.is_none(),
+        "a scenario without tools sends none"
+    );
+    let parts = &request.messages[0].parts;
+    assert_eq!(parts.len(), 1, "a plain scenario sends its prompt alone");
+    assert!(
+        matches!(&parts[0], MessagePart::Text { text } if text.as_str() == "Say hello."),
+        "the one part is the prompt: {parts:?}"
+    );
+
+    let document = cassette::Scenario {
+        provider: "anthropic",
+        name: "pin_document",
+        model: "pin-model",
+        prompt: "Read it.",
+        tools: true,
+        stream_usage: false,
+        document: true,
+    };
+    let request = cassette::scenario_request(&document);
+    assert!(
+        request
+            .tools
+            .as_ref()
+            .is_some_and(|tools| tools.len() == 1 && tools[0].tool == "get_weather"),
+        "a tools scenario carries the fixed tool"
+    );
+    let parts = &request.messages[0].parts;
+    assert_eq!(
+        parts.len(),
+        2,
+        "the prompt, then the document, in part order"
+    );
+    assert!(
+        matches!(&parts[0], MessagePart::Text { text } if text.as_str() == "Read it."),
+        "the prompt comes first: {parts:?}"
+    );
+    assert!(
+        matches!(
+            &parts[1],
+            MessagePart::Document { title: Some(title), source, .. }
+                if title.as_str() == "one_page.pdf" && source.data == cassette::ONE_PAGE_PDF
+        ),
+        "the one-page PDF follows under its title: {parts:?}"
+    );
+}
+
+#[test]
+fn every_scenario_driver_takes_its_request_from_one_place() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut drivers: Vec<String> = SCENARIO_DRIVERS
+        .iter()
+        .map(|driver| driver.to_string())
+        .collect();
+    drivers.extend(provider_replay_modules().iter().map(|path| {
+        path.strip_prefix(root)
+            .expect("under the crate root")
+            .display()
+            .to_string()
+    }));
+    assert!(
+        drivers.len() > SCENARIO_DRIVERS.len(),
+        "the per-provider replay modules were found: {}",
+        drivers.join(", ")
+    );
+    for driver in &drivers {
+        let text = std::fs::read_to_string(root.join(driver)).unwrap_or_else(|e| {
+            panic!("cannot read {driver}: {e} (an unreadable driver is not a clean scan)")
+        });
+        assert!(
+            !hand_builds_a_scenario_message(&text),
+            "{driver} assembles a scenario's message by hand; replay matches request bytes, so every \
+             driver must send what the record driver sends — cassette::scenario_request"
+        );
+        assert!(
+            text.contains("cassette::scenario_request(") || text.contains("collect_events("),
+            "{driver} neither calls cassette::scenario_request nor collect_events — the scan lost the driver"
+        );
+    }
+    for by_hand in [
+        "let request = StreamRequest::new(vec![Message::user(scenario.prompt)]);",
+        "let request = StreamRequest::new(vec![Message::user(&scenario.prompt)]);",
+        "let request = StreamRequest::new(vec![Message::user(scenario.prompt.to_string())]);",
+    ] {
+        assert!(
+            hand_builds_a_scenario_message(by_hand),
+            "the hand-built shape is what the scan hunts, so the clean drivers are clean by the rule: {by_hand}"
+        );
+    }
+    assert!(
+        !hand_builds_a_scenario_message("cassette::scenario_request(scenario)"),
+        "the builder's own call is not a hand-built message"
+    );
+}

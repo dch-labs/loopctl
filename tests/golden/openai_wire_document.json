@@ -1,0 +1,29 @@
+{
+  "messages": [
+    {
+      "content": [
+        {
+          "text": "What does this document say?",
+          "type": "text"
+        },
+        {
+          "file": {
+            "file_data": "data:application/pdf;base64,JVBERi0xLjQK",
+            "filename": "a.pdf"
+          },
+          "type": "file"
+        },
+        {
+          "text": "Answer in one word.",
+          "type": "text"
+        }
+      ],
+      "role": "user"
+    }
+  ],
+  "model": "golden-model",
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  }
+}

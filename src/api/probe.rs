@@ -75,11 +75,11 @@ pub enum Modality {
     /// [`Document`](crate::message::MessagePart::Document) part.
     ///
     /// The Claude and Gemini families document it, and the curated table
-    /// lists it for them alone; OpenAI's chat models take files through a
-    /// separate file API rather than chat input, so their rows leave it
-    /// out. A statement about the model, not about this crate's wires —
-    /// no client in the crate carries a document part, so a pinned
-    /// document is refused at the wire by name. A model without the
+    /// lists it for them alone; OpenAI's rows leave it out, so a host that
+    /// relies on the table sends OpenAI a document's text, though the
+    /// wire carries the part. A statement about the model, not about this
+    /// crate's wires — the OpenAI, Anthropic and Gemini wires carry a
+    /// document part and Bedrock refuses it by name. A model without the
     /// modality can still read a document's *text*, sent through
     /// `loopctl::loaders`.
     Document,
@@ -401,7 +401,8 @@ impl ModelMetadata {
     /// `false` when the modalities were never stated, as when they were
     /// stated without it: a caller deciding whether to send a document
     /// part reads `input_modalities` itself to tell "not stated" (the
-    /// wire refuses the part by name) from "stated without" (refuse
+    /// wire decides: the OpenAI, Anthropic and Gemini clients carry the
+    /// part, Bedrock refuses it by name) from "stated without" (refuse
     /// before the wire, naming the model).
     ///
     /// # Example

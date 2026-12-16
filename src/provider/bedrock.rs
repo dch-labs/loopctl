@@ -1308,6 +1308,28 @@ fn parse_headers(bytes: &[u8]) -> Vec<(String, String)> {
     out
 }
 
+/// Refuse every part Bedrock's `path` cannot carry, before a body is built.
+///
+/// Both paths refuse a document. The Anthropic path carries a user image
+/// through the shared Messages converter; the Converse path refuses every
+/// image, since its translation has no shape for one. A refusal names the
+/// path, so a host reads which request shape to change.
+///
+/// # Errors
+///
+/// [`ApiError::config_validation`] naming the path, for the first part it
+/// cannot carry.
+fn refuse_uncarried(
+    messages: &[crate::message::Message],
+    path: BedrockPath,
+) -> Result<(), ApiError> {
+    let (carried, wire) = match path {
+        BedrockPath::Anthropic => (super::CarriedMedia::Images, "bedrock"),
+        BedrockPath::Converse => (super::CarriedMedia::None, "bedrock Converse path"),
+    };
+    super::ensure_carried(messages, wire, carried)
+}
+
 /// Build the Anthropic-native request body for Bedrock.
 ///
 /// Bedrock accepts the native Anthropic Messages body (system as a
@@ -2341,15 +2363,7 @@ impl ApiClient for BedrockClient {
     ) -> Pin<Box<dyn futures::Stream<Item = Result<StreamEvent, ApiError>> + Send + 'static>> {
         let model = self.model();
         let path = self.effective_path(&model);
-        let refusal = super::refuse_images_outside_user(&request.messages, "bedrock")
-            .err()
-            .or_else(|| {
-                matches!(path, BedrockPath::Converse)
-                    .then(|| super::refuse_images(&request.messages, "bedrock Converse path"))
-                    .and_then(Result::err)
-            })
-            .or_else(|| super::refuse_documents(&request.messages, "bedrock").err());
-        if let Some(error) = refusal {
+        if let Err(error) = refuse_uncarried(&request.messages, path) {
             return Box::pin(futures::stream::once(async move { Err(error) }));
         }
         let body = match path {
@@ -2439,19 +2453,7 @@ impl ApiClient for BedrockClient {
     ) -> Pin<Box<dyn Future<Output = Result<NonStreamingResponse, ApiError>> + Send + '_>> {
         let model = self.model();
         let path = self.effective_path(&model);
-        // An image outside a user message is refused as on every wire; the
-        // Converse path, which has no image translation yet, refuses every
-        // image rather than dropping one — the Anthropic path carries user
-        // images through the shared Messages converter.
-        let refusal = super::refuse_images_outside_user(&request.messages, "bedrock")
-            .err()
-            .or_else(|| {
-                matches!(path, BedrockPath::Converse)
-                    .then(|| super::refuse_images(&request.messages, "bedrock Converse path"))
-                    .and_then(Result::err)
-            })
-            .or_else(|| super::refuse_documents(&request.messages, "bedrock").err());
-        if let Some(error) = refusal {
+        if let Err(error) = refuse_uncarried(&request.messages, path) {
             return Box::pin(async move { Err(error) });
         }
         let body = match path {

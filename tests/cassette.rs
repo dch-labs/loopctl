@@ -924,6 +924,37 @@ pub struct Scenario {
     /// A request-body difference like any other: the replay client
     /// sets the same flag the recording did.
     pub stream_usage: bool,
+
+    /// Whether the user message carries [`ONE_PAGE_PDF`] beside the
+    /// prompt, as a `Document` part titled `one_page.pdf`.
+    ///
+    /// Set, the scenario pins — once recorded — the document shape each
+    /// PDF-capable wire sends: the `document` block on Anthropic,
+    /// `inlineData` on Gemini, the `file` part on OpenAI, as bytes a
+    /// provider accepted.
+    pub document: bool,
+}
+
+/// A valid one-page PDF (607 bytes) reading "One page PDF for a
+/// cassette.", as the base64 a `Document` part carries.
+///
+/// Small enough to keep a recorded body readable, real enough that a
+/// provider's PDF parser extracts its text rather than answering an
+/// empty page or an error.
+pub const ONE_PAGE_PDF: &str = "JVBERi0xLjQKJeLjz9MKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCAyNDAgODBdIC9SZXNvdXJjZXMgPDwgL0ZvbnQgPDwgL0YxIDUgMCBSID4+ID4+IC9Db250ZW50cyA0IDAgUiA+PgplbmRvYmoKNCAwIG9iago8PCAvTGVuZ3RoIDU4ID4+CnN0cmVhbQpCVCAvRjEgMTYgVGYgMjQgMzYgVGQgKE9uZSBwYWdlIFBERiBmb3IgYSBjYXNzZXR0ZS4pIFRqIEVUCmVuZHN0cmVhbQplbmRvYmoKNSAwIG9iago8PCAvVHlwZSAvRm9udCAvU3VidHlwZSAvVHlwZTEgL0Jhc2VGb250IC9IZWx2ZXRpY2EgPj4KZW5kb2JqCnhyZWYKMCA2CjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDAxNSAwMDAwMCBuIAowMDAwMDAwMDY0IDAwMDAwIG4gCjAwMDAwMDAxMjEgMDAwMDAgbiAKMDAwMDAwMDI0NiAwMDAwMCBuIAowMDAwMDAwMzU0IDAwMDAwIG4gCnRyYWlsZXIKPDwgL1NpemUgNiAvUm9vdCAxIDAgUiA+PgpzdGFydHhyZWYKNDI0CiUlRU9GCg==";
+
+/// The user message a `document` scenario sends.
+///
+/// The prompt, then the one-page PDF under its title, in part order.
+pub fn document_message(prompt: &str) -> loopctl::message::Message {
+    use loopctl::message::{Message, MessagePart, Role};
+    Message::new(
+        Role::User,
+        vec![
+            MessagePart::text(prompt),
+            MessagePart::document_pdf(Some("one_page.pdf"), ONE_PAGE_PDF),
+        ],
+    )
 }
 
 /// The fixed tool every tool-carrying scenario sends.
@@ -945,13 +976,34 @@ pub fn get_weather_tool() -> loopctl::tool::ToolSchema {
     )
 }
 
+/// The request every cassette driver sends for one scenario.
+///
+/// The record drivers, the replay driver, the battery, and the per-provider
+/// replay suites all build it here and nowhere else, because replay matches
+/// request bytes — a driver that assembled the message its own way would
+/// miss every recorded interaction. A `document` scenario carries the
+/// one-page PDF beside its prompt; a `tools` scenario carries the fixed tool.
+pub fn scenario_request(scenario: &Scenario) -> loopctl::api::StreamRequest {
+    let message = if scenario.document {
+        document_message(scenario.prompt)
+    } else {
+        loopctl::message::Message::user(scenario.prompt)
+    };
+    let mut request = loopctl::api::StreamRequest::new(vec![message]);
+    if scenario.tools {
+        request = request.with_tools(Some(vec![get_weather_tool()]));
+    }
+    request
+}
+
 /// The scenario set the record driver and replay suites share.
 ///
 /// The `openai-compat` scenarios are recorded against a local Ollama
 /// (`http://localhost:11434/v1`) — local wire shapes drift the most
 /// across server versions, which is exactly what the guard exists for.
-/// The `anthropic` and `gemini` scenarios record against the real
-/// clouds and need credentials.
+/// The `anthropic`, `gemini` and `openai` scenarios record against the
+/// real clouds and need credentials; each holds a `document_pdf`
+/// scenario, to pin that wire's PDF shape once recorded.
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
@@ -961,6 +1013,7 @@ pub fn scenarios() -> Vec<Scenario> {
             prompt: "Say hello in exactly 3 words.",
             tools: false,
             stream_usage: true,
+            document: false,
         },
         Scenario {
             provider: "openai-compat",
@@ -969,6 +1022,7 @@ pub fn scenarios() -> Vec<Scenario> {
             prompt: "Use the get_weather tool to check the weather in Paris.",
             tools: true,
             stream_usage: true,
+            document: false,
         },
         Scenario {
             provider: "anthropic",
@@ -977,6 +1031,7 @@ pub fn scenarios() -> Vec<Scenario> {
             prompt: "Say hello in exactly 3 words.",
             tools: false,
             stream_usage: false,
+            document: false,
         },
         Scenario {
             provider: "gemini",
@@ -985,6 +1040,7 @@ pub fn scenarios() -> Vec<Scenario> {
             prompt: "Say hello in exactly 3 words.",
             tools: false,
             stream_usage: false,
+            document: false,
         },
         Scenario {
             provider: "openai",
@@ -993,6 +1049,7 @@ pub fn scenarios() -> Vec<Scenario> {
             prompt: "Say hello in exactly 3 words.",
             tools: false,
             stream_usage: true,
+            document: false,
         },
         Scenario {
             provider: "openai",
@@ -1001,6 +1058,7 @@ pub fn scenarios() -> Vec<Scenario> {
             prompt: "Use the get_weather tool to check the weather in Paris.",
             tools: true,
             stream_usage: true,
+            document: false,
         },
         Scenario {
             provider: "openai",
@@ -1009,6 +1067,7 @@ pub fn scenarios() -> Vec<Scenario> {
             prompt: "Say hello in exactly 3 words.",
             tools: false,
             stream_usage: true,
+            document: false,
         },
         Scenario {
             provider: "openai",
@@ -1017,6 +1076,7 @@ pub fn scenarios() -> Vec<Scenario> {
             prompt: "Say hello in exactly 3 words.",
             tools: false,
             stream_usage: true,
+            document: false,
         },
         Scenario {
             provider: "anthropic",
@@ -1025,6 +1085,7 @@ pub fn scenarios() -> Vec<Scenario> {
             prompt: "Use the get_weather tool to check the weather in Paris.",
             tools: true,
             stream_usage: false,
+            document: false,
         },
         Scenario {
             provider: "anthropic",
@@ -1033,6 +1094,7 @@ pub fn scenarios() -> Vec<Scenario> {
             prompt: "Say hello in exactly 3 words.",
             tools: false,
             stream_usage: false,
+            document: false,
         },
         Scenario {
             provider: "gemini",
@@ -1041,6 +1103,7 @@ pub fn scenarios() -> Vec<Scenario> {
             prompt: "Use the get_weather tool to check the weather in Paris.",
             tools: true,
             stream_usage: false,
+            document: false,
         },
         Scenario {
             provider: "gemini",
@@ -1049,6 +1112,7 @@ pub fn scenarios() -> Vec<Scenario> {
             prompt: "Say hello in exactly 3 words.",
             tools: false,
             stream_usage: false,
+            document: false,
         },
         Scenario {
             provider: "deepseek",
@@ -1057,6 +1121,7 @@ pub fn scenarios() -> Vec<Scenario> {
             prompt: "Say hello in exactly 3 words.",
             tools: false,
             stream_usage: true,
+            document: false,
         },
         Scenario {
             provider: "grok",
@@ -1065,6 +1130,7 @@ pub fn scenarios() -> Vec<Scenario> {
             prompt: "Say hello in exactly 3 words.",
             tools: false,
             stream_usage: true,
+            document: false,
         },
         Scenario {
             provider: "zai",
@@ -1073,6 +1139,7 @@ pub fn scenarios() -> Vec<Scenario> {
             prompt: "Say hello in exactly 3 words.",
             tools: false,
             stream_usage: false,
+            document: false,
         },
         // Local Ollama conformance fixtures: recorded without any cloud
         // credential, so every contract family has ground truth that a
@@ -1085,6 +1152,7 @@ pub fn scenarios() -> Vec<Scenario> {
             prompt: "Say hello in exactly 3 words.",
             tools: false,
             stream_usage: false,
+            document: false,
         },
         Scenario {
             provider: "openai-compat",
@@ -1093,6 +1161,7 @@ pub fn scenarios() -> Vec<Scenario> {
             prompt: "Say hello in exactly 3 words.",
             tools: false,
             stream_usage: true,
+            document: false,
         },
         Scenario {
             provider: "openai-compat",
@@ -1101,6 +1170,34 @@ pub fn scenarios() -> Vec<Scenario> {
             prompt: "Say hello in exactly 3 words.",
             tools: false,
             stream_usage: true,
+            document: false,
+        },
+        Scenario {
+            provider: "anthropic",
+            name: "document_pdf",
+            model: "claude-sonnet-4-5",
+            prompt: "In one short sentence, what does the attached document say?",
+            tools: false,
+            stream_usage: false,
+            document: true,
+        },
+        Scenario {
+            provider: "gemini",
+            name: "document_pdf",
+            model: "gemini-3.5-flash",
+            prompt: "In one short sentence, what does the attached document say?",
+            tools: false,
+            stream_usage: false,
+            document: true,
+        },
+        Scenario {
+            provider: "openai",
+            name: "document_pdf",
+            model: "gpt-4.1-mini",
+            prompt: "In one short sentence, what does the attached document say?",
+            tools: false,
+            stream_usage: true,
+            document: true,
         },
     ]
 }

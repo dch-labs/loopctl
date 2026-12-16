@@ -1,0 +1,21 @@
+{
+  "contents": [
+    {
+      "parts": [
+        {
+          "text": "What does this document say?"
+        },
+        {
+          "inlineData": {
+            "data": "JVBERi0xLjQK",
+            "mimeType": "application/pdf"
+          }
+        },
+        {
+          "text": "Answer in one word."
+        }
+      ],
+      "role": "user"
+    }
+  ]
+}

@@ -55,6 +55,14 @@ use loopctl::testing::{MockApiClient, MockResponse, MockToolCall};
 use loopctl::tool::{Tool, ToolContext, ToolError, ToolOutput, ToolRegistry, ToolSchema};
 use serde_json::{Value, json};
 
+/// The scripted transport double the Bedrock refusal tests install.
+///
+/// Bedrock's builder takes no base URL, so a refusal is proven by what
+/// reaches the double rather than by a closed port.
+#[cfg(feature = "bedrock")]
+#[path = "common/scripted_transport.rs"]
+mod scripted_transport;
+
 /// An [`ApiClient`] that records every outbound call verbatim.
 ///
 /// Wraps a [`MockApiClient`] for response scripting while capturing the
@@ -1579,98 +1587,460 @@ async fn test_assistant_image_part_is_refused() {
     .await;
 }
 
-/// A request whose user message carries a document and nothing else — the
-/// natural "attach a PDF" call.
+/// The bytes every document scenario attaches, as base64: `%PDF-1.4`
+/// and a newline.
 ///
-/// No wire carries a document, so every wire refuses it before the body is
-/// built rather than sending the message with no content at all, which a
-/// provider rejects without naming the document.
-fn document_request() -> StreamRequest {
-    StreamRequest::new(vec![loopctl::message::Message::new(
-        loopctl::message::Role::User,
-        vec![loopctl::message::MessagePart::document_pdf(
-            Some("a.pdf"),
-            "JVBERi0=",
-        )],
-    )])
+/// A PDF-shaped prefix and nothing more — no objects, no `xref` — which
+/// is all a golden needs: it compares the bytes the wire sends and never
+/// asks a provider's parser to read them. The cassette scenarios carry a
+/// real one-page PDF for the provider that does.
+const ONE_PAGE_PDF: &str = "JVBERi0xLjQK";
+
+/// The document part every document scenario attaches.
+///
+/// The PDF-shaped prefix under the title `a.pdf`, so a golden reads the
+/// bytes and the name a wire sends without a real file in the fixture.
+fn attached_document() -> MessagePart {
+    MessagePart::document_pdf(Some("a.pdf"), ONE_PAGE_PDF)
 }
 
-/// A request whose user message carries a text and a document beside it.
-fn mixed_document_request() -> StreamRequest {
-    StreamRequest::new(vec![loopctl::message::Message::new(
-        loopctl::message::Role::User,
+/// A request whose user message carries a line of text, the one-page PDF,
+/// and a second line of text.
+///
+/// The document sits between two text parts on purpose, as the image does in
+/// [`image_request`]: a golden over this request pins the document's wire
+/// shape and its place in part order beside the text, on every wire.
+fn document_request() -> StreamRequest {
+    StreamRequest::new(vec![Message::new(
+        Role::User,
         vec![
-            loopctl::message::MessagePart::text("see attached"),
-            loopctl::message::MessagePart::document_pdf(Some("a.pdf"), "JVBERi0="),
+            MessagePart::text("What does this document say?"),
+            attached_document(),
+            MessagePart::text("Answer in one word."),
         ],
     )])
 }
 
 /// A request whose assistant message carries a document.
+///
+/// No provider accepts a document there, so every wire refuses it before
+/// the body is built.
 fn assistant_document_request() -> StreamRequest {
-    StreamRequest::new(vec![loopctl::message::Message::new(
-        loopctl::message::Role::Assistant,
-        vec![loopctl::message::MessagePart::document_pdf(
-            Some("a.pdf"),
-            "JVBERi0=",
-        )],
+    StreamRequest::new(vec![Message::new(
+        Role::Assistant,
+        vec![
+            MessagePart::text("Here is the file I meant."),
+            attached_document(),
+        ],
     )])
 }
 
-/// All four entry points of one wire refuse a document with a
-/// configuration error naming the wire, before any request leaves — alone
-/// in its message, beside a text, or in an assistant message.
-async fn assert_document_is_refused<C: ApiClient>(wire: &str, build_client: impl Fn(&str) -> C) {
-    assert_refused_on_every_entry_point(&document_request(), wire, &build_client, "a document")
-        .await;
-    assert_refused_on_every_entry_point(
-        &mixed_document_request(),
-        wire,
-        &build_client,
-        "a document beside a text",
-    )
-    .await;
-    assert_refused_on_every_entry_point(
-        &assistant_document_request(),
-        wire,
-        &build_client,
-        "a document in an assistant message",
+/// A request whose user message carries a tool call beside the document.
+///
+/// No engine builds the shape — a tool call belongs in an assistant
+/// message — and the OpenAI wire's tool-call branch would send the message
+/// without the media; every carrying wire refuses it by name instead, so
+/// the part is never stripped from a request.
+fn tool_call_beside_document_request() -> StreamRequest {
+    StreamRequest::new(vec![Message::new(
+        Role::User,
+        vec![
+            MessagePart::tool_call("call_1", "echo", json!({})),
+            MessagePart::text("run it"),
+            attached_document(),
+        ],
+    )])
+}
+
+/// A request whose user message carries a tool call beside an image.
+///
+/// The image sibling of `tool_call_beside_document_request`, pinned on the
+/// OpenAI wire alone.
+#[cfg(feature = "openai")]
+fn tool_call_beside_image_request() -> StreamRequest {
+    StreamRequest::new(vec![Message::new(
+        Role::User,
+        vec![
+            MessagePart::tool_call("call_1", "echo", json!({})),
+            MessagePart::Image {
+                source: loopctl::message::ImageSource::new_base64("image/png", ONE_PIXEL_PNG),
+            },
+        ],
+    )])
+}
+
+/// A request whose user message carries a document and whose assistant
+/// message, behind it, carries an image.
+///
+/// Bedrock's Anthropic path refuses both, by different rules — the
+/// document by the wire, the image by its role — so the pair pins which
+/// one the refusal names: the first in message order. A wire that carries
+/// documents refuses only the image, which pins that the document passed.
+#[cfg(any(feature = "anthropic", feature = "bedrock"))]
+fn document_then_assistant_image_request() -> StreamRequest {
+    StreamRequest::new(vec![
+        Message::new(
+            Role::User,
+            vec![
+                MessagePart::text("What does this document say?"),
+                attached_document(),
+            ],
+        ),
+        Message::new(
+            Role::Assistant,
+            vec![MessagePart::Image {
+                source: loopctl::message::ImageSource::new_base64("image/png", ONE_PIXEL_PNG),
+            }],
+        ),
+    ])
+}
+
+/// [`document_then_assistant_image_request`] with its two messages swapped.
+///
+/// The assistant image now comes first, so it names the refusal where the
+/// document did.
+#[cfg(feature = "bedrock")]
+fn assistant_image_then_document_request() -> StreamRequest {
+    let mut messages = document_then_assistant_image_request().messages;
+    messages.swap(0, 1);
+    StreamRequest::new(messages)
+}
+
+/// Every entry point of one wire refuses `request` with a configuration
+/// error naming the wire and each of `needles`, before any request leaves.
+///
+/// The base URL points at a closed port on purpose, as in
+/// [`assert_refused_on_every_entry_point`]: a wire that let the part through
+/// would answer with a transport error, which is not the configuration error
+/// this asserts.
+async fn assert_refusal_names<C: ApiClient>(
+    request: &StreamRequest,
+    wire: &str,
+    build_client: impl Fn(&str) -> C,
+    what: &str,
+    needles: &[&str],
+) {
+    let message = refusal_message(request, &build_client).await;
+    for needle in needles {
+        assert!(
+            message.contains(needle),
+            "{wire}: {what}: the refusal names {needle}, got {message:?}"
+        );
+    }
+    assert_refused_on_every_entry_point(request, wire, |base| build_client(base), what).await;
+}
+
+/// The configuration error one wire refuses `request` with.
+///
+/// Read through the non-streaming entry point, which refuses before any
+/// request leaves; the caller asserts on the words the refusal names.
+async fn refusal_message<C: ApiClient>(
+    request: &StreamRequest,
+    build_client: impl Fn(&str) -> C,
+) -> String {
+    let client = build_client("http://127.0.0.1:9");
+    let error = client
+        .create_message(request)
+        .await
+        .expect_err("the request is refused before the wire");
+    let ApiError::Config(message) = &error else {
+        panic!("a configuration error, got {error:?}");
+    };
+    message.clone()
+}
+
+/// A Bedrock client factory on the scripted transport for one path.
+///
+/// Bedrock's builder takes no base URL, so the base every other wire's
+/// factory takes is ignored; the double answers an empty `200`, which a
+/// request that slipped a refusal fails to parse as something other than
+/// the configuration error the refusal tests assert.
+#[cfg(feature = "bedrock")]
+fn bedrock_on(
+    scripted: &Arc<scripted_transport::ScriptedTransport>,
+    path: loopctl::provider::bedrock::BedrockPath,
+) -> impl Fn(&str) -> loopctl::provider::bedrock::BedrockClient {
+    use loopctl::transport::HttpTransport;
+
+    let shared: Arc<scripted_transport::ScriptedTransport> = Arc::clone(scripted);
+    let transport: Arc<dyn HttpTransport> = shared;
+    move |_: &str| {
+        loopctl::provider::bedrock::BedrockClient::builder()
+            .region("us-east-1")
+            .access_key_id("AKIA_TEST")
+            .secret_access_key("secret")
+            .model("refusal-model")
+            .path(path)
+            .with_transport(Arc::clone(&transport))
+            .build()
+            .expect("the bedrock client builds")
+    }
+}
+
+#[cfg(feature = "openai")]
+fn openai_builder(key: &str, base: &str, model: &str) -> loopctl::provider::OpenAiClient {
+    loopctl::provider::OpenAiClient::builder()
+        .with_api_key(key)
+        .with_base_url(format!("{base}/v1"))
+        .with_model(model)
+        .build()
+        .expect("the openai client builds")
+}
+
+#[cfg(feature = "anthropic")]
+fn anthropic_builder(key: &str, base: &str, model: &str) -> loopctl::provider::AnthropicClient {
+    loopctl::provider::AnthropicClient::builder()
+        .with_api_key(key)
+        .with_base_url(base.to_string())
+        .with_model(model)
+        .build()
+        .expect("the anthropic client builds")
+}
+
+#[cfg(feature = "gemini")]
+fn gemini_builder(key: &str, base: &str, model: &str) -> loopctl::provider::GeminiClient {
+    loopctl::provider::GeminiClient::builder()
+        .with_api_key(key)
+        .with_base_url(format!("{base}/v1beta"))
+        .with_model(model)
+        .build()
+        .expect("the gemini client builds")
+}
+
+#[tokio::test]
+#[cfg(feature = "openai")]
+async fn test_openai_request_carries_file_part() {
+    golden_wire_body_with_request(
+        "openai_wire_document",
+        |base| openai_builder("golden-key", base, "golden-model"),
+        document_request(),
     )
     .await;
 }
 
 #[tokio::test]
-async fn test_document_part_is_refused() {
+#[cfg(feature = "anthropic")]
+async fn test_anthropic_request_carries_pdf_blocks() {
+    golden_wire_body_with_request(
+        "anthropic_wire_document",
+        |base| anthropic_builder("golden-key", base, "golden-model"),
+        document_request(),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[cfg(feature = "gemini")]
+async fn test_gemini_request_carries_inline_data_for_pdf() {
+    golden_wire_body_with_request(
+        "gemini_wire_document",
+        |base| gemini_builder("golden-key", base, "golden-model"),
+        document_request(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_assistant_document_part_is_refused_on_every_wire() {
     #[cfg(feature = "openai")]
-    assert_document_is_refused("openai", |base| {
-        loopctl::provider::OpenAiClient::builder()
-            .with_api_key("refusal-key")
-            .with_base_url(format!("{base}/v1"))
-            .with_model("refusal-model")
-            .build()
-            .expect("the openai client builds")
-    })
+    assert_refusal_names(
+        &assistant_document_request(),
+        "openai",
+        |base| openai_builder("refusal-key", base, "refusal-model"),
+        "a document in an assistant message",
+        &["document", "assistant"],
+    )
     .await;
     #[cfg(feature = "anthropic")]
-    assert_document_is_refused("anthropic", |base| {
-        loopctl::provider::AnthropicClient::builder()
-            .with_api_key("refusal-key")
-            .with_base_url(base.to_string())
-            .with_model("refusal-model")
-            .build()
-            .expect("the anthropic client builds")
-    })
+    assert_refusal_names(
+        &assistant_document_request(),
+        "anthropic",
+        |base| anthropic_builder("refusal-key", base, "refusal-model"),
+        "a document in an assistant message",
+        &["document", "assistant"],
+    )
     .await;
     #[cfg(feature = "gemini")]
-    assert_document_is_refused("gemini", |base| {
-        loopctl::provider::GeminiClient::builder()
-            .with_api_key("refusal-key")
-            .with_base_url(format!("{base}/v1beta"))
-            .with_model("refusal-model")
-            .build()
-            .expect("the gemini client builds")
-    })
+    assert_refusal_names(
+        &assistant_document_request(),
+        "gemini",
+        |base| gemini_builder("refusal-key", base, "refusal-model"),
+        "a document in an assistant message",
+        &["document", "assistant"],
+    )
     .await;
+}
+
+#[tokio::test]
+async fn test_a_media_part_beside_a_tool_call_is_refused_by_name() {
+    #[cfg(feature = "openai")]
+    assert_refusal_names(
+        &tool_call_beside_document_request(),
+        "openai",
+        |base| openai_builder("refusal-key", base, "refusal-model"),
+        "a document beside a tool call",
+        &["document", "tool call", "user"],
+    )
+    .await;
+    #[cfg(feature = "openai")]
+    assert_refusal_names(
+        &tool_call_beside_image_request(),
+        "openai",
+        |base| openai_builder("refusal-key", base, "refusal-model"),
+        "an image beside a tool call",
+        &["image", "tool call", "user"],
+    )
+    .await;
+    #[cfg(feature = "anthropic")]
+    assert_refusal_names(
+        &tool_call_beside_document_request(),
+        "anthropic",
+        |base| anthropic_builder("refusal-key", base, "refusal-model"),
+        "a document beside a tool call",
+        &["document", "tool call", "user"],
+    )
+    .await;
+    #[cfg(feature = "gemini")]
+    assert_refusal_names(
+        &tool_call_beside_document_request(),
+        "gemini",
+        |base| gemini_builder("refusal-key", base, "refusal-model"),
+        "a document beside a tool call",
+        &["document", "tool call", "user"],
+    )
+    .await;
+}
+
+#[cfg(any(feature = "anthropic", feature = "bedrock"))]
+#[tokio::test]
+async fn test_the_first_uncarried_part_in_message_order_names_the_refusal() {
+    #[cfg(feature = "anthropic")]
+    {
+        let carrying_wire =
+            refusal_message(&document_then_assistant_image_request(), &|base: &str| {
+                anthropic_builder("refusal-key", base, "refusal-model")
+            })
+            .await;
+        assert!(
+            carrying_wire.contains("image") && !carrying_wire.contains("document"),
+            "on a wire that carries documents the user document passes and the assistant image behind it names the refusal, as before: {carrying_wire:?}"
+        );
+    }
+    #[cfg(feature = "bedrock")]
+    {
+        use loopctl::provider::bedrock::BedrockPath;
+
+        let scripted = scripted_transport::ScriptedTransport::shared(Vec::new());
+        let anthropic_path = bedrock_on(&scripted, BedrockPath::Anthropic);
+        let document_first =
+            refusal_message(&document_then_assistant_image_request(), &anthropic_path).await;
+        assert!(
+            document_first.contains("document") && !document_first.contains("image"),
+            "the user message comes first, so its document names the refusal, not the assistant image behind it: {document_first:?}"
+        );
+        let image_first =
+            refusal_message(&assistant_image_then_document_request(), &anthropic_path).await;
+        assert!(
+            image_first.contains("image") && !image_first.contains("document"),
+            "the assistant message comes first, so its image names the refusal, not the user document behind it: {image_first:?}"
+        );
+        assert_refused_on_every_entry_point(
+            &document_then_assistant_image_request(),
+            "bedrock",
+            anthropic_path,
+            "a media part the wire cannot carry",
+        )
+        .await;
+        assert!(
+            scripted.seen().is_empty(),
+            "a refusal leaves nothing for the transport; {} request(s) reached it",
+            scripted.seen().len()
+        );
+    }
+}
+
+#[cfg(feature = "bedrock")]
+#[tokio::test]
+async fn test_bedrock_refuses_media_parts_loudly() {
+    use loopctl::provider::bedrock::BedrockPath;
+
+    let scripted = scripted_transport::ScriptedTransport::shared(Vec::new());
+    for path in [BedrockPath::Anthropic, BedrockPath::Converse] {
+        assert_refusal_names(
+            &document_request(),
+            "bedrock",
+            bedrock_on(&scripted, path),
+            "a document on Bedrock",
+            &["document", "bedrock"],
+        )
+        .await;
+        assert_refusal_names(
+            &assistant_document_request(),
+            "bedrock",
+            bedrock_on(&scripted, path),
+            "a document in an assistant message on Bedrock",
+            &["document", "assistant", "bedrock"],
+        )
+        .await;
+    }
+    assert_refusal_names(
+        &image_request(),
+        "bedrock",
+        bedrock_on(&scripted, BedrockPath::Converse),
+        "an image on the Converse path",
+        &["image", "Converse"],
+    )
+    .await;
+    assert!(
+        scripted.seen().is_empty(),
+        "a refusal leaves nothing for the transport; {} request(s) reached it — the double \
+         answers an empty 200, so a refusal that regressed would already have failed above \
+         as something other than a configuration error",
+        scripted.seen().len()
+    );
+}
+
+#[test]
+fn test_existing_goldens_unchanged() {
+    let mut files: Vec<String> = std::fs::read_dir(golden_dir())
+        .expect("the golden directory lists")
+        .filter_map(|entry| {
+            let path = entry.expect("each golden entry reads").path();
+            let is_json = path.extension().is_some_and(|ext| ext == "json");
+            is_json.then(|| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })?
+        })
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            "anthropic_wire.json",
+            "anthropic_wire_document.json",
+            "anthropic_wire_effort.json",
+            "anthropic_wire_image.json",
+            "constrained_decode.json",
+            "effort_injected.json",
+            "fallback_routed.json",
+            "gemini_wire.json",
+            "gemini_wire_document.json",
+            "gemini_wire_effort.json",
+            "gemini_wire_image.json",
+            "gemini_wire_reasoning.json",
+            "memory_injected.json",
+            "minimal_chat.json",
+            "multi_turn_tool_results.json",
+            "openai_wire.json",
+            "openai_wire_document.json",
+            "openai_wire_effort.json",
+            "openai_wire_image.json",
+            "session_scoped_reasoning.json",
+            "system_tools.json",
+        ],
+        "a golden is added, renamed, or removed on purpose: update this list in the same change"
+    );
 }
 
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]

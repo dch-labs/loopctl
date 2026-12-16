@@ -20418,6 +20418,58 @@ struct ModalityClient {
 
     /// How many times the engine asked for the model's metadata.
     metadata_calls: Arc<AtomicUsize>,
+
+    /// The model each `*_with_options` request named, in call order.
+    served_models: Arc<Mutex<Vec<Option<String>>>>,
+
+    /// A default to switch the client to while a metadata lookup is in
+    /// flight — another holder of the shared client at work.
+    switch_during_lookup: Option<String>,
+
+    /// How many times the mid-lookup switch ran.
+    switches: Arc<AtomicUsize>,
+
+    /// Whether the client honours a per-request model, as the shipped
+    /// wires do; one that does not refuses a named model as the trait's
+    /// defaults do.
+    accepts_model_override: bool,
+}
+
+impl ModalityClient {
+    /// Switch the default to `model` while the next metadata lookup is
+    /// awaited, standing in for another holder of the shared client.
+    #[cfg(feature = "streaming")]
+    fn switching_during_lookup_to(mut self, model: &str) -> Self {
+        self.switch_during_lookup = Some(model.to_string());
+        self
+    }
+
+    /// Refuse a named model the way the trait's defaults do.
+    #[cfg(feature = "streaming")]
+    fn without_model_override_support(mut self) -> Self {
+        self.accepts_model_override = false;
+        self
+    }
+
+    /// The model each `*_with_options` request named, in call order.
+    #[cfg(feature = "streaming")]
+    fn served_models(&self) -> Arc<Mutex<Vec<Option<String>>>> {
+        Arc::clone(&self.served_models)
+    }
+
+    /// How many times the mid-lookup switch ran.
+    #[cfg(feature = "streaming")]
+    fn switches(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.switches)
+    }
+
+    /// The error a client without per-request model support answers a
+    /// named model with, or `None` when the options ride as they are.
+    fn refused_option(&self, options: &crate::structured::RequestOptions) -> Option<ApiError> {
+        (!self.accepts_model_override)
+            .then(|| crate::api::unsupported_options_error(options))
+            .flatten()
+    }
 }
 
 impl ApiClient for ModalityClient {
@@ -20427,11 +20479,18 @@ impl ApiClient for ModalityClient {
     fn set_model(&self, model: &str) -> bool {
         self.inner.set_model(model)
     }
+    fn supports_model_override(&self) -> bool {
+        self.accepts_model_override
+    }
     fn model_metadata(
         &self,
         _model: &str,
     ) -> Pin<Box<dyn Future<Output = crate::api::probe::ModelMetadata> + Send + '_>> {
         self.metadata_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(to) = &self.switch_during_lookup {
+            assert!(self.inner.set_model(to), "the mid-lookup switch lands");
+            self.switches.fetch_add(1, Ordering::SeqCst);
+        }
         let metadata = match &self.modalities {
             Some(modalities) => crate::api::probe::ModelMetadata::unreported()
                 .with_input_modalities(modalities.clone()),
@@ -20439,12 +20498,41 @@ impl ApiClient for ModalityClient {
         };
         Box::pin(async move { metadata })
     }
+    fn stream_messages_with_options(
+        &self,
+        request: &crate::api::StreamRequest,
+        options: crate::structured::RequestOptions,
+    ) -> Pin<Box<dyn futures::Stream<Item = Result<StreamEvent, ApiError>> + Send + 'static>> {
+        self.served_models
+            .lock()
+            .unwrap()
+            .push(options.model.clone());
+        if let Some(error) = self.refused_option(&options) {
+            return Box::pin(futures::stream::once(async move { Err(error) }));
+        }
+        self.stream_messages(request)
+    }
     fn stream_messages(
         &self,
         request: &crate::api::StreamRequest,
     ) -> Pin<Box<dyn futures::Stream<Item = Result<StreamEvent, ApiError>> + Send + 'static>> {
         self.seen.lock().unwrap().push(request.clone());
         self.inner.stream_messages(request)
+    }
+    fn create_message_with_options(
+        &self,
+        request: &crate::api::StreamRequest,
+        options: crate::structured::RequestOptions,
+    ) -> Pin<Box<dyn Future<Output = Result<crate::api::NonStreamingResponse, ApiError>> + Send + '_>>
+    {
+        self.served_models
+            .lock()
+            .unwrap()
+            .push(options.model.clone());
+        if let Some(error) = self.refused_option(&options) {
+            return Box::pin(async move { Err(error) });
+        }
+        self.create_message(request)
     }
     fn create_message(
         &self,
@@ -20473,6 +20561,10 @@ fn modality_client(
             modalities,
             seen: Arc::clone(&seen),
             metadata_calls: Arc::clone(&metadata_calls),
+            served_models: Arc::new(Mutex::new(Vec::new())),
+            switch_during_lookup: None,
+            switches: Arc::new(AtomicUsize::new(0)),
+            accepts_model_override: true,
         },
         seen,
         metadata_calls,
@@ -20498,6 +20590,79 @@ fn document_pinned_agent(
         seen,
         metadata_calls,
     )
+}
+
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn a_document_turn_leaves_under_the_model_whose_modalities_were_checked() {
+    for mode in [TurnMode::Streaming, TurnMode::NonStreaming] {
+        let (client, seen, asked) = modality_client("unreported-model", None);
+        client.inner.add_text_response("read it");
+        let served_models = client.served_models();
+        let switches = client.switches();
+        let client = client.switching_during_lookup_to("curated-text-only");
+        let document =
+            crate::attachment::DocumentAttachment::new("spec.pdf", b"%PDF-1.5".to_vec(), 100)
+                .expect("within the cap");
+        let mut agent = BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config())
+            .with_attachment(Arc::new(document));
+        agent.set_turn_mode(mode);
+        agent
+            .run("what does the spec say?", &RunConfig::default())
+            .await
+            .expect("the document turn is served under the checked model");
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            1,
+            "{mode:?}: one lookup, for the default the loop read"
+        );
+        assert_eq!(
+            switches.load(Ordering::SeqCst),
+            1,
+            "{mode:?}: the default switched while the lookup was in flight"
+        );
+        assert_eq!(
+            served_models.lock().unwrap().as_slice(),
+            [Some("unreported-model".to_string())],
+            "{mode:?}: the request names the model whose modalities were checked, whatever default the client holds by then"
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "{mode:?}: one request reached the client"
+        );
+    }
+}
+
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn a_client_without_model_overrides_keeps_a_document_turn_unbound() {
+    for mode in [TurnMode::Streaming, TurnMode::NonStreaming] {
+        let (client, seen, _) = modality_client("unreported-model", None);
+        client.inner.add_text_response("read it");
+        let served_models = client.served_models();
+        let client = client.without_model_override_support();
+        let document =
+            crate::attachment::DocumentAttachment::new("spec.pdf", b"%PDF-1.5".to_vec(), 100)
+                .expect("within the cap");
+        let mut agent = BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config())
+            .with_attachment(Arc::new(document));
+        agent.set_turn_mode(mode);
+        agent
+            .run("what does the spec say?", &RunConfig::default())
+            .await
+            .expect("a client that cannot name a model per request is sent the request as it came");
+        assert_eq!(
+            served_models.lock().unwrap().as_slice(),
+            [None],
+            "{mode:?}: nothing was bound that the client would refuse"
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "{mode:?}: one request reached the client"
+        );
+    }
 }
 
 /// A tool that offers a document to the run's steering slot while its
@@ -20593,7 +20758,9 @@ async fn test_engine_refuses_a_document_for_a_model_without_the_modality() {
     agent
         .run("what does the spec say?", &RunConfig::default())
         .await
-        .expect("unreported modalities are not a refusal; the wire refuses the part by name");
+        .expect(
+            "unreported modalities are not a refusal; the part is the wire's to carry or refuse",
+        );
     assert_eq!(
         seen.lock().unwrap().len(),
         1,

@@ -514,11 +514,14 @@ pub enum MessagePart {
     /// Serialized as
     /// `{"type":"document","source":{"data":"…"},"media_type":"pdf"}`,
     /// with `title` present only when one was given. Like an image, a
-    /// document part is only valid in [`Role::User`] messages. No provider
-    /// wire carries a document: a request that includes one is refused
-    /// before the wire with a configuration error naming the wire, so a
-    /// request never reaches a model without the document the host
-    /// attached.
+    /// document part is only valid in [`Role::User`] messages, where the
+    /// OpenAI, Anthropic and Gemini wires carry it — as a `file` part, a
+    /// `document` block, and `inlineData` respectively, in part order
+    /// beside the text. Anywhere else, and on Bedrock at either path, a
+    /// request that includes one is refused before the wire with
+    /// [`ApiError::config_validation`](crate::api::error::ApiError::config_validation)
+    /// naming the wire, so a request never reaches a model without the
+    /// document the host attached.
     #[serde(rename = "document")]
     Document {
         /// The document's bytes and nothing else, in standard base64.

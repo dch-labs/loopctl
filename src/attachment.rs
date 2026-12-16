@@ -78,10 +78,10 @@ pub enum AttachmentKind {
     /// Durable the way a host's pinned file is durable, and steadier
     /// than the agent's file focus: it rides after the memories and
     /// ahead of the files, so the heavier part follows the facts it
-    /// elaborates and the volatile paths still trail it. No client in
-    /// this crate carries a document part: a pinned document that passes
-    /// the engine's modality check is refused at the wire by name, and
-    /// `loopctl::loaders` is the path that reaches a model as text.
+    /// elaborates and the volatile paths still trail it. The OpenAI,
+    /// Anthropic and Gemini clients carry the part to the wire and Bedrock
+    /// refuses it by name; `loopctl::loaders` is the path that reaches a
+    /// model as text.
     Document,
 
     /// The live task list.
@@ -263,10 +263,11 @@ fn truncated_contents(contents: &str) -> String {
 ///
 /// The bytes ride every request as standard base64 under the document's
 /// title, for a model that reads documents rather than a text rendering
-/// of them. No client in this crate carries a document part: a pinned
-/// document that passes the engine's modality check is refused at the
-/// wire with a configuration error naming the wire, and the text path,
-/// `loopctl::loaders`, is the one that reaches a model. Pinned through
+/// of them. The OpenAI, Anthropic and Gemini clients carry the part to
+/// the wire — a `file` part, a `document` block, an `inlineData` — and
+/// Bedrock refuses it with a configuration error naming the wire, before
+/// any bytes leave; a model without the modality reads the text path,
+/// `loopctl::loaders`, instead. Pinned through
 /// [`new`](Self::new), which enforces a byte cap so a host cannot pin a
 /// file the wire would reject turn after turn, or through
 /// [`from_bytes`](Self::from_bytes) under the `pdf` feature, which also

@@ -545,6 +545,10 @@ impl ApiClient for GeminiClient {
         self.base_url.clone()
     }
 
+    fn supports_model_override(&self) -> bool {
+        true
+    }
+
     fn set_model(&self, model: &str) -> bool {
         if model.trim().is_empty() {
             return false;
@@ -610,9 +614,11 @@ impl ApiClient for GeminiClient {
         request: &crate::api::StreamRequest,
     ) -> Pin<Box<dyn Future<Output = Result<crate::api::NonStreamingResponse, ApiError>> + Send + '_>>
     {
-        if let Err(error) = super::refuse_images_outside_user(&request.messages, "gemini")
-            .and_then(|()| super::refuse_documents(&request.messages, "gemini"))
-        {
+        if let Err(error) = super::ensure_carried(
+            &request.messages,
+            "gemini",
+            super::CarriedMedia::ImagesAndDocuments,
+        ) {
             return Box::pin(async move { Err(error) });
         }
         let system = request.system.clone();
@@ -669,9 +675,12 @@ impl ApiClient for GeminiClient {
                 Err(strict_unsupported_error("Gemini"))
             }));
         }
-        if let Err(error) = super::refuse_images_outside_user(&request.messages, "gemini")
-            .and_then(|()| super::refuse_documents(&request.messages, "gemini"))
-            .and_then(|()| super::refuse_provider_tools(&options))
+        if let Err(error) = super::ensure_carried(
+            &request.messages,
+            "gemini",
+            super::CarriedMedia::ImagesAndDocuments,
+        )
+        .and_then(|()| super::refuse_provider_tools(&options))
         {
             return Box::pin(futures::stream::once(async move { Err(error) }));
         }
@@ -757,9 +766,12 @@ impl ApiClient for GeminiClient {
         if options.response_format.as_ref().is_some_and(|rf| rf.strict) {
             return Box::pin(async move { Err(strict_unsupported_error("Gemini")) });
         }
-        if let Err(error) = super::refuse_images_outside_user(&request.messages, "gemini")
-            .and_then(|()| super::refuse_documents(&request.messages, "gemini"))
-            .and_then(|()| super::refuse_provider_tools(&options))
+        if let Err(error) = super::ensure_carried(
+            &request.messages,
+            "gemini",
+            super::CarriedMedia::ImagesAndDocuments,
+        )
+        .and_then(|()| super::refuse_provider_tools(&options))
         {
             return Box::pin(async move { Err(error) });
         }
@@ -1279,7 +1291,9 @@ fn convert_message(m: &Message) -> Value {
 /// Convert a single [`MessagePart`] into a Gemini part JSON object.
 ///
 /// An image part rides as `inlineData`, the base64 bytes under their MIME
-/// type. A `Thinking` part carrying a signature rides back in Gemini's own
+/// type, and a PDF document the same way under `application/pdf` — this
+/// wire has no field for a document's title, so the label stays a host-side
+/// display name. A `Thinking` part carrying a signature rides back in Gemini's own
 /// thought shape — the text, `thought: true`, and the `thoughtSignature`
 /// verbatim — booked as `native`, because a signed summary is the
 /// continuity token a reasoning model needs returned on the next request.
@@ -1298,7 +1312,11 @@ fn convert_part(p: &MessagePart) -> Option<Value> {
         MessagePart::Image { source } => Some(serde_json::json!({
             "inlineData": {"mimeType": source.media_type, "data": source.data}
         })),
-        MessagePart::Document { .. } => None,
+        MessagePart::Document {
+            source, media_type, ..
+        } => Some(serde_json::json!({
+            "inlineData": {"mimeType": media_type.as_mime(), "data": source.data}
+        })),
         MessagePart::ToolCall {
             id,
             name,
@@ -5657,6 +5675,19 @@ mod tests {
             request.contains("/models/gemini-2.5-pro:streamGenerateContent")
                 && request.contains("\"thinkingBudget\":0"),
             "the off rung is mapped whatever model the request names — whether that model accepts 0 is the provider's to answer: {request}"
+        );
+    }
+
+    #[test]
+    fn supports_model_override_is_the_honest_true() {
+        let client = GeminiClient::builder()
+            .with_api_key("k")
+            .with_base_url("https://api.example.com")
+            .build()
+            .expect("client builds");
+        assert!(
+            client.supports_model_override(),
+            "the wire builds the URL around the model a request names"
         );
     }
 

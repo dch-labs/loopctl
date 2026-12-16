@@ -401,9 +401,10 @@ at runtime regardless of the default.
 ### Documents
 
 A document reaches a model either as text a loader extracted or as the bytes
-themselves in a `MessagePart::Document` part — and until a provider wire carries
-the part (none does; a request with one is refused before the wire with a
-configuration error), text is the path that works. `loopctl::loaders` turns bytes
+themselves in a `MessagePart::Document` part, which the OpenAI, Anthropic and
+Gemini wires carry (Bedrock refuses it before the wire with a configuration
+error naming the wire); text is the path that works for a model that does not
+read documents. `loopctl::loaders` turns bytes
 into pages: `TextLoader` reads any UTF-8 text file as one page and needs no
 feature, and the `pdf` feature adds `loaders::pdf::PdfLoader`, which reads a PDF
 with `lopdf` and reports one `PageText` per page — a blank or image-only page
@@ -433,10 +434,12 @@ that is not a readable, unlocked PDF. `Modality::Document` in a model's stated i
 modalities says it reads documents — the curated table lists it for the Claude and
 Gemini families — and the engine refuses a request that carries a document for a model
 whose stated modalities leave it out, naming the model and pointing at the text path
-above; a model with unreported modalities is not refused, and the wire refuses the part
-by name. No client in this crate carries a document part yet: a pinned document that
-passes the engine's check is refused at the wire with a configuration error naming the
-wire — send the extracted text meanwhile.
+above; a model with unreported modalities is not refused, and a wire that carries no
+document (Bedrock's two paths) refuses the part by name. On the three wires that carry
+it the part rides in user messages only, in part order beside the text — as a `file`
+part on OpenAI's chat wire, a `document` block on Anthropic's, and `inlineData` on
+Gemini's — and a document anywhere else is refused with a configuration error naming
+the wire and the role.
 
 ## Architecture
 

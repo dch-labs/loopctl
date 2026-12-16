@@ -1204,11 +1204,7 @@ pub async fn run_scenario(
     );
     let client: &dyn ApiClient = bundle.client.as_ref();
 
-    let mut request =
-        loopctl::api::StreamRequest::new(vec![loopctl::message::Message::user(scenario.prompt)]);
-    if scenario.tools {
-        request = request.with_tools(Some(vec![cassette::get_weather_tool()]));
-    }
+    let request = cassette::scenario_request(scenario);
     let interactions = cassette::load_interactions(profile.provider, scenario.name);
 
     let stream = if scenario.name == "model_override" {

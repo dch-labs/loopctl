@@ -182,8 +182,8 @@ impl<C: ApiClient> BareLoop<C> {
     /// what remains (`RequestBudget`), so a client that probes the wire
     /// for metadata cannot hold a turn for twice the timeout. Modalities the
     /// model never stated permit the request — unreported is not "text
-    /// only" — and the wire then refuses a document part by name, as
-    /// every client in this crate does.
+    /// only" — and a wire that carries no document (Bedrock's two paths)
+    /// then refuses the part by name; the three PDF-carrying wires send it.
     ///
     /// # Errors
     ///
@@ -235,6 +235,33 @@ impl<C: ApiClient> BareLoop<C> {
             )));
         }
         Ok(Some(started))
+    }
+
+    /// The turn's options with the model whose modalities the document
+    /// check read named on them, when the check ran and the client can
+    /// serve a named model.
+    ///
+    /// A client's default model is shared state another holder can switch
+    /// while the check awaits metadata, and a request naming no model is
+    /// built under whatever default the client holds then — so a document
+    /// cleared for one model could leave under another. A client that
+    /// honours a per-request model
+    /// ([`supports_model_override`](crate::api::ApiClient::supports_model_override))
+    /// is handed the checked model; one that does not keeps the request as
+    /// it came, since the trait's defaults refuse a named model outright.
+    /// A request that already names its model, or a turn that carried no
+    /// document, goes as it came.
+    fn options_naming_the_checked_model(
+        &self,
+        options: crate::structured::RequestOptions,
+        served: &str,
+        checked: bool,
+    ) -> crate::structured::RequestOptions {
+        if checked && options.model.is_none() && self.client.supports_model_override() {
+            options.with_model(served)
+        } else {
+            options
+        }
     }
 
     /// Build the per-turn [`StreamRequest`] shared by both turn paths.
@@ -487,6 +514,7 @@ impl<C: ApiClient> BareLoop<C> {
             Ok(lookup) => lookup,
             Err(error) => return Err(self.record_turn_failure(turn, error, &served)),
         };
+        let options = self.options_naming_the_checked_model(options, &served, lookup.is_some());
         let request = self.build_turn_request(messages, tools);
         let budget = RequestBudget::after_lookup(lookup, self.turn_timeout());
         if budget.exhausted() {
@@ -601,6 +629,7 @@ impl<C: ApiClient> BareLoop<C> {
         let lookup = self
             .refuse_unsupported_documents(&messages, &served)
             .await?;
+        let options = self.options_naming_the_checked_model(options, &served, lookup.is_some());
         let request = self.build_turn_request(messages, tools);
         let mut stream = handler.stream_turn(&*self.client, &request, options, &self.cancelled);
         let budget = RequestBudget::after_lookup(lookup, self.turn_timeout());

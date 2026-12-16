@@ -285,11 +285,7 @@ async fn drive_scenario_and_save(
     scenario: &cassette::Scenario,
     session: cassette::CassetteSession<'_>,
 ) {
-    let mut request =
-        loopctl::api::StreamRequest::new(vec![loopctl::message::Message::user(scenario.prompt)]);
-    if scenario.tools {
-        request = request.with_tools(Some(vec![cassette::get_weather_tool()]));
-    }
+    let request = cassette::scenario_request(scenario);
     let stream = client.stream_messages(&request);
     let mut stream = std::pin::pin!(stream);
     let mut events = Vec::new();
@@ -394,8 +390,7 @@ async fn record_openai_compat_model_override_cassette() {
         .build()
         .unwrap();
     let options = loopctl::structured::RequestOptions::new().with_model(scenario.model);
-    let request =
-        loopctl::api::StreamRequest::new(vec![loopctl::message::Message::user(scenario.prompt)]);
+    let request = cassette::scenario_request(&scenario);
     let stream = client.stream_messages_with_options(&request, options);
     let mut stream = std::pin::pin!(stream);
     let mut events = Vec::new();
@@ -444,8 +439,7 @@ async fn attempt_openai_compat_missing_model_cassette() {
         .with_stream_usage(scenario.stream_usage)
         .build()
         .unwrap();
-    let request =
-        loopctl::api::StreamRequest::new(vec![loopctl::message::Message::user(scenario.prompt)]);
+    let request = cassette::scenario_request(&scenario);
     let stream = client.stream_messages(&request);
     let mut stream = std::pin::pin!(stream);
     while let Some(result) = stream.next().await {
@@ -673,8 +667,7 @@ async fn attempt_rate_limit_recording<C: ApiClient>(
         cassette::CassetteSession::start(scenario.provider, scenario.name, real_base_url, &server)
             .await;
     let client = build_client(&session.base_url());
-    let request =
-        loopctl::api::StreamRequest::new(vec![loopctl::message::Message::user(scenario.prompt)]);
+    let request = cassette::scenario_request(scenario);
     let stream = client.stream_messages(&request);
     let mut stream = std::pin::pin!(stream);
     // The provider's choice, not the driver's: a 429 surfaces as an
@@ -783,8 +776,7 @@ async fn record_openai_model_override_cassette() {
     // names the scenario model, so the recorded body must carry the
     // override, not the client default.
     let options = loopctl::structured::RequestOptions::new().with_model(scenario.model);
-    let request =
-        loopctl::api::StreamRequest::new(vec![loopctl::message::Message::user(scenario.prompt)]);
+    let request = cassette::scenario_request(&scenario);
     let stream = client.stream_messages_with_options(&request, options);
     let mut stream = std::pin::pin!(stream);
     let mut events = Vec::new();

@@ -17,7 +17,7 @@
 )]
 
 use crate::cassette;
-use crate::cassette::{CassetteSession, client_base_url, get_weather_tool};
+use crate::cassette::{CassetteSession, client_base_url};
 use futures::StreamExt;
 use loopctl::api::ApiClient;
 
@@ -39,11 +39,7 @@ async fn replay(name: &str) -> (cassette::Scenario, Vec<loopctl::stream::StreamE
         .with_stream_usage(scenario.stream_usage)
         .build()
         .unwrap();
-    let mut request =
-        loopctl::api::StreamRequest::new(vec![loopctl::message::Message::user(scenario.prompt)]);
-    if scenario.tools {
-        request = request.with_tools(Some(vec![get_weather_tool()]));
-    }
+    let request = cassette::scenario_request(&scenario);
     let stream = client.stream_messages(&request);
     let mut stream = std::pin::pin!(stream);
     let mut events = Vec::new();

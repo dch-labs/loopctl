@@ -989,6 +989,10 @@ impl ApiClient for OpenAiClient {
         self.base_url.clone()
     }
 
+    fn supports_model_override(&self) -> bool {
+        true
+    }
+
     fn set_model(&self, model: &str) -> bool {
         if model.trim().is_empty() {
             return false;
@@ -1103,9 +1107,11 @@ impl ApiClient for OpenAiClient {
         &self,
         request: &crate::api::StreamRequest,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamEvent, ApiError>> + Send + 'static>> {
-        if let Err(error) = super::refuse_images_outside_user(&request.messages, "openai")
-            .and_then(|()| super::refuse_documents(&request.messages, "openai"))
-        {
+        if let Err(error) = super::ensure_carried(
+            &request.messages,
+            "openai",
+            super::CarriedMedia::ImagesAndDocuments,
+        ) {
             return Box::pin(futures::stream::once(async move { Err(error) }));
         }
         let system = request.system.clone();
@@ -1189,9 +1195,11 @@ impl ApiClient for OpenAiClient {
         request: &crate::api::StreamRequest,
     ) -> Pin<Box<dyn Future<Output = Result<crate::api::NonStreamingResponse, ApiError>> + Send + '_>>
     {
-        if let Err(error) = super::refuse_images_outside_user(&request.messages, "openai")
-            .and_then(|()| super::refuse_documents(&request.messages, "openai"))
-        {
+        if let Err(error) = super::ensure_carried(
+            &request.messages,
+            "openai",
+            super::CarriedMedia::ImagesAndDocuments,
+        ) {
             return Box::pin(async move { Err(error) });
         }
         let system = request.system.clone();
@@ -1242,9 +1250,12 @@ impl ApiClient for OpenAiClient {
         request: &crate::api::StreamRequest,
         options: crate::structured::RequestOptions,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamEvent, ApiError>> + Send + 'static>> {
-        if let Err(error) = super::refuse_images_outside_user(&request.messages, "openai")
-            .and_then(|()| super::refuse_documents(&request.messages, "openai"))
-            .and_then(|()| super::refuse_provider_tools(&options))
+        if let Err(error) = super::ensure_carried(
+            &request.messages,
+            "openai",
+            super::CarriedMedia::ImagesAndDocuments,
+        )
+        .and_then(|()| super::refuse_provider_tools(&options))
         {
             return Box::pin(futures::stream::once(async move { Err(error) }));
         }
@@ -1334,9 +1345,12 @@ impl ApiClient for OpenAiClient {
         options: crate::structured::RequestOptions,
     ) -> Pin<Box<dyn Future<Output = Result<crate::api::NonStreamingResponse, ApiError>> + Send + '_>>
     {
-        if let Err(error) = super::refuse_images_outside_user(&request.messages, "openai")
-            .and_then(|()| super::refuse_documents(&request.messages, "openai"))
-            .and_then(|()| super::refuse_provider_tools(&options))
+        if let Err(error) = super::ensure_carried(
+            &request.messages,
+            "openai",
+            super::CarriedMedia::ImagesAndDocuments,
+        )
+        .and_then(|()| super::refuse_provider_tools(&options))
         {
             return Box::pin(async move { Err(error) });
         }
@@ -2207,9 +2221,10 @@ fn reasoning_effort_label(effort: crate::structured::ThinkingEffort) -> &'static
 /// (Anthropic's wire format is the one that carries an explicit flag).
 /// Thinking parts ride only when `replay_reasoning` is set, joined in
 /// part order into the assistant's `reasoning_content`; an image part rides
-/// in a user message as an `image_url` data URL, in part order beside the
-/// text ([`user_content`]) — one anywhere else is refused before the body
-/// is built.
+/// in a user message as an `image_url` data URL and a document as a `file`
+/// part whose `file_data` is a data URL under its media type, each in part
+/// order beside the text ([`user_content`]) — one anywhere else is refused
+/// before the body is built.
 fn convert_message(m: &Message, replay_reasoning: bool) -> Vec<Value> {
     let role = match m.role {
         Role::User => "user",
@@ -2220,7 +2235,7 @@ fn convert_message(m: &Message, replay_reasoning: bool) -> Vec<Value> {
     let mut tool_calls: Vec<Value> = Vec::new();
     let mut tool_results: Vec<Value> = Vec::new();
     let mut reasoning_parts: Vec<String> = Vec::new();
-    let mut has_image = false;
+    let mut has_media = false;
 
     for p in &m.parts {
         match p {
@@ -2254,8 +2269,7 @@ fn convert_message(m: &Message, replay_reasoning: bool) -> Vec<Value> {
                 super::record_reasoning_block("skipped");
                 super::record_reasoning_skip();
             }
-            MessagePart::Image { .. } => has_image = true,
-            MessagePart::Document { .. } => {}
+            MessagePart::Image { .. } | MessagePart::Document { .. } => has_media = true,
         }
     }
 
@@ -2271,10 +2285,10 @@ fn convert_message(m: &Message, replay_reasoning: bool) -> Vec<Value> {
         }
         vec![message]
     } else if !tool_results.is_empty() {
-        if !text_parts.is_empty() || has_image {
+        if !text_parts.is_empty() || has_media {
             tool_results.push(serde_json::json!({
                 "role": "user",
-                "content": user_content(m, &text_parts.join(""), has_image),
+                "content": user_content(m, &text_parts.join(""), has_media),
             }));
         }
         if let Some(reasoning) = reasoning.as_deref() {
@@ -2287,7 +2301,7 @@ fn convert_message(m: &Message, replay_reasoning: bool) -> Vec<Value> {
     } else {
         let mut message = serde_json::json!({
             "role": role,
-            "content": user_content(m, &text_parts.join(""), has_image),
+            "content": user_content(m, &text_parts.join(""), has_media),
         });
         if let (Some(reasoning), Some(obj)) = (reasoning.as_deref(), message.as_object_mut()) {
             obj.insert(
@@ -2299,15 +2313,19 @@ fn convert_message(m: &Message, replay_reasoning: bool) -> Vec<Value> {
     }
 }
 
-/// The `content` of a user message: the joined text, or — when an image
-/// rides along — the text and image parts in part order.
+/// The `content` of a user message: the joined text, or — when an image or
+/// a document rides along — the text, image, and file parts in part order.
 ///
 /// Chat Completions carries an image as an `image_url` whose URL is a data
-/// URL of the base64 bytes under their media type, so a message with one
-/// switches from the plain string to the parts array; every message
-/// without an image keeps the string it always serialized to.
-fn user_content(m: &Message, text: &str, has_image: bool) -> Value {
-    if !has_image {
+/// URL of the base64 bytes under their media type, and a PDF document as a
+/// `file` part whose `file_data` is the same kind of data URL under
+/// `application/pdf`, with a `filename` beside it — the wire requires one,
+/// so an untitled document is named `document.pdf`; a host that wants its
+/// own name titles the part. A message with either switches from the plain
+/// string to the parts array; every message without keeps the string it
+/// always serialized to.
+fn user_content(m: &Message, text: &str, has_media: bool) -> Value {
+    if !has_media {
         return Value::String(text.to_string());
     }
     let parts: Vec<Value> = m
@@ -2318,6 +2336,17 @@ fn user_content(m: &Message, text: &str, has_image: bool) -> Value {
             MessagePart::Image { source } => Some(serde_json::json!({
                 "type": "image_url",
                 "image_url": { "url": format!("data:{};{},{}", source.media_type, source.encoding, source.data) },
+            })),
+            MessagePart::Document {
+                source,
+                media_type,
+                title,
+            } => Some(serde_json::json!({
+                "type": "file",
+                "file": {
+                    "filename": title.clone().unwrap_or_else(|| "document.pdf".to_string()),
+                    "file_data": format!("data:{};base64,{}", media_type.as_mime(), source.data),
+                },
             })),
             _ => None,
         })
@@ -6773,6 +6802,19 @@ mod tests {
         assert!(
             none.contains("\"reasoning_effort\":\"none\""),
             "the None rung is the wire's own off spelling: {none}"
+        );
+    }
+
+    #[test]
+    fn supports_model_override_is_the_honest_true() {
+        let client = OpenAiClient::builder()
+            .with_api_key("k")
+            .with_base_url("https://api.example.com/v1")
+            .build()
+            .expect("client builds");
+        assert!(
+            client.supports_model_override(),
+            "the wire builds the body around the model a request names"
         );
     }
 

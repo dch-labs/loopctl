@@ -294,6 +294,39 @@ pub trait ApiClient: Send + Sync {
         false
     }
 
+    /// Whether this client honours a per-request model
+    /// ([`RequestOptions::model`](crate::structured::RequestOptions::model)).
+    ///
+    /// A client that does not refuses a request naming one with a
+    /// configuration error rather than serve its own default under another
+    /// model's name. Returns `false` by default; the `openai`, `anthropic`,
+    /// and `gemini` clients override it to `true` beside the
+    /// `*_with_options` entry points that read the override, Bedrock, which
+    /// takes no per-request model, keeps the honest `false`, and the testing
+    /// mock answers `true` as it serves whatever model a request names. The
+    /// loop reads it on a document turn, to name on the request the model
+    /// whose modalities it checked for the document — a client's default is
+    /// shared state another holder can switch — and leaves a client that
+    /// cannot honour the name alone.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # #[cfg(feature = "testing")]
+    /// # fn example() {
+    /// # use loopctl::api::ApiClient;
+    /// let mock = loopctl::testing::MockApiClient::new("test-model");
+    /// assert!(mock.supports_model_override(), "the mock serves the model a request names");
+    /// # }
+    /// # fn main() {
+    /// # #[cfg(feature = "testing")]
+    /// # example();
+    /// # }
+    /// ```
+    fn supports_model_override(&self) -> bool {
+        false
+    }
+
     /// The provider's base URL, used as the per-provider rate-limit bucket key.
     ///
     /// Provider implementations override this to return their configured

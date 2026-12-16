@@ -1,0 +1,30 @@
+{
+  "max_tokens": 8192,
+  "messages": [
+    {
+      "content": [
+        {
+          "text": "What does this document say?",
+          "type": "text"
+        },
+        {
+          "source": {
+            "data": "JVBERi0xLjQK",
+            "media_type": "application/pdf",
+            "type": "base64"
+          },
+          "title": "a.pdf",
+          "type": "document"
+        },
+        {
+          "text": "Answer in one word.",
+          "type": "text"
+        }
+      ],
+      "role": "user"
+    }
+  ],
+  "model": "golden-model",
+  "stream": true,
+  "system": ""
+}

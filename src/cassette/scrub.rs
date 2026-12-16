@@ -1,0 +1,462 @@
+//! The scrub policy: what a cassette keeps, and what it must never hold.
+//!
+//! Redact real data, never invent data. Credentials never enter a file —
+//! a request header that carries one is dropped, never recorded under a
+//! placeholder name, and a sensitive query value becomes
+//! [`CASSETTE_KEY`], the dummy replay clients are configured with, so the
+//! scrubbed bytes are the bytes replay sends. Response headers are kept to
+//! an allowlist, since everything else a provider sends is noise at best and
+//! a leak at worst. Provider-generated ids become deterministic placeholders
+//! across the whole file, so a re-recorded cassette answers the same
+//! interactions without a hand-edit pass. [`scan_for_secrets`] then reads a
+//! finished file for anything that must never be committed, and the
+//! recorder refuses to write a file it flags.
+//!
+//! Two layers share one policy: [`scrub`] runs over recorded
+//! [`Interaction`]s before a file is written, and the `keep_*` functions
+//! read a live [`TransportRequest`](crate::transport::TransportRequest) or
+//! [`TransportResponse`] the way a recording would — without touching it,
+//! since a recording transport forwards the exchange as it came.
+
+use crate::transport::{Header, TransportResponse};
+
+use super::format::{Interaction, Pair};
+
+/// The api-key value replay builds clients with.
+///
+/// Sensitive query parameters are scrubbed to this exact string, so a
+/// replay client configured with it produces the recorded request bytes.
+/// Request headers are never recorded or matched, so header auth accepts
+/// any dummy value.
+pub const CASSETTE_KEY: &str = "cassette-key";
+
+/// Request header names that must never appear in a cassette.
+///
+/// These carry credentials verbatim, so a recording never keeps them and
+/// the scrubber removes any that slip through — the safety scan then flags
+/// the file if one somehow survived both.
+pub const FORBIDDEN_HEADERS: [&str; 4] = ["authorization", "x-api-key", "api-key", "cookie"];
+
+/// Request header names a cassette keeps and replay matches by value.
+///
+/// The recording rule captured exactly these; everything else a client
+/// sends is ignored on replay, and anything recorded here that a client
+/// builds differently misses.
+pub const REQUEST_HEADER_ALLOWLIST: [&str; 2] = ["content-type", "accept"];
+
+/// Response headers preserved in a cassette.
+///
+/// `content-type` is load-bearing for replay (the SSE parser keys off it)
+/// and `retry-after` feeds the retry machinery — 429 cassettes must carry
+/// it. Every other response header is noise at best and a leak at worst, so
+/// the scrubber drops it.
+pub const RESPONSE_HEADER_ALLOWLIST: [&str; 2] = ["content-type", "retry-after"];
+
+/// Query parameter names whose values are scrubbed to [`CASSETTE_KEY`].
+///
+/// Gemini-style APIs put the credential in the query string, so unlike
+/// headers these are recorded (replay matches them) — the value is
+/// rewritten to the fixed dummy, which replay clients also use.
+pub const SENSITIVE_QUERY_PARAMS: [&str; 3] = ["key", "api_key", "token"];
+
+/// Prefixes of provider-generated ids replaced with deterministic
+/// placeholders during recording.
+///
+/// Message, call, and completion ids differ between two recordings of the
+/// same exchange, so replay matching would drift on every re-take;
+/// substituting a stable placeholder per prefix keeps a re-recorded
+/// cassette answering the same interactions without a hand-edit pass.
+pub const GENERATED_ID_PREFIXES: [&str; 5] = ["msg_", "call_", "cmpl-", "chatcmpl-", "resp_"];
+
+/// The request-header names a recording must drop: the forbidden set, plus
+/// every AWS signature header, which carries session credentials.
+fn is_forbidden_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    FORBIDDEN_HEADERS.contains(&name.as_str()) || name.starts_with("x-amz-")
+}
+
+/// Whether a query parameter's value is a credential.
+///
+/// By name, against [`SENSITIVE_QUERY_PARAMS`], case-insensitively.
+fn is_sensitive_query(name: &str) -> bool {
+    SENSITIVE_QUERY_PARAMS.contains(&name.to_ascii_lowercase().as_str())
+}
+
+/// One header as the pair a cassette keeps.
+///
+/// Name and value as sent; a header's sensitive mark never enters a file.
+fn pair_of(header: &Header) -> Pair {
+    Pair {
+        name: header.name.clone(),
+        value: header.value.clone(),
+    }
+}
+
+/// The path a URL routes on: everything before its `?`.
+///
+/// The query is matched pair by pair instead, so a reordered query still
+/// hits; a URL without one is all path.
+#[must_use]
+pub fn path_of(url: &str) -> &str {
+    url.split('?').next().unwrap_or(url)
+}
+
+/// The query pairs of `url` as it spells them, in order, values untouched.
+///
+/// Splitting on `&` and the first `=` of each pair, with no decoding: the
+/// cassette records what the client sent, and replay compares the same
+/// spelling. A pair without `=` keeps an empty value.
+#[must_use]
+pub fn query_pairs(url: &str) -> Vec<(String, String)> {
+    url.split_once('?')
+        .map_or_else(Default::default, |(_, query)| {
+            query
+                .split('&')
+                .filter(|pair| !pair.is_empty())
+                .map(|pair| match pair.split_once('=') {
+                    Some((name, value)) => (name.to_string(), value.to_string()),
+                    None => (pair.to_string(), String::new()),
+                })
+                .collect::<Vec<(String, String)>>()
+        })
+}
+
+/// The query pairs of `url` as a cassette records them: sensitive values
+/// replaced by [`CASSETTE_KEY`], everything else verbatim.
+#[must_use]
+pub fn scrubbed_query(url: &str) -> Vec<Pair> {
+    query_pairs(url)
+        .into_iter()
+        .map(|(name, value)| Pair {
+            value: if is_sensitive_query(&name) {
+                CASSETTE_KEY.to_string()
+            } else {
+                value
+            },
+            name,
+        })
+        .collect()
+}
+
+/// The request-header pairs a cassette keeps from `headers`: the request
+/// allowlist, after the forbidden-name pass.
+///
+/// A credential-bearing header never enters the result whatever its name
+/// spells, so the file cannot carry one for the safety scan to find.
+#[must_use]
+pub fn keep_request_headers(headers: &[Header]) -> Vec<Pair> {
+    headers
+        .iter()
+        .filter(|header| {
+            REQUEST_HEADER_ALLOWLIST.contains(&header.name.to_ascii_lowercase().as_str())
+                && !is_forbidden_header(&header.name)
+        })
+        .map(pair_of)
+        .collect()
+}
+
+/// The response-header pairs a cassette keeps from `response`: the response
+/// allowlist, nothing else.
+#[must_use]
+pub fn keep_response_headers(response: &TransportResponse) -> Vec<Pair> {
+    keep_response_header_pairs(&response.headers)
+}
+
+/// The response-header pairs a cassette keeps from `headers`: the response
+/// allowlist, nothing else.
+///
+/// The header-list form, for a recorder that reads a response's body before
+/// it has a [`TransportResponse`] to hand over.
+#[must_use]
+pub fn keep_response_header_pairs(headers: &[Header]) -> Vec<Pair> {
+    headers
+        .iter()
+        .filter(|header| {
+            RESPONSE_HEADER_ALLOWLIST.contains(&header.name.to_ascii_lowercase().as_str())
+        })
+        .map(pair_of)
+        .collect()
+}
+
+/// Redact real data, never invent data: apply the scrub policy to a
+/// recorded exchange set.
+///
+/// Three passes, in order: response headers are filtered to the allowlist
+/// (request headers were never recorded beyond it); forbidden request-header
+/// names and sensitive query values are removed or rewritten; and
+/// provider-generated ids are renamed to deterministic placeholders
+/// **consistently across the whole file** — an id the engine copies from one
+/// response into a later request keeps matching after the rename.
+pub fn scrub(interactions: &mut [Interaction]) {
+    filter_response_headers(interactions);
+    scrub_request_pairs(interactions);
+    let renames = collect_id_renames(interactions);
+    apply_id_renames(interactions, &renames);
+}
+
+/// Scan cassette text for anything that must never be committed.
+///
+/// Returns one violation message per finding — forbidden header names,
+/// bearer tokens, and the well-known shapes of OpenAI, Google, and AWS
+/// keys. A key shape that begins mid-token — inside one of the multi-KiB
+/// base64 signature blobs thinking models attach — is not a finding: that is
+/// payload coincidence, not a credential. A key shape at the start of its
+/// token is a finding at any length, because a real credential always
+/// arrives delimited (a JSON value, a header, a query parameter), never as
+/// the tail of a longer word. The committed-corpus meta-test fails on any
+/// non-empty result.
+#[must_use]
+pub fn scan_for_secrets(text: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let lowercase = text.to_ascii_lowercase();
+    for forbidden in FORBIDDEN_HEADERS
+        .iter()
+        .copied()
+        .chain(std::iter::once("x-amz-security-token"))
+    {
+        let needle = format!("name: {forbidden}");
+        if lowercase.contains(&needle) {
+            violations.push(format!("forbidden header {forbidden:?} present"));
+        }
+    }
+    if lowercase.contains("bearer ") {
+        violations.push("bearer token present".to_string());
+    }
+    for (needle, what) in [
+        ("sk-", "OpenAI-style key"),
+        ("AIza", "Google-style key"),
+        ("AKIA", "AWS-style key"),
+    ] {
+        let mut from = 0;
+        while let Some(found) = text.get(from..).and_then(|rest| rest.find(needle)) {
+            let start = from.saturating_add(found).saturating_add(needle.len());
+            let run: String = text.get(start..).map_or_else(Default::default, |rest| {
+                rest.chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                    .collect()
+            });
+            let needle_start = from.saturating_add(found);
+            let mid_token = text
+                .as_bytes()
+                .get(needle_start.wrapping_sub(1))
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-');
+            if run.len() >= 16 && !mid_token {
+                violations.push(format!("{what} present ({needle}{run})"));
+                break;
+            }
+            from = start;
+        }
+    }
+    violations
+}
+
+/// Drop every response header outside the allowlist.
+///
+/// `content-type` and `retry-after` are load-bearing for replay (the SSE
+/// parser keys off the first, the retry machinery parses the second); every
+/// other header a provider sends is noise at best and a leak at worst.
+fn filter_response_headers(interactions: &mut [Interaction]) {
+    for interaction in interactions {
+        if let Some(headers) = interaction.then.header.take() {
+            interaction.then.header = Some(
+                headers
+                    .into_iter()
+                    .filter(|pair| {
+                        RESPONSE_HEADER_ALLOWLIST.contains(&pair.name.to_ascii_lowercase().as_str())
+                    })
+                    .collect(),
+            );
+        }
+    }
+}
+
+/// Remove forbidden request headers and rewrite sensitive query values.
+///
+/// The recording rule only ever captured the request allowlist, so this
+/// pass is the belt to that braces: a forbidden name found here means the
+/// allowlist leaked, and the safety scan flags the file as well.
+fn scrub_request_pairs(interactions: &mut [Interaction]) {
+    for interaction in interactions {
+        if let Some(headers) = interaction.when.header.take() {
+            interaction.when.header = Some(
+                headers
+                    .into_iter()
+                    .filter(|pair| !is_forbidden_header(&pair.name))
+                    .collect(),
+            );
+        }
+        if let Some(queries) = interaction.when.query_param.take() {
+            interaction.when.query_param = Some(
+                queries
+                    .into_iter()
+                    .map(|mut pair| {
+                        if is_sensitive_query(&pair.name) {
+                            pair.value = CASSETTE_KEY.to_string();
+                        }
+                        pair
+                    })
+                    .collect(),
+            );
+        }
+    }
+}
+
+/// Build the file-wide rename table for provider-generated ids.
+///
+/// Ids are discovered in first-appearance order across all response bodies
+/// (where the provider mints them) and mapped to `<prefix>cassette_<n>` —
+/// deterministic across recordings of the same scenario, unique within the
+/// file.
+fn collect_id_renames(interactions: &[Interaction]) -> Vec<(String, String)> {
+    let mut renames = Vec::new();
+    for interaction in interactions {
+        if let Some(body) = &interaction.then.body {
+            for id in scan_generated_ids(body) {
+                if !renames.iter().any(|(from, _)| *from == id) {
+                    let prefix = GENERATED_ID_PREFIXES
+                        .iter()
+                        .find(|prefix| id.starts_with(**prefix))
+                        .unwrap_or(&"");
+                    let to = format!("{prefix}cassette_{}", renames.len().saturating_add(1));
+                    renames.push((id, to));
+                }
+            }
+        }
+    }
+    renames
+}
+
+/// Apply the rename table everywhere an id can travel in the file.
+///
+/// Bodies on both sides (the response that minted the id, the request that
+/// echoed it back), the request path, and every recorded pair value — a
+/// provider that puts a generated id in a URL path or query keeps the whole
+/// exchange consistent under the rename, so replay's byte matching survives
+/// the scrub. Each text is rewritten in a single pass
+/// ([`rename_ids_in_text`]), so placeholders can never be rescanned and
+/// one-to-one mappings stay one-to-one.
+fn apply_id_renames(interactions: &mut [Interaction], renames: &[(String, String)]) {
+    for interaction in interactions {
+        let mut texts = vec![
+            interaction.when.body.as_mut(),
+            interaction.then.body.as_mut(),
+            interaction.when.path.as_mut(),
+        ];
+        for pairs in [
+            interaction.when.header.as_mut(),
+            interaction.when.query_param.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for pair in pairs {
+                texts.push(Some(&mut pair.value));
+            }
+        }
+        for text in texts.into_iter().flatten() {
+            *text = rename_ids_in_text(text, renames);
+        }
+    }
+}
+
+/// The byte class an id is made of — the single definition shared by
+/// discovery and replacement, so the two can never disagree about what a
+/// token is.
+///
+/// ASCII word characters only: a preceding multi-byte character's
+/// continuation byte falls outside the class, which is exactly the boundary
+/// semantics the id grammar needs.
+fn is_id_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+/// Rewrite one text by replacing whole id tokens, longest match first.
+///
+/// A single left-to-right pass over the original text: at each character
+/// boundary, the longest source id that starts *and* ends at a token
+/// boundary wins; every other byte is copied verbatim. Three properties
+/// sequential `replace` calls cannot give: a placeholder written earlier in
+/// the pass is never itself rescanned, a shorter id that prefixes a longer
+/// one (`msg_ab` inside `msg_abcd`) never corrupts the longer token, and an
+/// id-shaped suffix inside a longer client word (`msg_ab` inside
+/// `foomsg_ab`) is never touched — the scrubbed request must stay
+/// byte-identical to what the replay client sends.
+fn rename_ids_in_text(text: &str, renames: &[(String, String)]) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let matched = renames
+            .iter()
+            .filter(|(from, _)| {
+                text.get(i..)
+                    .is_some_and(|rest| rest.starts_with(from.as_str()))
+                    && (i == 0 || !bytes.get(i.wrapping_sub(1)).is_some_and(|b| is_id_byte(*b)))
+                    && !bytes
+                        .get(i.saturating_add(from.len()))
+                        .is_some_and(|b| is_id_byte(*b))
+            })
+            .max_by_key(|(from, _)| from.len());
+        if let Some((from, to)) = matched {
+            out.push_str(to);
+            i = i.saturating_add(from.len());
+        } else {
+            let step = text
+                .get(i..)
+                .and_then(|rest| rest.chars().next())
+                .map_or(1, char::len_utf8);
+            let end = i.saturating_add(step).min(bytes.len());
+            if let Some(piece) = text.get(i..end) {
+                out.push_str(piece);
+            }
+            i = end;
+        }
+    }
+    out
+}
+
+/// Extract provider-generated ids from one body, in appearance order.
+///
+/// A hand-rolled scan rather than a regex: the id grammar is a known prefix
+/// followed by word characters, and the policy (which prefixes, what
+/// replacement) belongs in named constants a reader can find. An id is only
+/// discovered as a whole token — the same leading and trailing boundaries
+/// [`rename_ids_in_text`] enforces — so an id-shaped suffix inside a longer
+/// word never enters the rename table and the placeholder numbering stays
+/// independent of prose.
+fn scan_generated_ids(body: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_boundary = i == 0 || !bytes.get(i.wrapping_sub(1)).is_some_and(|b| is_id_byte(*b));
+        let prefix = body.get(i..).and_then(|remaining| {
+            GENERATED_ID_PREFIXES
+                .iter()
+                .find(|prefix| remaining.starts_with(**prefix))
+        });
+        if at_boundary && let Some(prefix) = prefix {
+            let id_start = i;
+            let mut end = i.saturating_add(prefix.len());
+            while end < bytes.len() && bytes.get(end).is_some_and(|b| is_id_byte(*b)) {
+                end = end.saturating_add(1);
+            }
+            if end > i.saturating_add(prefix.len())
+                && let Some(id) = body.get(id_start..end)
+            {
+                let id = id.to_string();
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            i = end;
+        } else {
+            i = i.saturating_add(
+                body.get(i..)
+                    .and_then(|rest| rest.chars().next())
+                    .map_or(1, char::len_utf8),
+            );
+        }
+    }
+    ids
+}

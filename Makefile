@@ -44,6 +44,7 @@ check-features:
 	cargo check --features ollama,vector_index --tests
 	cargo check --features wire-tap,openai,vector_index --tests
 	cargo check --features wire-tap --tests
+	cargo check --no-default-features --features cassette --tests
 	cargo check --no-default-features --features pdf --tests
 	cargo check --features providers --tests
 
@@ -197,10 +198,10 @@ digest-canonical:
 e2e: e2e-providers e2e-ollama
 
 conformance:
-	cargo test --features openai,anthropic,gemini --test provider_conformance -- --test-threads=1
+	cargo test --features cassette,openai,anthropic,gemini --test provider_conformance -- --test-threads=1
 
 e2e-providers:
-	LOOPCTL_E2E=1 cargo test --features ollama,openai,anthropic,gemini,grok,deepseek,zai --test provider_e2e -- --nocapture --test-threads=1
+	LOOPCTL_E2E=1 cargo test --features cassette,ollama,openai,anthropic,gemini,grok,deepseek,zai --test provider_e2e -- --nocapture --test-threads=1
 
 e2e-ollama:
 	@test -n "$(OLLAMA_MODEL)" || { echo "ERROR: set OLLAMA_MODEL (e.g. make e2e-ollama OLLAMA_MODEL=qwen2.5:7b)"; exit 1; }

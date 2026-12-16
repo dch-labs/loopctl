@@ -5,6 +5,7 @@
 //! the scrub policy, the safety scanner, and the deliberate-act gate
 //! are each pinned here, hermetically — no cassettes, no network.
 
+#![cfg(feature = "cassette")]
 #![allow(
     dead_code,
     clippy::pedantic,

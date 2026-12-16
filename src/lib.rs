@@ -161,6 +161,8 @@ pub mod attachment;
 pub mod budget;
 pub mod cancel;
 pub mod capabilities;
+#[cfg(feature = "cassette")]
+pub mod cassette;
 pub mod compact;
 pub mod config;
 pub mod contributor;

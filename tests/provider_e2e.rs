@@ -16,18 +16,21 @@
 //! without a provider the helpers have no callers and would trip the
 //! `dead_code` lint under `-D warnings`.
 
-#![cfg(any(
-    feature = "openai",
-    feature = "anthropic",
-    feature = "ollama",
-    feature = "deepseek",
-    feature = "grok",
-    feature = "xai",
-    feature = "gemini",
-    feature = "zai",
-    feature = "azure",
-    feature = "moonshot",
-    feature = "bedrock",
+#![cfg(all(
+    feature = "cassette",
+    any(
+        feature = "openai",
+        feature = "anthropic",
+        feature = "ollama",
+        feature = "deepseek",
+        feature = "grok",
+        feature = "xai",
+        feature = "gemini",
+        feature = "zai",
+        feature = "azure",
+        feature = "moonshot",
+        feature = "bedrock",
+    ),
 ))]
 #![allow(
     clippy::pedantic,

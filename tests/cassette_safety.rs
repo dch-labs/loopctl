@@ -6,6 +6,7 @@
 //! shrinks to zero cassettes fails too, because an empty corpus makes
 //! this guard vacuous.
 
+#![cfg(feature = "cassette")]
 #![allow(
     clippy::pedantic,
     clippy::unwrap_used,

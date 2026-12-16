@@ -91,6 +91,7 @@ streaming = ["dep:async-stream"]
 schema_validation = ["dep:jsonschema"]
 redaction = ["dep:regex", "regex/unicode-case", "regex/unicode-perl"]
 manifest = ["dep:serde_yaml_ng", "dep:schemars"]
+cassette = ["dep:serde_yaml_ng"]
 mcp = ["dep:rmcp", "streaming", "dep:reqwest", "dep:jsonschema"]
 pdf = ["dep:lopdf", "dep:base64"]
 

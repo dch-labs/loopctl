@@ -26,8 +26,10 @@
 //! session's gate writes the cassette only when the provider actually
 //! answered 429.
 
+#![cfg(feature = "cassette")]
 #![allow(
     dead_code,
+    unused_imports,
     clippy::pedantic,
     clippy::unwrap_used,
     clippy::expect_used,
@@ -39,202 +41,23 @@
 
 use std::path::{Path, PathBuf};
 
-use httpmock::{Mock, MockServer, Recording};
-
-/// The api-key value replay builds clients with.
-///
-/// Sensitive query parameters are scrubbed to this exact string, so a
-/// replay client configured with it produces the recorded request
-/// bytes. Request headers are never recorded or matched, so header
-/// auth accepts any dummy value.
-pub const CASSETTE_KEY: &str = "cassette-key";
-
-/// Request header names that must never appear in a cassette.
-///
-/// These carry credentials verbatim, so the recording allowlist never
-/// captures them and the scrubber removes any that slip through — the
-/// safety scan then flags the file if one somehow survived both.
-const FORBIDDEN_HEADERS: [&str; 4] = ["authorization", "x-api-key", "api-key", "cookie"];
-
-/// Response headers preserved in a cassette.
-///
-/// `content-type` is load-bearing for replay (the SSE parser keys off
-/// it) and `retry-after` feeds the retry machinery — 429 cassettes
-/// must carry it. Every other response header is noise at best and a
-/// leak at worst, so the scrubber drops it.
-const RESPONSE_HEADER_ALLOWLIST: [&str; 2] = ["content-type", "retry-after"];
-
-/// Query parameter names whose values are scrubbed to [`CASSETTE_KEY`].
-///
-/// Gemini-style APIs put the credential in the query string, so unlike
-/// headers these are recorded (replay matches them) — the value is
-/// rewritten to the fixed dummy, which replay clients also use.
-const SENSITIVE_QUERY_PARAMS: [&str; 3] = ["key", "api_key", "token"];
-
-/// Prefixes of provider-generated ids replaced with deterministic
-/// placeholders during recording.
-///
-/// Message, call, and completion ids differ between two recordings of
-/// the same exchange, so replay matching would drift on every re-take;
-/// substituting a stable placeholder per prefix keeps a re-recorded
-/// cassette answering the same interactions without a hand-edit pass.
-const GENERATED_ID_PREFIXES: [&str; 5] = ["msg_", "call_", "cmpl-", "chatcmpl-", "resp_"];
-
-/// Whether this session records or replays.
-///
-/// Selected by `LOOPCTL_CASSETTE` (`record` to record, anything else —
-/// including unset — replays). Replay is the default because it is the
-/// hermetic, credential-free mode CI runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CassetteMode {
-    /// Serve recorded interactions; miss on any byte drift.
-    ///
-    /// The hermetic default CI runs: no network, dummy credentials,
-    /// and every registered interaction must be consumed exactly once.
-    Replay,
-
-    /// Forward to the real provider and capture the exchange.
-    ///
-    /// Entered only through the deliberate-act environment; the
-    /// captured interactions are scrubbed before anything is written.
-    Record,
-}
+/// The engine's format, scrubber, scanner, and mode, re-exported so the
+/// harness and the crate share one of each (`loopctl::cassette`, behind the
+/// `cassette` feature this file is gated on).
+pub use loopctl::cassette::format::{CassetteFile, Interaction, Pair, ThenSpec, WhenSpec};
+pub use loopctl::cassette::replay::contract_headers as required_replay_headers;
+pub use loopctl::cassette::scrub::scrub;
+pub use loopctl::cassette::{CASSETTE_KEY, CassetteMode, scan_for_secrets};
 
 /// The recorded mode selected from the environment.
 ///
 /// Unset or unknown values mean replay — recording cannot happen by
 /// accident.
 pub fn mode_from_env() -> CassetteMode {
-    match std::env::var("LOOPCTL_CASSETTE").as_deref() {
-        Ok("record") => CassetteMode::Record,
-        _ => CassetteMode::Replay,
-    }
+    CassetteMode::from_env()
 }
 
-/// One name/value pair as it appears in a cassette (headers, query).
-///
-/// The recording format serializes header and query entries as
-/// `{name, value}` maps; this mirrors that shape so a cassette
-/// round-trips through the harness unchanged.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Pair {
-    /// The pair's name, e.g. `content-type` or `key`.
-    ///
-    /// Serialized as a map key inside the cassette's YAML, matching
-    /// the recording format's `{name, value}` shape.
-    pub name: String,
-
-    /// The pair's value exactly as recorded (post-scrub).
-    ///
-    /// Replay matches this verbatim, so any rewrite (the sensitive
-    /// query scrub, an id rename) must be mirrored by the replay-side
-    /// client configuration.
-    pub value: String,
-}
-
-/// The recorded request side of one interaction.
-///
-/// Only the fields the harness records and matches; unknown fields in
-/// a file are ignored on load and dropped on rewrite.
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct WhenSpec {
-    /// The HTTP method, e.g. `POST`.
-    ///
-    /// Recorded verbatim from the accepted request and registered as
-    /// an exact matcher on replay.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub method: Option<String>,
-
-    /// The request path, e.g. `/v1/chat/completions`.
-    ///
-    /// Includes the provider's full path prefix — the forwarding proxy
-    /// preserves it, so the cassette and the replay request agree.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-
-    /// Recorded query parameters, matched exactly.
-    ///
-    /// Sensitive names keep their slot with the scrubbed dummy value,
-    /// because replay clients send that same dummy.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub query_param: Option<Vec<Pair>>,
-
-    /// Recorded request headers — the match allowlist only.
-    ///
-    /// `content-type` and `accept` as captured by the recording rule;
-    /// credential-bearing headers never enter this list.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub header: Option<Vec<Pair>>,
-
-    /// The exact request body bytes, matched verbatim.
-    ///
-    /// This field is the outbound-drift guard: a client that builds
-    /// one byte differently than the recorded request misses the mock.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body: Option<String>,
-
-    /// Binary request bodies.
-    ///
-    /// Kept on round-trip but refused at replay: none of the supported
-    /// providers send binary requests, and a binary matcher cannot be
-    /// silently skipped without losing the drift guard.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body_base64: Option<String>,
-}
-
-/// The recorded response side of one interaction.
-///
-/// Everything here is served verbatim on replay after the scrub pass;
-/// nothing in it participates in request matching.
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct ThenSpec {
-    /// The response status code.
-    ///
-    /// Served as-is on replay — including error statuses a scenario
-    /// deliberately recorded (a 429 cassette must fail the request).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<u16>,
-
-    /// The response headers after the allowlist pass.
-    ///
-    /// Only [`RESPONSE_HEADER_ALLOWLIST`] names survive the scrub, so
-    /// nothing provider-specific leaks into the committed file.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub header: Option<Vec<Pair>>,
-
-    /// The response body verbatim (ids already placeholdered).
-    ///
-    /// Not matched on replay — responses are served, requests are
-    /// matched — so nondeterministic model text between recordings is
-    /// fine; only the ids are renamed, for stable diffs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body: Option<String>,
-
-    /// Binary response bodies.
-    ///
-    /// Same refusal as [`WhenSpec::body_base64`]: every body these
-    /// providers stream is UTF-8 JSON or SSE, and replay panics rather
-    /// than serving nothing for a binary payload.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body_base64: Option<String>,
-}
-
-/// One recorded request/response exchange.
-///
-/// The cassette file is a YAML sequence of these, one per HTTP
-/// interaction, in the order the scenario drove them.
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Interaction {
-    /// The request the provider accepted.
-    ///
-    /// Everything replay matches on lives here.
-    pub when: WhenSpec,
-
-    /// The response the provider returned.
-    ///
-    /// Everything replay serves lives here.
-    pub then: ThenSpec,
-}
+use httpmock::{Mock, MockServer, Recording};
 
 /// The base URL a provider client should point at the mock server.
 ///
@@ -271,26 +94,12 @@ pub fn cassette_path(provider: &str, scenario: &str) -> PathBuf {
 /// wired into CI without its recording is a broken suite, not a skip.
 pub fn load_interactions(provider: &str, scenario: &str) -> Vec<Interaction> {
     let path = cassette_path(provider, scenario);
-    let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("missing cassette {path:?} for {provider}/{scenario} — record it first (LOOPCTL_CASSETTE=record LOOPCTL_E2E=1): {e}"));
-    serde_yaml::from_str(&text).unwrap_or_else(|e| panic!("cassette {path:?} does not parse: {e}"))
-}
-
-/// Redact real data, never invent data: apply the scrub policy to a
-/// recorded exchange set.
-///
-/// Three passes, in order: response headers are filtered to the
-/// allowlist (request headers were never recorded beyond it); forbidden
-/// request-header names and sensitive query values are removed or
-/// rewritten; provider-generated ids are renamed to deterministic
-/// placeholders **consistently across the whole file** — an id the
-/// engine copies from one response into a later request keeps matching
-/// after the rename.
-pub fn scrub(interactions: &mut [Interaction]) {
-    filter_response_headers(interactions);
-    scrub_request_pairs(interactions);
-    let renames = collect_id_renames(interactions);
-    apply_id_renames(interactions, &renames);
+    match CassetteFile::read(&path) {
+        Ok(file) => file.interactions,
+        Err(error) => panic!(
+            "missing or unparseable cassette {path:?} for {provider}/{scenario} — record it first (LOOPCTL_CASSETTE=record LOOPCTL_E2E=1): {error}"
+        ),
+    }
 }
 
 /// One active cassette, replaying or recording against a caller-owned
@@ -512,24 +321,6 @@ fn write_cassette(provider: &str, scenario: &str, mut interactions: Vec<Interact
     path
 }
 
-/// The per-provider contract headers replay asserts are present.
-///
-/// Presence only — never the value. The recorded allowlist pins the
-/// value headers (`content-type`, `accept`); these pin the headers
-/// whose values are either credentials (never recorded, by policy) or
-/// version strings, so a client refactor that stops sending one fails
-/// replay exactly like a body drift instead of passing the whole suite
-/// and failing only against the real provider. An unknown provider
-/// asserts nothing — the table covers the corpus's wire dialects.
-pub fn required_replay_headers(provider: &str) -> &'static [&'static str] {
-    match provider {
-        "anthropic" | "zai" => &["x-api-key", "anthropic-version"],
-        "gemini" => &["x-goog-api-key"],
-        "openai" | "deepseek" | "grok" | "openai-compat" => &["authorization"],
-        _ => &[],
-    }
-}
-
 /// Register every interaction as a byte-exact mock on the server.
 ///
 /// Matching covers method, path, query, the recorded header allowlist,
@@ -672,211 +463,6 @@ pub fn require_deliberate_recording(provider: &str, real_base_url: &str) {
             accepted.join(" or ")
         );
     }
-}
-
-/// Drop every response header outside the allowlist.
-///
-/// `content-type` and `retry-after` are load-bearing for replay (the
-/// SSE parser keys off the first; the retry machinery parses the
-/// second, so 429 cassettes must carry it). Everything else a provider
-/// sends — request ids, ratelimit buckets, server banners — is noise
-/// at best and a leak at worst.
-fn filter_response_headers(interactions: &mut [Interaction]) {
-    for interaction in interactions {
-        if let Some(headers) = interaction.then.header.take() {
-            interaction.then.header = Some(
-                headers
-                    .into_iter()
-                    .filter(|pair| {
-                        RESPONSE_HEADER_ALLOWLIST.contains(&pair.name.to_ascii_lowercase().as_str())
-                    })
-                    .collect(),
-            );
-        }
-    }
-}
-
-/// Remove forbidden request headers and rewrite sensitive query values.
-///
-/// The recording rule only ever captured `content-type` and `accept`
-/// request headers, so this pass is the belt to that braces: a
-/// forbidden name found here means the allowlist leaked, and the
-/// safety meta-test will flag the file as well.
-fn scrub_request_pairs(interactions: &mut [Interaction]) {
-    for interaction in interactions {
-        if let Some(headers) = interaction.when.header.take() {
-            interaction.when.header = Some(
-                headers
-                    .into_iter()
-                    .filter(|pair| {
-                        let name = pair.name.to_ascii_lowercase();
-                        !FORBIDDEN_HEADERS.iter().any(|forbidden| name == *forbidden)
-                            && !name.starts_with("x-amz-")
-                    })
-                    .collect(),
-            );
-        }
-        if let Some(queries) = interaction.when.query_param.take() {
-            interaction.when.query_param = Some(
-                queries
-                    .into_iter()
-                    .map(|mut pair| {
-                        if SENSITIVE_QUERY_PARAMS.contains(&pair.name.to_ascii_lowercase().as_str())
-                        {
-                            pair.value = CASSETTE_KEY.to_string();
-                        }
-                        pair
-                    })
-                    .collect(),
-            );
-        }
-    }
-}
-
-/// Build the file-wide rename table for provider-generated ids.
-///
-/// Ids are discovered in first-appearance order across all response
-/// bodies (where the provider mints them) and mapped to
-/// `<prefix>cassette_<n>` — deterministic across recordings of the
-/// same scenario, unique within the file.
-fn collect_id_renames(interactions: &[Interaction]) -> Vec<(String, String)> {
-    let mut renames = Vec::new();
-    for interaction in interactions {
-        if let Some(body) = &interaction.then.body {
-            for id in scan_generated_ids(body) {
-                if !renames.iter().any(|(from, _)| *from == id) {
-                    let prefix = GENERATED_ID_PREFIXES
-                        .iter()
-                        .find(|prefix| id.starts_with(**prefix))
-                        .unwrap_or(&"");
-                    let to = format!("{prefix}cassette_{}", renames.len() + 1);
-                    renames.push((id, to));
-                }
-            }
-        }
-    }
-    renames
-}
-
-/// Apply the rename table everywhere an id can travel in the file.
-///
-/// Bodies on both sides (the response that minted the id, the request
-/// that echoed it back), the request path, and every recorded pair
-/// value — a provider that puts a generated id in a URL path or query
-/// keeps the whole exchange consistent under the rename, so replay's
-/// byte matching survives the scrub. Each text is rewritten in a
-/// single pass ([`rename_ids_in_text`]), so placeholders can never be
-/// rescanned and one-to-one mappings stay one-to-one.
-fn apply_id_renames(interactions: &mut [Interaction], renames: &[(String, String)]) {
-    for interaction in interactions {
-        let mut texts = vec![
-            interaction.when.body.as_mut(),
-            interaction.then.body.as_mut(),
-            interaction.when.path.as_mut(),
-        ];
-        for pairs in [
-            interaction.when.header.as_mut(),
-            interaction.when.query_param.as_mut(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            for pair in pairs {
-                texts.push(Some(&mut pair.value));
-            }
-        }
-        for text in texts.into_iter().flatten() {
-            *text = rename_ids_in_text(text, renames);
-        }
-    }
-}
-
-/// The byte class an id is made of — the single definition shared by
-/// discovery and replacement, so the two can never disagree about what
-/// a token is.
-///
-/// ASCII word characters only: a preceding multi-byte character's
-/// continuation byte falls outside the class, which is exactly the
-/// boundary semantics the id grammar needs.
-fn is_id_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
-}
-
-/// Rewrite one text by replacing whole id tokens, longest match first.
-///
-/// A single left-to-right pass over the original text: at each
-/// character boundary, the longest source id that starts *and* ends at
-/// a token boundary wins; every other byte is copied verbatim. Three
-/// properties sequential `replace` calls cannot give: a placeholder
-/// written earlier in the pass is never itself rescanned, a shorter id
-/// that prefixes a longer one (`msg_ab` inside `msg_abcd`) never
-/// corrupts the longer token, and an id-shaped suffix inside a longer
-/// client word (`msg_ab` inside `foomsg_ab`) is never touched — the
-/// scrubbed request must stay byte-identical to what the replay client
-/// sends.
-fn rename_ids_in_text(text: &str, renames: &[(String, String)]) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let matched = renames
-            .iter()
-            .filter(|(from, _)| {
-                text[i..].starts_with(from.as_str())
-                    && (i == 0 || !bytes.get(i - 1).is_some_and(|b| is_id_byte(*b)))
-                    && !bytes.get(i + from.len()).is_some_and(|b| is_id_byte(*b))
-            })
-            .max_by_key(|(from, _)| from.len());
-        if let Some((from, to)) = matched {
-            out.push_str(to);
-            i += from.len();
-        } else {
-            let step = text[i..].chars().next().map_or(1, char::len_utf8);
-            let end = (i + step).min(bytes.len());
-            out.push_str(&text[i..end]);
-            i = end;
-        }
-    }
-    out
-}
-
-/// Extract provider-generated ids from one body, in appearance order.
-///
-/// A hand-rolled scan rather than a regex: the id grammar is a known
-/// prefix followed by word characters, and the policy (which prefixes,
-/// what replacement) belongs in named constants a reader can find. An
-/// id is only discovered as a whole token — the same leading and
-/// trailing boundaries [`rename_ids_in_text`] enforces — so an
-/// id-shaped suffix inside a longer word never enters the rename
-/// table and the placeholder numbering stays independent of prose.
-fn scan_generated_ids(body: &str) -> Vec<String> {
-    let mut ids = Vec::new();
-    let bytes = body.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let remaining = &body[i..];
-        if (i == 0 || !bytes.get(i - 1).is_some_and(|b| is_id_byte(*b)))
-            && let Some(prefix) = GENERATED_ID_PREFIXES
-                .iter()
-                .find(|prefix| remaining.starts_with(**prefix))
-        {
-            let id_start = i;
-            let mut end = i + prefix.len();
-            while end < bytes.len() && is_id_byte(bytes[end]) {
-                end += 1;
-            }
-            if end > i + prefix.len() {
-                let id = body[id_start..end].to_string();
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-            i = end;
-        } else {
-            i += body[i..].chars().next().map_or(1, char::len_utf8);
-        }
-    }
-    ids
 }
 
 /// One scripted provider scenario, shared verbatim by the record
@@ -1200,58 +786,4 @@ pub fn scenarios() -> Vec<Scenario> {
             document: true,
         },
     ]
-}
-
-/// Scan cassette text for anything that must never be committed.
-///
-/// Returns one violation message per finding — forbidden header names,
-/// bearer tokens, and the well-known shapes of OpenAI, Google, and AWS
-/// keys. A key shape that begins mid-token — inside one of the
-/// multi-KiB base64 signature blobs thinking models attach — is not a
-/// finding: that is payload coincidence, not a credential. A key
-/// shape at the start of its token is a finding at any length,
-/// because a real credential always arrives delimited (a JSON value,
-/// a header, a query parameter), never as the tail of a longer word.
-/// The committed-corpus meta-test fails on any non-empty result.
-pub fn scan_for_secrets(text: &str) -> Vec<String> {
-    let mut violations = Vec::new();
-    let lowercase = text.to_ascii_lowercase();
-    for forbidden in FORBIDDEN_HEADERS
-        .iter()
-        .copied()
-        .chain(std::iter::once("x-amz-security-token"))
-    {
-        let needle = format!("name: {forbidden}");
-        if lowercase.contains(&needle) {
-            violations.push(format!("forbidden header {forbidden:?} present"));
-        }
-    }
-    if lowercase.contains("bearer ") {
-        violations.push("bearer token present".to_string());
-    }
-    for (needle, what) in [
-        ("sk-", "OpenAI-style key"),
-        ("AIza", "Google-style key"),
-        ("AKIA", "AWS-style key"),
-    ] {
-        let mut from = 0;
-        while let Some(found) = text[from..].find(needle) {
-            let start = from + found + needle.len();
-            let run: String = text[start..]
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                .collect();
-            let needle_start = from + found;
-            let mid_token = text
-                .as_bytes()
-                .get(needle_start.wrapping_sub(1))
-                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-');
-            if run.len() >= 16 && !mid_token {
-                violations.push(format!("{what} present ({needle}{run})"));
-                break;
-            }
-            from = start;
-        }
-    }
-    violations
 }

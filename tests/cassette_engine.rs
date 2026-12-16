@@ -1,0 +1,697 @@
+//! Pins for `loopctl::cassette`, the record/replay engine behind the
+//! `cassette` feature.
+//!
+//! The engine is the harness's scrubber, scanner, and format moved into the
+//! crate, so these pins hold it to three things at once: every committed
+//! fixture parses as it lies on disk; the scanner is byte-for-byte the
+//! version the harness ran before the move, proven against a copy of it;
+//! and the replay index and recorder keep the harness's rules — body bytes,
+//! query order, contract headers by presence, credentials never written.
+//!
+//! Run: `cargo test --features cassette --test cassette_engine`
+
+#![cfg(feature = "cassette")]
+#![allow(
+    clippy::pedantic,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing
+)]
+
+use std::path::{Path, PathBuf};
+
+use loopctl::cassette::format::{CassetteError, CassetteFile, FORMAT_VERSION, Interaction, Pair};
+use loopctl::cassette::scrub::{
+    CASSETTE_KEY, keep_request_headers, keep_response_headers, scrub, scrubbed_query,
+};
+use loopctl::cassette::{Miss, Recorder, ReplayIndex, scan_for_secrets};
+use loopctl::transport::{Header, Method, TransportRequest, TransportResponse};
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Every committed cassette under `tests/cassettes/<provider>/<scenario>.yaml`.
+fn committed_cassettes() -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let corpus = root().join("tests/cassettes");
+    for provider in std::fs::read_dir(&corpus).expect("the cassette corpus lists") {
+        let provider = provider.expect("a provider directory reads").path();
+        if provider.is_dir() {
+            for entry in std::fs::read_dir(&provider).expect("a provider's cassettes list") {
+                let path = entry.expect("a cassette entry reads").path();
+                if path.extension().is_some_and(|ext| ext == "yaml") {
+                    files.push(path);
+                }
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+fn pair(name: &str, value: &str) -> Pair {
+    Pair {
+        name: name.to_string(),
+        value: value.to_string(),
+    }
+}
+
+/// A POST of `body` to `url`, carrying `headers`.
+fn post(url: &str, headers: &[(&str, &str)], body: &str) -> TransportRequest {
+    TransportRequest {
+        method: Method::Post,
+        url: url.to_string(),
+        headers: headers
+            .iter()
+            .map(|(name, value)| Header::new(*name, *value))
+            .collect(),
+        body: body.as_bytes().to_vec(),
+        deadline: None,
+    }
+}
+
+/// One recorded exchange: `POST` to `url` with `query`, allowlisted
+/// `headers`, and `request_body`, answered with `status`, `response_headers`,
+/// and `response_body`.
+fn interaction(
+    url: &str,
+    query: Option<Vec<Pair>>,
+    request_headers: Option<Vec<Pair>>,
+    request_body: &str,
+    status: u16,
+    response_headers: Option<Vec<Pair>>,
+    response_body: &str,
+) -> Interaction {
+    let path = loopctl::cassette::scrub::path_of(url);
+    Interaction {
+        when: loopctl::cassette::format::WhenSpec {
+            method: Some("POST".to_string()),
+            path: Some(path.to_string()),
+            query_param: query,
+            header: request_headers,
+            body: Some(request_body.to_string()),
+            body_base64: None,
+        },
+        then: loopctl::cassette::format::ThenSpec {
+            status: Some(status),
+            header: response_headers,
+            body: Some(response_body.to_string()),
+            body_base64: None,
+        },
+    }
+}
+
+#[test]
+fn test_every_committed_cassette_parses() {
+    let files = committed_cassettes();
+    assert!(
+        !files.is_empty(),
+        "the committed corpus is not empty — a scan that found nothing proves nothing"
+    );
+    for path in &files {
+        let file =
+            CassetteFile::read(path).unwrap_or_else(|e| panic!("{} parses: {e}", path.display()));
+        assert_eq!(
+            file.version,
+            FORMAT_VERSION,
+            "{} names version 1",
+            path.display()
+        );
+        let directory = path
+            .parent()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        assert_eq!(
+            file.provider,
+            directory,
+            "{}: a bare sequence takes its provider from its directory",
+            path.display()
+        );
+        assert!(
+            !file.interactions.is_empty(),
+            "{} holds at least one interaction",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn test_cassette_round_trips_through_yaml() {
+    let file = CassetteFile {
+        version: FORMAT_VERSION,
+        provider: "gemini".to_string(),
+        interactions: vec![
+            interaction(
+                "https://x/v1beta/models/m:streamGenerateContent?alt=sse&key=cassette-key",
+                Some(vec![pair("alt", "sse"), pair("key", CASSETTE_KEY)]),
+                Some(vec![
+                    pair("content-type", "application/json"),
+                    pair("accept", "*/*"),
+                ]),
+                r#"{"contents":[]}"#,
+                200,
+                Some(vec![
+                    pair("content-type", "text/event-stream"),
+                    pair("retry-after", "7"),
+                ]),
+                "data: {}",
+            ),
+            Interaction {
+                when: loopctl::cassette::format::WhenSpec {
+                    body_base64: Some("AAEC".to_string()),
+                    ..Default::default()
+                },
+                then: loopctl::cassette::format::ThenSpec {
+                    body_base64: Some("AAEC".to_string()),
+                    ..Default::default()
+                },
+            },
+        ],
+    };
+    let yaml = file.to_yaml().expect("a cassette serializes");
+    assert_eq!(
+        CassetteFile::parse(&yaml, "ignored").expect("it parses back"),
+        file,
+        "a framed cassette round-trips; the provider named inside wins over the directory"
+    );
+
+    let unknown = "version: 1\nprovider: openai\ninteractions: []\nbogus: true\n";
+    match CassetteFile::parse(unknown, "openai") {
+        Err(CassetteError::Parse(error)) => assert!(
+            error.to_string().contains("unknown field"),
+            "a field the format does not define is refused by name: {error}"
+        ),
+        other => panic!("an unknown field must not parse: {other:?}"),
+    }
+    match CassetteFile::parse("version: 2\nprovider: openai\ninteractions: []\n", "openai") {
+        Err(CassetteError::Version { found, supported }) => {
+            assert_eq!(
+                (found, supported),
+                (2, FORMAT_VERSION),
+                "the version is refused with both figures"
+            );
+        }
+        other => panic!("a newer format version must not parse: {other:?}"),
+    }
+    let legacy = "- when:\n    method: POST\n    path: /v1/messages\n  then:\n    status: 200\n";
+    let parsed = CassetteFile::parse(legacy, "anthropic").expect("a bare sequence parses");
+    assert_eq!(
+        parsed.version, FORMAT_VERSION,
+        "a bare sequence is version 1"
+    );
+    assert_eq!(
+        parsed.provider, "anthropic",
+        "from the directory it lies in"
+    );
+}
+
+#[test]
+fn test_find_matches_body_bytes_and_query_order_insensitively() {
+    let query = vec![pair("key", CASSETTE_KEY), pair("alt", "sse")];
+    let index = ReplayIndex::new(CassetteFile {
+        version: FORMAT_VERSION,
+        provider: "anthropic".to_string(),
+        interactions: vec![interaction(
+            "https://x/v1/messages?alt=sse&key=cassette-key",
+            Some(query),
+            Some(vec![pair("content-type", "application/json")]),
+            r#"{"model":"m","messages":[]}"#,
+            200,
+            None,
+            "ok",
+        )],
+    });
+
+    let reordered = post(
+        "https://x/v1/messages?key=cassette-key&alt=sse",
+        &[
+            ("content-type", "application/json"),
+            ("x-api-key", "k"),
+            ("anthropic-version", "v"),
+        ],
+        r#"{"model":"m","messages":[]}"#,
+    );
+    let found = index.find(&reordered).expect("query order does not matter");
+    assert_eq!(found.then.body.as_deref(), Some("ok"));
+
+    let drifted = post(
+        "https://x/v1/messages?key=cassette-key&alt=sse",
+        &[
+            ("content-type", "application/json"),
+            ("x-api-key", "k"),
+            ("anthropic-version", "v"),
+        ],
+        r#"{"model":"m","messages":[ ]}"#,
+    );
+    assert_eq!(
+        index.find(&drifted),
+        Err(Miss::BodyMismatch { candidates: 1 }),
+        "one changed body byte misses, naming how many interactions looked like the request"
+    );
+
+    let elsewhere = post(
+        "https://x/v1/other?key=cassette-key&alt=sse",
+        &[("x-api-key", "k"), ("anthropic-version", "v")],
+        r#"{"model":"m","messages":[]}"#,
+    );
+    assert_eq!(
+        index.find(&elsewhere),
+        Err(Miss::NoRoute),
+        "another path is no route"
+    );
+
+    let other_key = post(
+        "https://x/v1/messages?key=other&alt=sse",
+        &[("x-api-key", "k"), ("anthropic-version", "v")],
+        r#"{"model":"m","messages":[]}"#,
+    );
+    assert_eq!(
+        index.find(&other_key),
+        Err(Miss::NoRoute),
+        "a recorded query pair the request spells differently is no route"
+    );
+}
+
+#[test]
+fn test_find_requires_recorded_contract_headers_by_presence() {
+    let index = ReplayIndex::new(CassetteFile {
+        version: FORMAT_VERSION,
+        provider: "anthropic".to_string(),
+        interactions: vec![interaction(
+            "https://x/v1/messages",
+            None,
+            Some(vec![pair("content-type", "application/json")]),
+            "{}",
+            200,
+            None,
+            "ok",
+        )],
+    });
+    let body = "{}";
+    let present = post(
+        "https://x/v1/messages",
+        &[
+            ("x-api-key", "any"),
+            ("anthropic-version", "2023-06-01"),
+            ("content-type", "application/json"),
+        ],
+        body,
+    );
+    assert!(
+        index.find(&present).is_ok(),
+        "both contract headers present"
+    );
+
+    let other_version = post(
+        "https://x/v1/messages",
+        &[
+            ("x-api-key", "any"),
+            ("anthropic-version", "2099-01-01"),
+            ("content-type", "application/json"),
+        ],
+        body,
+    );
+    assert!(
+        index.find(&other_version).is_ok(),
+        "a contract header's value is never matched — presence is the assertion"
+    );
+
+    let missing = post(
+        "https://x/v1/messages",
+        &[("x-api-key", "any"), ("content-type", "application/json")],
+        body,
+    );
+    assert_eq!(
+        index.find(&missing),
+        Err(Miss::HeaderMissing("anthropic-version".to_string())),
+        "the first absent contract header names itself"
+    );
+
+    let wrong_allowlisted = post(
+        "https://x/v1/messages",
+        &[
+            ("x-api-key", "any"),
+            ("anthropic-version", "v"),
+            ("content-type", "text/plain"),
+        ],
+        body,
+    );
+    assert_eq!(
+        index.find(&wrong_allowlisted),
+        Err(Miss::BodyMismatch { candidates: 1 }),
+        "a recorded allowlist header built differently misses like a body drift"
+    );
+}
+
+#[test]
+fn test_scrub_replaces_credentials_and_drops_other_headers() {
+    let request = post(
+        "https://generativelanguage.googleapis.com/v1beta/models/m:streamGenerateContent?alt=sse&key=AIzaRealKey0123456789",
+        &[
+            ("content-type", "application/json"),
+            ("accept", "*/*"),
+            ("authorization", "Bearer sk-RealKey0123456789"),
+            ("x-goog-api-key", "AIzaRealKey0123456789"),
+            ("x-amz-date", "20260101T000000Z"),
+            ("x-request-id", "abc"),
+        ],
+        "{}",
+    );
+    let url_before = request.url.clone();
+    let kept = keep_request_headers(&request.headers);
+    assert_eq!(
+        kept,
+        vec![
+            pair("content-type", "application/json"),
+            pair("accept", "*/*")
+        ],
+        "the request allowlist is kept and the credential headers — including the AWS signature set — never are"
+    );
+    assert_eq!(
+        request.url, url_before,
+        "the live request is read, never rewritten"
+    );
+    let query = scrubbed_query(&request.url);
+    assert_eq!(
+        query,
+        vec![pair("alt", "sse"), pair("key", CASSETTE_KEY)],
+        "the credential in the query is replaced by the value replay clients send"
+    );
+
+    let response = TransportResponse::from_bytes(
+        200,
+        vec![
+            Header::new("content-type", "text/event-stream"),
+            Header::new("x-request-id", "abc"),
+            Header::new("set-cookie", "session=1"),
+        ],
+        b"data: {}".to_vec(),
+    );
+    let kept = keep_response_headers(&response);
+    assert_eq!(
+        kept,
+        vec![pair("content-type", "text/event-stream")],
+        "x-request-id is absent: the response allowlist keeps content-type and retry-after alone"
+    );
+
+    let mut interactions = vec![interaction(
+        "https://x/v1/messages",
+        Some(vec![pair("key", "real"), pair("token", "real")]),
+        Some(vec![
+            pair("content-type", "application/json"),
+            pair("authorization", "Bearer x"),
+            pair("x-amz-token", "t"),
+        ]),
+        "{}",
+        200,
+        Some(vec![
+            pair("content-type", "application/json"),
+            pair("x-request-id", "abc"),
+        ]),
+        r#"{"id":"msg_real0123456789"}"#,
+    )];
+    scrub(&mut interactions);
+    let scrubbed = CassetteFile {
+        version: FORMAT_VERSION,
+        provider: "anthropic".to_string(),
+        interactions,
+    };
+    let when = &scrubbed.interactions[0].when;
+    assert_eq!(
+        when.query_param.as_deref(),
+        Some([pair("key", CASSETTE_KEY), pair("token", CASSETTE_KEY)].as_slice())
+    );
+    assert_eq!(
+        when.header.as_deref(),
+        Some([pair("content-type", "application/json")].as_slice()),
+        "forbidden request headers are dropped, not redacted in place"
+    );
+    assert_eq!(
+        scrubbed.interactions[0].then.header.as_deref(),
+        Some([pair("content-type", "application/json")].as_slice())
+    );
+    assert_eq!(
+        scrubbed.interactions[0].then.body.as_deref(),
+        Some(r#"{"id":"msg_cassette_1"}"#),
+        "a generated id becomes a deterministic placeholder"
+    );
+    let yaml = scrubbed
+        .to_yaml()
+        .expect("the scrubbed cassette serializes");
+    assert!(
+        scan_for_secrets(&yaml).is_empty(),
+        "nothing the scanner hunts survives the scrub: {yaml}"
+    );
+}
+
+/// The harness's scanner as it stood before the move, verbatim — the parity
+/// oracle for [`scan_for_secrets`] over the committed corpus and a set of
+/// dirty texts the corpus cannot contain.
+fn pre_move_scan_for_secrets(text: &str) -> Vec<String> {
+    const FORBIDDEN_HEADERS: [&str; 4] = ["authorization", "x-api-key", "api-key", "cookie"];
+    let mut violations = Vec::new();
+    let lowercase = text.to_ascii_lowercase();
+    for forbidden in FORBIDDEN_HEADERS
+        .iter()
+        .copied()
+        .chain(std::iter::once("x-amz-security-token"))
+    {
+        let needle = format!("name: {forbidden}");
+        if lowercase.contains(&needle) {
+            violations.push(format!("forbidden header {forbidden:?} present"));
+        }
+    }
+    if lowercase.contains("bearer ") {
+        violations.push("bearer token present".to_string());
+    }
+    for (needle, what) in [
+        ("sk-", "OpenAI-style key"),
+        ("AIza", "Google-style key"),
+        ("AKIA", "AWS-style key"),
+    ] {
+        let mut from = 0;
+        while let Some(found) = text[from..].find(needle) {
+            let start = from + found + needle.len();
+            let run: String = text[start..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            let needle_start = from + found;
+            let mid_token = text
+                .as_bytes()
+                .get(needle_start.wrapping_sub(1))
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-');
+            if run.len() >= 16 && !mid_token {
+                violations.push(format!("{what} present ({needle}{run})"));
+                break;
+            }
+            from = start;
+        }
+    }
+    violations
+}
+
+#[test]
+fn test_scan_for_secrets_is_the_harness_version() {
+    let files = committed_cassettes();
+    let mut compared = 0;
+    for path in &files {
+        let text = std::fs::read_to_string(path).expect("a committed cassette reads");
+        assert_eq!(
+            scan_for_secrets(&text),
+            pre_move_scan_for_secrets(&text),
+            "{} scans the same before and after the move",
+            path.display()
+        );
+        compared += 1;
+    }
+    for dirty in [
+        "header:\n- name: authorization\n  value: Bearer x\n",
+        "- name: x-amz-security-token\n  value: abc",
+        "- name: Cookie\n  value: s=1",
+        "data: Authorization: bearer tok",
+        r#"{"key":"sk-abcdefghijklmnopqrstuvwxyz0123"}"#,
+        "key=AIzaSyA1234567890abcdefghijklmnop&alt=json",
+        "x-amz-credential=AKIAIOSFODNN7EXAMPLE/20260101/us-east-1",
+        "sk-short",
+        "blobabcdefghijklmnopqrstuvwxyzsk-abcdefghijklmnopqrstuvwxyz0123",
+        "AKIA1234",
+        "AIza mid sk-abcdefghijklmnopqrstuvwxyz0123",
+        "",
+    ] {
+        assert_eq!(
+            scan_for_secrets(dirty),
+            pre_move_scan_for_secrets(dirty),
+            "the scanners agree on {dirty:?}"
+        );
+    }
+    assert!(
+        !scan_for_secrets("key=AIzaSyA1234567890abcdefghijklmnop&alt=json").is_empty(),
+        "the dirty set is not clean — a parity over texts neither scanner flags proves nothing"
+    );
+    assert_eq!(
+        compared,
+        files.len(),
+        "every committed cassette was compared"
+    );
+}
+
+#[test]
+fn test_recorder_refuses_a_file_with_a_secret() {
+    let directory = tempfile::tempdir().expect("a scratch directory writes");
+    let path = directory.path().join("anthropic").join("leak.yaml");
+    let recorder = Recorder::new("anthropic");
+    recorder
+        .record(
+            &post(
+                "https://api.anthropic.com/v1/messages",
+                &[
+                    ("x-api-key", "sk-ant-real"),
+                    ("content-type", "application/json"),
+                ],
+                "{}",
+            ),
+            200,
+            &[Header::new("content-type", "application/json")],
+            b"the server echoed: Authorization: Bearer sk-abcdefghijklmnopqrstuvwxyz0123"
+                .as_slice(),
+        )
+        .expect("a text exchange records");
+    match recorder.write(&path) {
+        Err(CassetteError::Secrets(violations)) => assert!(
+            violations.iter().any(|finding| finding.contains("bearer")),
+            "the refusal carries the scan's findings: {violations:?}"
+        ),
+        other => panic!("a cassette carrying a secret is refused: {other:?}"),
+    }
+    assert!(!path.exists(), "nothing was written");
+    let leaked_temporary = path.with_file_name(".leak.yaml.tmp");
+    assert!(
+        !leaked_temporary.exists(),
+        "and no temporary file was left behind"
+    );
+}
+
+#[test]
+fn test_recorder_writes_what_replay_reads() {
+    let directory = tempfile::tempdir().expect("a scratch directory writes");
+    let path = directory.path().join("gemini").join("minimal.yaml");
+    let recorder = Recorder::new("gemini");
+    recorder
+        .record(
+            &post(
+                "https://generativelanguage.googleapis.com/v1beta/models/m:streamGenerateContent?alt=sse&key=AIzaRealKey0123456789",
+                &[("x-goog-api-key", "AIzaRealKey0123456789"), ("content-type", "application/json"), ("accept", "*/*")],
+                r#"{"contents":[]}"#,
+            ),
+            200,
+            &[
+                Header::new("content-type", "text/event-stream"),
+                Header::new("x-request-id", "abc"),
+            ],
+            br#"data: {"responseId":"msg_real0123456789"}"#.as_slice(),
+        )
+        .expect("a text exchange records");
+    recorder.write(&path).expect("a clean cassette writes");
+
+    let file = CassetteFile::read(&path).expect("the written cassette reads back");
+    assert_eq!(file.version, FORMAT_VERSION);
+    assert_eq!(
+        file.provider, "gemini",
+        "the written file names its provider"
+    );
+    assert_eq!(file.interactions.len(), 1);
+    let when = &file.interactions[0].when;
+    assert_eq!(
+        when.query_param.as_deref(),
+        Some([pair("alt", "sse"), pair("key", CASSETTE_KEY)].as_slice())
+    );
+    assert_eq!(
+        when.header.as_deref(),
+        Some(
+            [
+                pair("content-type", "application/json"),
+                pair("accept", "*/*")
+            ]
+            .as_slice()
+        ),
+        "the credential header never entered the file"
+    );
+    assert_eq!(
+        file.interactions[0].then.body.as_deref(),
+        Some(r#"data: {"responseId":"msg_cassette_1"}"#)
+    );
+
+    let index = ReplayIndex::new(file);
+    let replayed = post(
+        "https://generativelanguage.googleapis.com/v1beta/models/m:streamGenerateContent?alt=sse&key=cassette-key",
+        &[
+            ("x-goog-api-key", CASSETTE_KEY),
+            ("content-type", "application/json"),
+            ("accept", "*/*"),
+        ],
+        r#"{"contents":[]}"#,
+    );
+    let found = index
+        .find(&replayed)
+        .expect("a replay client built as the scrub left it hits");
+    let served = ReplayIndex::serve(found);
+    assert_eq!(served.status, 200);
+    assert_eq!(served.header("content-type"), Some("text/event-stream"));
+    assert_eq!(
+        served.header("x-request-id"),
+        None,
+        "the response allowlist is what is served"
+    );
+
+    let binary = post(
+        "https://generativelanguage.googleapis.com/v1beta/x",
+        &[],
+        "{}",
+    );
+    let mut binary = binary;
+    binary.body = vec![0xff, 0xfe];
+    assert!(
+        matches!(
+            recorder.record(&binary, 200, &[], b"ok"),
+            Err(CassetteError::BinaryBody)
+        ),
+        "a binary body is refused by name rather than recorded without it"
+    );
+    assert_eq!(
+        recorder.finish().interactions.len(),
+        1,
+        "and nothing was recorded for it"
+    );
+
+    let mut binary_cassette = CassetteFile::parse(
+        &index_interactions_yaml(&[interaction(
+            "https://x/v1/binary",
+            None,
+            None,
+            "{}",
+            200,
+            None,
+            "ok",
+        )]),
+        "openai",
+    )
+    .expect("it parses");
+    binary_cassette.interactions[0].when.body_base64 = Some("AAEC".to_string());
+    let binary_index = ReplayIndex::new(binary_cassette);
+    assert_eq!(
+        binary_index.find(&post("https://x/v1/binary", &[], "{}")),
+        Err(Miss::BinaryBody),
+        "a base64 body is refused at replay, never matched as nothing"
+    );
+}
+
+/// A bare-sequence rendering of `interactions`, for building an index
+/// without touching the disk.
+fn index_interactions_yaml(interactions: &[Interaction]) -> String {
+    serde_yaml::to_string(interactions).expect("interactions serialize")
+}

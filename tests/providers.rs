@@ -5,6 +5,7 @@
 //! outbound-drift guard. The helpers here hold the parts every suite
 //! shares; client construction stays per suite, behind its feature.
 
+#![cfg(feature = "cassette")]
 #![allow(
     dead_code,
     clippy::pedantic,

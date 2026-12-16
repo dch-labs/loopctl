@@ -14,7 +14,10 @@
 //! `target/provider-conformance/matrix.md` — the "which providers are
 //! proven" table, generated on every run, gaps visible.
 
-#![cfg(any(feature = "openai", feature = "anthropic", feature = "gemini",))]
+#![cfg(all(
+    feature = "cassette",
+    any(feature = "openai", feature = "anthropic", feature = "gemini")
+))]
 #![allow(
     dead_code,
     clippy::pedantic,

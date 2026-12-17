@@ -16,7 +16,9 @@ use std::sync::Mutex;
 use crate::error::recover_guard;
 use crate::transport::{Header, TransportRequest};
 
-use super::format::{CassetteError, CassetteFile, FORMAT_VERSION, Interaction, ThenSpec, WhenSpec};
+use super::format::{
+    CassetteError, CassetteFile, FORMAT_VERSION, Interaction, Pair, ThenSpec, WhenSpec,
+};
 use super::replay::method_name;
 use super::scrub::{
     keep_request_headers, keep_response_header_pairs, path_of, scan_for_secrets, scrub,
@@ -27,16 +29,22 @@ use super::scrub::{
 ///
 /// Exchanges are recorded in the order they were served; the recorder never
 /// reads a credential and never writes until asked to.
+/// The transport-facing entry, `record_exchange`, takes the parts a
+/// recording transport kept, so a live exchange is never rewritten to be
+/// recorded.
 #[derive(Debug)]
 pub struct Recorder {
     /// The provider the exchanges are recorded against.
     ///
     /// Names the wire dialect, and selects the contract headers a replay of the
     /// finished cassette asserts by presence.
+    /// It is read from the directory the cassette will sit in, so a recording
+    /// and its replay agree.
     provider: String,
     /// The exchanges so far, in order.
     ///
-    /// Unscrubbed as recorded; [`finish`](Recorder::finish) scrubs the set into a
+    /// Unscrubbed as recorded; [`finish`](Recorder::finish) scrubs the set into
+    /// a
     /// file. Shared behind a mutex so a transport can record from the task that
     /// served the exchange.
     interactions: Mutex<Vec<Interaction>>,
@@ -47,6 +55,7 @@ impl Recorder {
     ///
     /// Recording is the caller's act: nothing is read or written until
     /// [`record`](Self::record) and [`write`](Self::write) are called.
+    /// The provider is kept for the finished file's header.
     #[must_use]
     pub fn new(provider: impl Into<String>) -> Self {
         Self {
@@ -78,23 +87,50 @@ impl Recorder {
         response_headers: &[Header],
         body: &[u8],
     ) -> Result<(), CassetteError> {
-        let request_body = text_or_binary(&request.body)?;
-        let response_body = text_or_binary(body)?;
         let query = scrubbed_query(&request.url);
         let headers = keep_request_headers(&request.headers);
         let response_headers = keep_response_header_pairs(response_headers);
-        let interaction = Interaction {
-            when: WhenSpec {
+        self.record_exchange(
+            WhenSpec {
                 method: Some(method_name(request.method).to_string()),
                 path: Some(path_of(&request.url).to_string()),
                 query_param: (!query.is_empty()).then_some(query),
                 header: (!headers.is_empty()).then_some(headers),
-                body: request_body,
+                body: None,
                 body_base64: None,
             },
+            &request.body,
+            status,
+            &response_headers,
+            body,
+        )
+    }
+
+    /// Record one exchange from its already-kept parts: the request's `when`
+    /// with its body still to read, and the response as read.
+    ///
+    /// The transport-facing entry, for a recording transport that scrubbed the
+    /// request head when it forwarded and holds the body as it was read back.
+    ///
+    /// # Errors
+    ///
+    /// [`CassetteError::BinaryBody`] when either body is not UTF-8 text;
+    /// nothing is recorded for the exchange in that case.
+    pub(crate) fn record_exchange(
+        &self,
+        mut when: WhenSpec,
+        request_body: &[u8],
+        status: u16,
+        response_headers: &[Pair],
+        body: &[u8],
+    ) -> Result<(), CassetteError> {
+        when.body = text_or_binary(request_body)?;
+        let response_body = text_or_binary(body)?;
+        let interaction = Interaction {
+            when,
             then: ThenSpec {
                 status: Some(status),
-                header: (!response_headers.is_empty()).then_some(response_headers),
+                header: (!response_headers.is_empty()).then_some(response_headers.to_vec()),
                 body: response_body,
                 body_base64: None,
             },
@@ -103,9 +139,26 @@ impl Recorder {
         Ok(())
     }
 
+    /// Whether nothing has been recorded.
+    ///
+    /// The drop-time writer consults it, so a session that never reached the
+    /// provider writes no empty cassette.
+    /// It answers before any scrub, so an exchange the recorder will later
+    /// refuse still counts as recorded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        recover_guard(self.interactions.lock()).is_empty()
+    }
+
     /// The cassette so far, scrubbed: credentials dropped or replaced,
     /// generated ids renamed to placeholders across the whole file, and the
-    /// provider's contract headers named for whoever replays it.
+    /// provider named for whoever replays it.
+    ///
+    /// Scrubbing happens here rather than per exchange because the id renames
+    /// must be consistent across the whole file; the recorder holds the raw
+    /// exchanges until then.
+    /// The recorder itself is left as it was, so a host can finish more than
+    /// once.
     #[must_use]
     pub fn finish(&self) -> CassetteFile {
         let mut interactions = recover_guard(self.interactions.lock()).clone();
@@ -154,6 +207,10 @@ impl Recorder {
 /// `bytes` as the text a cassette keeps: `Some` for non-empty UTF-8, `None`
 /// for an empty body.
 ///
+/// An empty body is `None`, the format's spelling for no body at all.
+/// Text is kept verbatim, placeholders and all; the scrub's renames happen at
+/// [`finish`](Recorder::finish).
+///
 /// # Errors
 ///
 /// [`CassetteError::BinaryBody`] when the bytes are not UTF-8.
@@ -166,9 +223,11 @@ fn text_or_binary(bytes: &[u8]) -> Result<Option<String>, CassetteError> {
         .map_err(|_| CassetteError::BinaryBody)
 }
 
-/// The temporary file [`Recorder::write`] stages a cassette in: a hidden
-/// sibling of `path`, so the rename that publishes it stays on one
-/// filesystem.
+/// The temporary file [`Recorder::write`] stages a cassette in.
+///
+/// A hidden sibling of `path`, so the rename that publishes it stays on one
+/// filesystem and a reader never sees a partial cassette.
+/// A failed rename removes it again.
 fn temporary_sibling(path: &Path) -> PathBuf {
     let name = path
         .file_name()

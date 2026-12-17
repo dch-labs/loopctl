@@ -1,0 +1,609 @@
+//! The cassette transports: record or replay composed onto any provider
+//! client through `with_transport`.
+//!
+//! [`ReplayTransport`] answers every request from a cassette — the
+//! outbound-drift guard as a transport, so a client runs offline against the
+//! bytes a provider once accepted, and a request built differently from the
+//! recording fails the exchange by name instead of reaching a network. The
+//! miss *is* the feature: it names the request, the cassette, and the rule
+//! the request broke.
+//!
+//! [`RecordingTransport`] wraps the carrier a client already uses. It
+//! forwards each exchange as it came — nothing about the live request or
+//! response is rewritten — keeps what the scrub policy allows, and hands the
+//! exchange to a [`Recorder`] once the body has been read to its end or
+//! dropped, recording what was read either way. No task is spawned: the
+//! recording happens on the reader's own polls, or in the body's drop.
+//!
+//! [`Cassette::from_env`] picks one from `LOOPCTL_CASSETTE` for a host that
+//! wants the switch without the wiring: unset means no cassette at all.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+
+use futures::Stream;
+
+use crate::api::error::ApiError;
+use crate::error::recover_guard;
+use crate::transport::{BoxSendFuture, Chunk, HttpTransport, TransportRequest, TransportResponse};
+
+use super::MODE_ENV;
+use super::format::{CassetteError, CassetteFile, Pair, WhenSpec, directory_provider};
+use super::record::Recorder;
+use super::replay::{Miss, ReplayIndex, method_name};
+use super::scrub::{keep_request_headers, keep_response_header_pairs, path_of, scrubbed_query};
+
+/// A cassette in memory, answering requests as a transport.
+///
+/// Nothing reaches a network: this is the outbound-drift guard as a transport,
+/// so a suite runs offline against the bytes a provider once accepted.
+/// A miss is the feature — it fails the exchange by name rather than serving
+/// the wrong response.
+#[derive(Debug)]
+pub struct ReplayTransport {
+    /// The indexed cassette every request is matched against.
+    ///
+    /// Built once from the file; a request never touches the disk again.
+    /// A hit is served from the indexed interaction, a miss from the index's
+    /// own naming of what the request lacked.
+    index: ReplayIndex,
+
+    /// The `provider/scenario` a miss reports.
+    ///
+    /// Read from the file's directory and stem, so a host can tell which
+    /// cassette a drifted request was held to.
+    /// It closes every miss message, in square brackets.
+    cassette_name: String,
+}
+
+impl ReplayTransport {
+    /// Replay the cassette at `path`, named for misses by its directory and
+    /// stem (`openai/minimal_text`).
+    ///
+    /// The name is the file's `provider/scenario`, read from its directory and
+    /// stem the way [`CassetteFile::read`] reads the provider.
+    /// A file that parses is indexed once; nothing is read again per request.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`CassetteFile::read`] refuses: an unreadable file, a shape or
+    /// field the format does not define, or a version other than 1.
+    pub fn from_path(path: impl AsRef<Path>) -> Result<Self, CassetteError> {
+        let path = path.as_ref();
+        let file = CassetteFile::read(path)?;
+        Ok(Self::from_file(file, cassette_name(path)))
+    }
+
+    /// Replay a cassette already in memory, reporting misses under
+    /// `cassette_name`.
+    ///
+    /// For a cassette a host parsed or built itself; the name is reported
+    /// with every miss, so it should say where the cassette came from. The
+    /// file is indexed once, here, and never read again.
+    #[must_use]
+    pub fn from_file(file: CassetteFile, cassette_name: impl Into<String>) -> Self {
+        Self {
+            index: ReplayIndex::new(file),
+            cassette_name: cassette_name.into(),
+        }
+    }
+
+    /// The name a miss reports: the cassette's `provider/scenario`.
+    ///
+    /// For a host that reports the miss with the cassette it named.
+    /// It is the `provider/scenario` of the file, or whatever
+    /// [`from_file`](Self::from_file) was given.
+    #[must_use]
+    pub fn cassette_name(&self) -> &str {
+        &self.cassette_name
+    }
+}
+
+impl HttpTransport for ReplayTransport {
+    fn send(
+        &self,
+        request: TransportRequest,
+    ) -> BoxSendFuture<Result<TransportResponse, ApiError>> {
+        let result = match self.index.find(&request) {
+            Ok(interaction) => Ok(ReplayIndex::serve(interaction)),
+            Err(miss) => Err(ApiError::config(miss_message(
+                &request,
+                &self.cassette_name,
+                &miss,
+            ))),
+        };
+        Box::pin(async move { result })
+    }
+
+    fn name(&self) -> &'static str {
+        "cassette-replay"
+    }
+}
+
+/// A provider client's own carrier, wrapped so every exchange is recorded.
+///
+/// Forwards to the inner transport and records what the scrub policy allows
+/// once each body has been read. Built around a shared [`Recorder`] with
+/// [`new`](Self::new), for a host that writes the cassette itself, or around
+/// a path with [`to_file`](Self::to_file), for one that wants the cassette
+/// written for it.
+///
+/// With `to_file`, the cassette is written when the transport *and* every
+/// body it handed out have been dropped, so a stream that outlives the client
+/// that opened it is still in the file.
+#[derive(Debug)]
+pub struct RecordingTransport {
+    /// The carrier the exchange is forwarded through.
+    ///
+    /// The client's own transport, unchanged: the recording never stands
+    /// between the provider and the request it accepted.
+    /// Every exchange is forwarded through it first and recorded second.
+    inner: Arc<dyn HttpTransport>,
+
+    /// Where each completed exchange goes, and when the cassette is written.
+    ///
+    /// Shared with every body the transport tees, so the write waits for the
+    /// last of them.
+    flush: Arc<Flush>,
+}
+
+impl RecordingTransport {
+    /// Forward through `inner`, recording each exchange into `recorder`.
+    ///
+    /// The host writes the cassette when its session is over, through
+    /// [`Recorder::write`].
+    /// Until then the recorder keeps every exchange, so the host can inspect
+    /// or refuse it before anything touches a disk.
+    #[must_use]
+    pub fn new(inner: Arc<dyn HttpTransport>, recorder: Arc<Recorder>) -> Self {
+        Self {
+            inner,
+            flush: Arc::new(Flush::new(recorder, None)),
+        }
+    }
+
+    /// Forward through `inner`, recording into a fresh [`Recorder`] for the
+    /// provider `path`'s directory names, and write the cassette to `path`
+    /// when the transport and every body it handed out have been dropped.
+    ///
+    /// The provider is read the way [`CassetteFile::read`] reads it — the
+    /// directory the file sits in — so a recording and its replay agree on
+    /// the wire's contract headers.
+    /// A body still unread at that point is recorded as read up to its last
+    /// chunk; a refused or failed write is announced on stderr, the one
+    /// channel a drop has.
+    /// Nothing is written when nothing was recorded, so a session that never
+    /// reached the provider leaves no empty cassette.
+    #[must_use]
+    pub fn to_file(inner: Arc<dyn HttpTransport>, path: impl AsRef<Path>) -> Self {
+        let path = path.as_ref();
+        Self {
+            inner,
+            flush: Arc::new(Flush::new(
+                Arc::new(Recorder::new(directory_provider(path))),
+                Some(path.to_path_buf()),
+            )),
+        }
+    }
+
+    /// The recorder exchanges go to.
+    ///
+    /// The handle a host reads or writes through when it keeps the cassette in
+    /// its own hands.
+    /// With [`to_file`](Self::to_file) the drop writes it, so a host rarely
+    /// needs this.
+    #[must_use]
+    pub fn recorder(&self) -> Arc<Recorder> {
+        Arc::clone(&self.flush.recorder)
+    }
+}
+
+impl HttpTransport for RecordingTransport {
+    fn send(
+        &self,
+        request: TransportRequest,
+    ) -> BoxSendFuture<Result<TransportResponse, ApiError>> {
+        let head = kept_head(&request);
+        let request_body = request.body.clone();
+        let flush = Arc::clone(&self.flush);
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            let TransportResponse {
+                status,
+                headers,
+                body,
+            } = inner.send(request).await?;
+            let response_headers = keep_response_header_pairs(&headers);
+            flush.body_opened();
+            let body = Box::pin(TeeBody {
+                inner: body,
+                head,
+                request_body,
+                status,
+                response_headers,
+                flush,
+                buffer: Vec::new(),
+                recorded: false,
+            });
+            Ok(TransportResponse {
+                status,
+                headers,
+                body,
+            })
+        })
+    }
+
+    fn name(&self) -> &'static str {
+        "cassette-record"
+    }
+}
+
+impl Drop for RecordingTransport {
+    fn drop(&mut self) {
+        self.flush.transport_closed();
+    }
+}
+
+/// The end of a recording session: where the exchanges go, and the moment
+/// the cassette is written.
+///
+/// The transport and every body it handed out hold a handle. The cassette is
+/// written when the transport has been dropped and no body is still unread,
+/// so a stream that outlives the client that opened it is still in the file.
+/// A refused or failed write is announced on stderr, the one channel a drop
+/// has.
+#[derive(Debug)]
+struct Flush {
+    /// The recorder the exchanges go to.
+    recorder: Arc<Recorder>,
+
+    /// The cassette written at the end, if any; `None` for a transport built
+    /// with [`RecordingTransport::new`], whose host writes it.
+    path: Option<PathBuf>,
+
+    /// What the write waits on.
+    state: Mutex<FlushState>,
+}
+
+/// What [`Flush`] waits on before it writes.
+#[derive(Debug)]
+struct FlushState {
+    /// Cleared when the transport is dropped.
+    transport_alive: bool,
+
+    /// Bodies handed out and not yet dropped.
+    bodies: usize,
+
+    /// Set once the cassette has been written, so the second of two releases
+    /// finds nothing to do; cleared again when a body arrives after the
+    /// write, since its exchange still has to reach the file.
+    written: bool,
+}
+
+impl Flush {
+    /// A flush for `recorder`'s cassette at `path`, if any, with the transport
+    /// alive and no body handed out.
+    fn new(recorder: Arc<Recorder>, path: Option<PathBuf>) -> Self {
+        Self {
+            recorder,
+            path,
+            state: Mutex::new(FlushState {
+                transport_alive: true,
+                bodies: 0,
+                written: false,
+            }),
+        }
+    }
+
+    /// A body handed out: the write waits for its drop, and an exchange that
+    /// arrives after a write puts the cassette back in the pipeline.
+    fn body_opened(&self) {
+        let mut state = recover_guard(self.state.lock());
+        state.bodies = state.bodies.saturating_add(1);
+        state.written = false;
+    }
+
+    /// A body dropped: write if the transport is gone and this was the last.
+    fn body_closed(&self) {
+        let mut state = recover_guard(self.state.lock());
+        state.bodies = state.bodies.saturating_sub(1);
+        drop(state);
+        self.write_if_done();
+    }
+
+    /// The transport dropped: write if no body is unread.
+    fn transport_closed(&self) {
+        recover_guard(self.state.lock()).transport_alive = false;
+        self.write_if_done();
+    }
+
+    /// Write the cassette once nothing is left to wait for.
+    fn write_if_done(&self) {
+        let due = {
+            let mut state = recover_guard(self.state.lock());
+            if state.transport_alive || state.bodies != 0 || state.written {
+                false
+            } else {
+                state.written = true;
+                true
+            }
+        };
+        if !due {
+            return;
+        }
+        let Some(path) = &self.path else {
+            return;
+        };
+        if self.recorder.is_empty() {
+            return;
+        }
+        if let Err(error) = self.recorder.write(path) {
+            eprintln!(
+                "cassette: the recording was not written to {}: {error}",
+                path.display()
+            );
+        }
+    }
+}
+
+/// The body of a recorded response: the inner carrier's chunks as they came,
+/// read once into the recording.
+///
+/// Records when the inner stream ends or when the body is dropped — a caller
+/// that stops reading early has its partial body recorded, and nothing waits
+/// on a stream nobody polls.
+/// The recording happens on the reader's own polls; no task is spawned.
+/// An inner carrier that fails mid-body is not a recording of what the
+/// provider returned, so the exchange is dropped and the failure announced.
+struct TeeBody {
+    /// The inner carrier's body, forwarded chunk for chunk.
+    ///
+    /// Polled by the reader, never ahead of it.
+    /// Each chunk is appended to the buffer and then handed on unchanged.
+    inner: Pin<Box<dyn Stream<Item = Result<Chunk, ApiError>> + Send>>,
+
+    /// The request's kept head, as the scrub policy records it.
+    ///
+    /// Method, path, scrubbed query, and allowlisted headers; its body is
+    /// filled in from `request_body` at the recording.
+    /// Kept when the request was forwarded, so a request the client later
+    /// mutates is recorded as it was sent.
+    head: WhenSpec,
+
+    /// The request's body bytes, as sent.
+    ///
+    /// Kept verbatim so the recording can refuse a binary body by name.
+    /// A text body is recorded as the `when` side's `body`.
+    request_body: Vec<u8>,
+
+    /// The response status.
+    ///
+    /// Recorded as answered, errors included — a 429 cassette must replay as
+    /// a 429.
+    /// The client sees the same status on the way through.
+    status: u16,
+
+    /// The response's allowlisted headers.
+    ///
+    /// `content-type` and `retry-after` alone, as the scrub policy keeps them.
+    /// The client's response still carries every header the provider sent.
+    response_headers: Vec<Pair>,
+
+    /// Where the exchange goes when it is recorded, and what waits for this
+    /// body's drop before writing.
+    flush: Arc<Flush>,
+
+    /// The response bytes read so far.
+    ///
+    /// What the exchange is recorded with when the body ends or is dropped.
+    /// Grows by exactly the chunks the caller was handed.
+    buffer: Vec<u8>,
+
+    /// Whether the exchange has been recorded, or dropped as unrecordable.
+    ///
+    /// An end followed by a drop records once: the first of the two wins and
+    /// the second finds nothing to do.
+    /// A body that ends normally is recorded on its last poll, so a caller
+    /// that drops it afterwards changes nothing.
+    recorded: bool,
+}
+
+impl TeeBody {
+    /// Hand the exchange to the recorder with whatever body was read.
+    ///
+    /// Once per body: the first of an end or a drop records, the second finds
+    /// nothing to do.
+    /// A refusal from the recorder — a binary body — is announced on stderr, a
+    /// drop having no other channel.
+    fn record(&mut self) {
+        if self.recorded {
+            return;
+        }
+        self.recorded = true;
+        let when = self.head.clone();
+        if let Err(error) = self.flush.recorder.record_exchange(
+            when,
+            &self.request_body,
+            self.status,
+            &self.response_headers,
+            &self.buffer,
+        ) {
+            eprintln!("cassette: an exchange was not recorded: {error}");
+        }
+    }
+}
+
+impl Stream for TeeBody {
+    type Item = Result<Chunk, ApiError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        match this.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                this.buffer.extend_from_slice(&chunk);
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Ready(Some(Err(error))) => {
+                this.recorded = true;
+                eprintln!(
+                    "cassette: an exchange was not recorded: the carrier failed mid-body ({error})"
+                );
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(None) => {
+                this.record();
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for TeeBody {
+    fn drop(&mut self) {
+        self.record();
+        self.flush.body_closed();
+    }
+}
+
+/// The host's switch between record, replay, and no cassette.
+///
+/// The variable it reads is [`MODE_ENV`], the same one
+/// [`CassetteMode`](super::CassetteMode) reads.
+/// The two disagree on unset on purpose: a replay suite always has a cassette
+/// to serve from, while a host that never heard of one must run unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cassette;
+
+impl Cassette {
+    /// The transport `LOOPCTL_CASSETTE` asks for around `inner`, or `None`
+    /// when it asks for none.
+    ///
+    /// Unset or empty — the default — is `Ok(None)`: a host that never heard
+    /// of cassettes runs unchanged. `record` wraps `inner` in a
+    /// [`RecordingTransport`] that writes `path` when dropped, and needs the
+    /// inner transport to forward through. Any other value — `replay`
+    /// included — answers from the cassette at `path` through a
+    /// [`ReplayTransport`] and ignores `inner`, so a typo can never record.
+    ///
+    /// # Errors
+    ///
+    /// [`CassetteError::RecordingWithoutTransport`] when `record` is asked
+    /// for with no `inner`; whatever [`ReplayTransport::from_path`] refuses
+    /// when the cassette cannot be read.
+    pub fn from_env(
+        path: impl AsRef<Path>,
+        inner: Option<Arc<dyn HttpTransport>>,
+    ) -> Result<Option<Arc<dyn HttpTransport>>, CassetteError> {
+        match std::env::var(MODE_ENV)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .as_deref()
+        {
+            None => Ok(None),
+            Some("record") => {
+                let inner = inner.ok_or(CassetteError::RecordingWithoutTransport)?;
+                Ok(Some(Arc::new(RecordingTransport::to_file(inner, path))))
+            }
+            Some(_) => Ok(Some(Arc::new(ReplayTransport::from_path(path)?))),
+        }
+    }
+}
+
+/// The message a miss fails the exchange with.
+///
+/// The query is spelled through [`scrubbed_query`], so a credential under a
+/// sensitive query name never reaches an error message.
+/// The kind comes first, so a log line names the rule before the request; the
+/// cassette name closes it in square brackets.
+fn miss_message(request: &TransportRequest, cassette_name: &str, miss: &Miss) -> String {
+    let query = scrubbed_query(&request.url);
+    let query_spelling = if query.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "?{}",
+            query
+                .iter()
+                .map(|pair| format!("{}={}", pair.name, pair.value))
+                .collect::<Vec<_>>()
+                .join("&")
+        )
+    };
+    format!(
+        "cassette miss ({kind}): {method} {path}{query} [{cassette_name}] — {miss}",
+        kind = miss_kind(miss),
+        method = method_name(request.method),
+        path = path_of(&request.url),
+        query = query_spelling,
+    )
+}
+
+/// The short name of a miss, for the first words of its message.
+///
+/// The [`Miss`] itself is spelled out after the request, so the kind stays
+/// short enough to grep for.
+/// Four kinds, one per way a request can miss.
+fn miss_kind(miss: &Miss) -> &'static str {
+    match miss {
+        Miss::NoRoute => "no route",
+        Miss::HeaderMissing(_) => "header missing",
+        Miss::HeaderMismatch { .. } => "header mismatch",
+        Miss::BodyMismatch { .. } => "body mismatch",
+        Miss::BinaryBody => "binary body",
+    }
+}
+
+/// The request's kept head, as the scrub policy records it.
+///
+/// Method, path, scrubbed query, and allowlisted headers, with the body left
+/// for the recording to fill in.
+/// A recording transport keeps it when the request is forwarded, so the live
+/// request is read and never rewritten.
+fn kept_head(request: &TransportRequest) -> WhenSpec {
+    let query = scrubbed_query(&request.url);
+    let headers = keep_request_headers(&request.headers);
+    WhenSpec {
+        method: Some(method_name(request.method).to_string()),
+        path: Some(path_of(&request.url).to_string()),
+        query_param: (!query.is_empty()).then_some(query),
+        header: (!headers.is_empty()).then_some(headers),
+        body: None,
+        body_base64: None,
+    }
+}
+
+/// The `provider/scenario` a cassette at `path` is named by.
+///
+/// From its directory and stem, the way [`CassetteFile::read`] reads the
+/// provider; a file with no directory is named by its stem alone.
+/// The name is what a miss reports.
+fn cassette_name(path: &Path) -> String {
+    let scenario = path
+        .file_stem()
+        .map_or_else(Default::default, |stem| stem.to_string_lossy().into_owned());
+    let provider = directory_provider(path);
+    if provider.is_empty() {
+        scenario
+    } else {
+        format!("{provider}/{scenario}")
+    }
+}
+
+impl fmt::Display for ReplayTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "cassette-replay({})", self.cassette_name)
+    }
+}
+
+impl fmt::Display for RecordingTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.flush.path {
+            Some(path) => write!(f, "cassette-record({})", path.display()),
+            None => write!(f, "cassette-record"),
+        }
+    }
+}

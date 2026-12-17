@@ -34,6 +34,9 @@ fn root() -> PathBuf {
 }
 
 /// Every committed cassette under `tests/cassettes/<provider>/<scenario>.yaml`.
+///
+/// Read straight off the disk, so a fixture added or renamed is seen here
+/// without any list to maintain.
 fn committed_cassettes() -> Vec<PathBuf> {
     let mut files = Vec::new();
     let corpus = root().join("tests/cassettes");
@@ -60,6 +63,9 @@ fn pair(name: &str, value: &str) -> Pair {
 }
 
 /// A POST of `body` to `url`, carrying `headers`.
+///
+/// Built field by field rather than through a constructor, so the test says
+/// exactly what goes on the wire.
 fn post(url: &str, headers: &[(&str, &str)], body: &str) -> TransportRequest {
     TransportRequest {
         method: Method::Post,
@@ -76,6 +82,9 @@ fn post(url: &str, headers: &[(&str, &str)], body: &str) -> TransportRequest {
 /// One recorded exchange: `POST` to `url` with `query`, allowlisted
 /// `headers`, and `request_body`, answered with `status`, `response_headers`,
 /// and `response_body`.
+///
+/// The path is read from the URL the way the recorder reads it, so a cassette
+/// built here routes exactly as one written to disk would.
 fn interaction(
     url: &str,
     query: Option<Vec<Pair>>,
@@ -277,6 +286,72 @@ fn test_find_matches_body_bytes_and_query_order_insensitively() {
 }
 
 #[test]
+fn test_path_of_routes_on_the_path_alone() {
+    use loopctl::cassette::scrub::path_of;
+    assert_eq!(
+        path_of("https://api.openai.com/v1/chat/completions?key=x"),
+        "/v1/chat/completions",
+        "the host is where the recording was made, never where it replays"
+    );
+    assert_eq!(
+        path_of("http://cassette.local/v1/chat/completions"),
+        "/v1/chat/completions"
+    );
+    assert_eq!(
+        path_of("https://host"),
+        "/",
+        "a URL whose authority ends the string routes on the root"
+    );
+    assert_eq!(
+        path_of("/v1/messages?alt=sse"),
+        "/v1/messages",
+        "a URL spelled without a scheme is a path already"
+    );
+}
+
+#[test]
+fn test_a_recorded_wildcard_accept_is_satisfied_by_no_accept_header() {
+    let index = ReplayIndex::new(CassetteFile {
+        version: FORMAT_VERSION,
+        provider: "openai".to_string(),
+        interactions: vec![interaction(
+            "https://x/v1/chat/completions",
+            None,
+            Some(vec![
+                pair("content-type", "application/json"),
+                pair("accept", "*/*"),
+            ]),
+            "{}",
+            200,
+            None,
+            "ok",
+        )],
+    });
+    let mut without = post(
+        "https://x/v1/chat/completions",
+        &[
+            ("authorization", "any"),
+            ("content-type", "application/json"),
+        ],
+        "{}",
+    );
+    assert!(
+        index.find(&without).is_ok(),
+        "a carrier that injects no accept header is not drifting from a recorded */*"
+    );
+    without
+        .headers
+        .push(Header::new("accept", "application/json"));
+    assert_eq!(
+        index.find(&without),
+        Err(Miss::HeaderMismatch {
+            name: "accept".to_string()
+        }),
+        "an explicit, narrower accept is a different request, named for the header"
+    );
+}
+
+#[test]
 fn test_find_requires_recorded_contract_headers_by_presence() {
     let index = ReplayIndex::new(CassetteFile {
         version: FORMAT_VERSION,
@@ -342,8 +417,10 @@ fn test_find_requires_recorded_contract_headers_by_presence() {
     );
     assert_eq!(
         index.find(&wrong_allowlisted),
-        Err(Miss::BodyMismatch { candidates: 1 }),
-        "a recorded allowlist header built differently misses like a body drift"
+        Err(Miss::HeaderMismatch {
+            name: "content-type".to_string()
+        }),
+        "a recorded allowlist header built differently is its own miss, named for the header"
     );
 }
 
@@ -451,6 +528,9 @@ fn test_scrub_replaces_credentials_and_drops_other_headers() {
 /// The harness's scanner as it stood before the move, verbatim — the parity
 /// oracle for [`scan_for_secrets`] over the committed corpus and a set of
 /// dirty texts the corpus cannot contain.
+///
+/// It indexes and slices as the harness was allowed to; this file allows the
+/// same lints so the two bodies stay line-for-line comparable.
 fn pre_move_scan_for_secrets(text: &str) -> Vec<String> {
     const FORBIDDEN_HEADERS: [&str; 4] = ["authorization", "x-api-key", "api-key", "cookie"];
     let mut violations = Vec::new();
@@ -692,6 +772,9 @@ fn test_recorder_writes_what_replay_reads() {
 
 /// A bare-sequence rendering of `interactions`, for building an index
 /// without touching the disk.
+///
+/// The committed fixtures' own framing, so what is parsed here is what a
+/// fixture would be.
 fn index_interactions_yaml(interactions: &[Interaction]) -> String {
     serde_yaml::to_string(interactions).expect("interactions serialize")
 }

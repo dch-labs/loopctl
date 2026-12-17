@@ -470,12 +470,21 @@ impl OtelTracingLayer {
     /// Flush and shut the underlying providers down (graceful teardown for
     /// hosts that composed the layer themselves).
     ///
+    /// Takes `&self`, not `self`: hosts arm the layer through a
+    /// `reload::Layer` slot and keep a second `Arc` clone alive in the
+    /// install (and in the flush hook itself), so a consuming shutdown
+    /// fails `Arc::try_unwrap` on every exit and the meter provider never
+    /// gets its final flush — a run shorter than the export interval then
+    /// ships no metrics at all. The SDK's `shutdown(&self)` is idempotent,
+    /// so a by-reference teardown is safe to call from any surviving
+    /// clone, and late callers find the providers already shut.
+    ///
     /// # Errors
     ///
     /// [`OtelInstallError::Flush`](crate::OtelInstallError::Flush) when a
     /// provider's flush or shutdown fails; the providers are shut down
     /// either way.
-    pub fn shutdown(self) -> Result<(), crate::OtelInstallError> {
+    pub fn shutdown(&self) -> Result<(), crate::OtelInstallError> {
         let mut first = Ok(());
         if let Some(handle) = &self.installed_meter {
             handle.mark_shut_down();

@@ -23,35 +23,47 @@ pub const FORMAT_VERSION: u32 = 1;
 
 /// One name/value pair as it appears in a cassette (headers, query).
 ///
-/// The recording format serializes header and query entries as
-/// `{name, value}` maps; this mirrors that shape so a cassette round-trips
-/// through the engine unchanged.
+/// The recording format serializes header and query entries as `{name, value}`
+/// maps — the shape the first recorder wrote and the committed fixtures keep —
+/// so a cassette round-trips through the engine unchanged.
+/// A pair is compared on replay exactly as recorded: name and value, no
+/// normalisation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pair {
     /// The pair's name, e.g. `content-type` or `key`.
     ///
     /// Serialized as a map key inside the cassette's YAML, matching the
     /// recording format's `{name, value}` shape.
+    /// A header name is looked up without regard to case; the value beside it
+    /// is compared exactly, so the name is the loose half of a pair.
     pub name: String,
 
     /// The pair's value exactly as recorded (post-scrub).
     ///
-    /// Replay matches this verbatim, so any rewrite (the sensitive query
-    /// scrub, an id rename) must be mirrored by the replay-side client
-    /// configuration.
+    /// Replay matches this verbatim, so any rewrite (the sensitive query scrub,
+    /// an id rename) must be mirrored by the replay-side client configuration.
+    /// That is why replay clients are configured with
+    /// [`CASSETTE_KEY`](crate::cassette::CASSETTE_KEY): the scrubber writes
+    /// that value where a credential stood.
     pub value: String,
 }
 
 /// The recorded request side of one interaction.
 ///
-/// Only the fields the engine records and matches; unknown fields in a
-/// file are ignored on load and dropped on rewrite.
+/// Only the fields the engine records and matches; unknown fields in a file are
+/// ignored on load and dropped on rewrite.
+/// A field the recording left open constrains nothing on replay, and
+/// `body_base64` is kept for the round-trip but refused at replay, since a
+/// binary body has no matcher here.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WhenSpec {
     /// The HTTP method, e.g. `POST`.
     ///
     /// Recorded verbatim from the accepted request and matched exactly on
     /// replay.
+    /// Spellings are compared after upper-casing both sides, so a recording of
+    /// `post` and a request of `POST` route together; an absent method routes
+    /// on anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
 
@@ -59,13 +71,18 @@ pub struct WhenSpec {
     ///
     /// Includes the provider's full path prefix — the forwarding proxy
     /// preserves it, so the cassette and the replay request agree.
+    /// The host is never part of it: the same cassette replays against whatever
+    /// base URL a client is configured with, as long as the path matches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
 
     /// Recorded query parameters, matched exactly.
     ///
-    /// Sensitive names keep their slot with the scrubbed dummy value,
-    /// because replay clients send that same dummy.
+    /// Sensitive names keep their slot with the scrubbed dummy value, because
+    /// replay clients send that same dummy.
+    /// Every recorded pair must be present in the request with its recorded
+    /// value; pairs the request sends beyond the recording are ignored, and
+    /// their order is never compared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query_param: Option<Vec<Pair>>,
 
@@ -73,35 +90,50 @@ pub struct WhenSpec {
     ///
     /// `content-type` and `accept` as captured by the recording rule;
     /// credential-bearing headers never enter this list.
+    /// Every recorded pair must match the request by value, with one looseness
+    /// the wire asks for: a recorded `accept` of `*/*` is satisfied by a
+    /// request that sends no `accept` at all, since that is what the wildcard
+    /// means.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<Vec<Pair>>,
 
     /// The exact request body bytes, matched verbatim.
     ///
-    /// This field is the outbound-drift guard: a client that builds one
-    /// byte differently than the recorded request misses the replay.
+    /// This field is the outbound-drift guard: a client that builds one byte
+    /// differently than the recorded request misses the replay.
+    /// A miss is a [`Miss::BodyMismatch`](crate::cassette::Miss::BodyMismatch)
+    /// naming how many recorded interactions shared the request's route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
 
     /// Binary request bodies.
     ///
     /// Kept on round-trip but refused at replay: none of the supported
-    /// providers send binary requests, and a binary matcher cannot be
-    /// silently skipped without losing the drift guard.
+    /// providers send binary requests, and a binary matcher cannot be silently
+    /// skipped without losing the drift guard.
+    /// Replay refuses such an interaction with
+    /// [`Miss::BinaryBody`](crate::cassette::Miss::BinaryBody), and the
+    /// recorder refuses a binary body by name, so a cassette never gains one
+    /// through this engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_base64: Option<String>,
 }
 
 /// The recorded response side of one interaction.
 ///
-/// Everything here is served verbatim on replay after the scrub pass;
-/// nothing in it participates in request matching.
+/// Everything here is served verbatim on replay after the scrub pass; nothing
+/// in it participates in request matching.
+/// Only the allowlisted headers remain after that pass, so nothing
+/// provider-specific leaks into a committed file, and the status is served as
+/// recorded — a 429 included.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ThenSpec {
     /// The response status code.
     ///
     /// Served as-is on replay — including error statuses a scenario
     /// deliberately recorded (a 429 cassette must fail the request).
+    /// Replay never reclassifies it: the caller reads the status exactly as the
+    /// provider answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
 
@@ -109,40 +141,53 @@ pub struct ThenSpec {
     ///
     /// Only the response allowlist survives the scrub, so nothing
     /// provider-specific leaks into the committed file.
+    /// `content-type` and `retry-after` alone remain, because the SSE parser
+    /// keys off the first and the retry machinery parses the second; everything
+    /// else is dropped before the file is written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<Vec<Pair>>,
 
     /// The response body verbatim (ids already placeholdered).
     ///
-    /// Not matched on replay — responses are served, requests are matched
-    /// — so nondeterministic model text between recordings is fine; only
-    /// the ids are renamed, for stable diffs.
+    /// Not matched on replay — responses are served, requests are matched — so
+    /// nondeterministic model text between recordings is fine; only the ids are
+    /// renamed, for stable diffs.
+    /// A generated id under a known prefix becomes a placeholder file-wide, so
+    /// a re-recorded cassette differs only in the model's wording.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
 
     /// Binary response bodies.
     ///
-    /// Same refusal as [`WhenSpec::body_base64`]: every body these
-    /// providers stream is UTF-8 JSON or SSE, and replay refuses rather
-    /// than serving nothing for a binary payload.
+    /// Same refusal as [`WhenSpec::body_base64`]: every body these providers
+    /// stream is UTF-8 JSON or SSE, and replay refuses rather than serving
+    /// nothing for a binary payload.
+    /// The refusal is by name, through
+    /// [`Miss::BinaryBody`](crate::cassette::Miss::BinaryBody), so a binary
+    /// cassette is never mistaken for an empty one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_base64: Option<String>,
 }
 
 /// One recorded request/response exchange.
 ///
-/// A cassette file holds a sequence of these, one per HTTP interaction, in
-/// the order the scenario drove them.
+/// A cassette file holds a sequence of these, one per HTTP interaction, in the
+/// order the scenario drove them.
+/// The file's framing — a bare sequence or the versioned mapping — wraps them;
+/// the interaction itself is the same in both.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Interaction {
     /// The request the provider accepted.
     ///
     /// Everything replay matches on lives here.
+    /// The response beside it is never consulted for a match.
     pub when: WhenSpec,
 
     /// The response the provider returned.
     ///
     /// Everything replay serves lives here.
+    /// Nothing in it participates in request matching, so a re-recorded answer
+    /// that differs in wording still replays against the same request.
     pub then: ThenSpec,
 }
 
@@ -161,20 +206,27 @@ pub struct CassetteFile {
     ///
     /// [`FORMAT_VERSION`] for everything this engine reads; a file naming
     /// another version is refused by [`read`](Self::read).
+    /// It is refused whole rather than read field by field, since a shape this
+    /// engine does not know cannot be guessed at.
     pub version: u32,
 
     /// The provider the interactions were recorded against.
     ///
-    /// Names the cassette's wire dialect — the directory a fixture sits in,
-    /// or the value a written file carries — and selects the contract
-    /// headers replay asserts are present.
+    /// Names the cassette's wire dialect — the directory a fixture sits in, or
+    /// the value a written file carries — and selects the contract headers
+    /// replay asserts are present.
+    /// The selection is
+    /// [`contract_headers`](crate::cassette::replay::contract_headers); an
+    /// unknown provider asserts nothing beyond the recorded bytes.
     pub provider: String,
 
     /// The recorded exchanges, in the order the scenario drove them.
     ///
-    /// Replay serves them in this order, and the scrubber renames ids across the
-    /// whole sequence, so an id one response mints still matches the request that
-    /// echoes it later.
+    /// Replay serves them in this order, and the scrubber renames ids across
+    /// the whole sequence, so an id one response mints still matches the
+    /// request that echoes it later.
+    /// The first matching interaction wins a replay, as the harness's first
+    /// registered mock does.
     pub interactions: Vec<Interaction>,
 }
 
@@ -182,6 +234,8 @@ pub struct CassetteFile {
 ///
 /// Every way the engine refuses a file or an exchange, named so a caller can
 /// tell a bad recording from a bad request.
+/// The set is `#[non_exhaustive]`: a newer engine may refuse for a reason this
+/// one does not know.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum CassetteError {
@@ -189,31 +243,67 @@ pub enum CassetteError {
     ///
     /// The operating system's own error, for a missing file, an unreadable
     /// directory, or a failed rename.
+    /// The [`source`](std::error::Error::source) is the `io::Error` itself.
     Io(std::io::Error),
-    /// The text is not a cassette this format knows — a bad shape, or a
-    /// field the format does not define.
+    /// The text is not a cassette this format knows.
+    ///
+    /// Either the shape is neither framing, or a mapping names a field the
+    /// format does not define.
+    /// The latter is refused by name, since a field from a newer engine cannot
+    /// be guessed at; the YAML error says which.
     Parse(serde_yaml_ng::Error),
-    /// The cassette text carries what must never be committed — one
-    /// message per finding, as [`scan_for_secrets`](crate::cassette::scan_for_secrets)
-    /// reports them; nothing was written.
+    /// The cassette text carries what must never be committed.
+    ///
+    /// One message per finding, as
+    /// [`scan_for_secrets`](crate::cassette::scan_for_secrets) reports them.
+    /// Nothing was written: a caller shows the findings to the human who
+    /// recorded the session.
     Secrets(Vec<String>),
     /// The file names a format version this engine does not read.
     ///
     /// A recording from a newer engine: refused whole rather than read field by
     /// field, since a shape this engine does not know cannot be guessed at.
+    /// The two figures ride along so the caller can say how far ahead the file
+    /// is.
     Version {
         /// The version the file names.
         ///
-        /// Reported as written, so the reader can tell how far ahead the file is.
+        /// Reported as written, so the reader can tell how far ahead the file
+        /// is.
+        /// It is checked against `supported` after the shape parses, so a bad
+        /// version is reported as itself and not as a malformed field.
         found: u32,
         /// The version this engine reads.
         ///
         /// [`FORMAT_VERSION`], for the reader to compare against `found`.
+        /// A file at any other version is refused whole.
         supported: u32,
     },
-    /// A binary body was handed to the recorder, which writes text bodies
-    /// only; the recording is refused rather than dropped.
+    /// A binary body was handed to the recorder, which writes text bodies only.
+    ///
+    /// The recording is refused rather than dropped: an exchange recorded
+    /// without its body would replay as a lie.
+    /// Replay refuses a cassette that carries one the same way, through
+    /// [`Miss::BinaryBody`](crate::cassette::Miss::BinaryBody).
     BinaryBody,
+    /// Record mode was asked for with no transport to forward through.
+    ///
+    /// A recording needs a carrier to the real provider, and running the
+    /// session against nothing would record an exchange that never happened.
+    /// The switch refuses instead of silently recording nothing.
+    RecordingWithoutTransport,
+}
+
+/// The provider a cassette at `path` is recorded against, read from the
+/// directory it sits in (`tests/cassettes/<provider>/<scenario>.yaml`).
+///
+/// The spelling both framings agree on: a bare sequence takes its provider
+/// from here, a written file is put here so its replay reads the same wire's
+/// contract headers. A file with no directory names no provider.
+pub(crate) fn directory_provider(path: &Path) -> String {
+    path.parent()
+        .and_then(Path::file_name)
+        .map_or_else(Default::default, |name| name.to_string_lossy().into_owned())
 }
 
 impl From<std::io::Error> for CassetteError {
@@ -243,15 +333,17 @@ impl CassetteFile {
     pub fn read(path: impl AsRef<Path>) -> Result<Self, CassetteError> {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path)?;
-        let provider = path
-            .parent()
-            .and_then(Path::file_name)
-            .map_or_else(Default::default, |name| name.to_string_lossy().into_owned());
-        Self::parse(&text, &provider)
+        Self::parse(&text, &directory_provider(path))
     }
 
     /// Parse cassette text, with `directory_provider` standing in for the
     /// provider when the text is a bare sequence.
+    ///
+    /// The two framings share the interaction model, so this is the one reader
+    /// for both: a sequence is the committed fixtures' shape, a mapping is what
+    /// [`to_yaml`](Self::to_yaml) writes.
+    /// The version is checked after the shape parses, so a bad version is
+    /// reported as itself and not as a malformed field.
     ///
     /// # Errors
     ///
@@ -279,6 +371,11 @@ impl CassetteFile {
     }
 
     /// The cassette as the framed YAML [`parse`](Self::parse) reads back.
+    ///
+    /// The mapping names the format version and the provider ahead of the
+    /// interactions, so a written file is self-describing where a fixture
+    /// relies on its directory.
+    /// [`parse`](Self::parse) reads it back equal.
     ///
     /// # Errors
     ///

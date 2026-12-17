@@ -76,7 +76,7 @@ with a serializable, resumable run state, no panics anywhere in non-test code
 | [`tool`](https://docs.rs/loopctl/latest/loopctl/tool/index.html) | `Tool` trait, `ToolRegistry`, `ToolSchema`, `ToolOutput`, `FnTool` adapter; `tool::provider::ProviderToolDefinition` names a provider-native tool |
 | [`tracing_spans`](https://docs.rs/loopctl/latest/loopctl/tracing_spans/index.html) | Engine span hierarchy — `agent.run` / `agent.turn` / `agent.tool` emitted as DEBUG spans on target `loopctl::engine`, wire-facing fields carrying their final OTel GenAI names from emission, so one run renders as a trace tree in any `tracing` collector or OTLP backend |
 | [`transport`](https://docs.rs/loopctl/latest/loopctl/transport/index.html) | The HTTP transport seam — `HttpTransport`, the trait every provider client sends through whatever carries the bytes (object-safe, so a client holds it as `Arc<dyn HttpTransport>`), and the data it exchanges: `TransportRequest` (`post_json` serializes the body once and applies `content-type: application/json`; `get` carries no body; `deadline` is a per-request total timeout the carrier enforces on top of its own settings), `TransportResponse` (status, headers, and a `BodyStream` of byte chunks), and `Header` — string-typed, with `Header::sensitive` marking a credential whose value never prints through `Debug` |
-| [`cassette`](https://docs.rs/loopctl/latest/loopctl/cassette/index.html) | The provider record/replay engine — `CassetteFile` (the format; every committed fixture parses), `scrub`/`scan_for_secrets` (credentials never enter a file), `ReplayIndex` (body-byte and contract-header matching), `Recorder` (atomic writes, secrets refused). *Requires `cassette` feature.* |
+| [`cassette`](https://docs.rs/loopctl/latest/loopctl/cassette/index.html) | The provider record/replay engine — `CassetteFile` (the format; every committed fixture parses), `scrub`/`scan_for_secrets` (credentials never enter a file), `ReplayIndex` (body-byte and contract-header matching), `Recorder` (atomic writes, secrets refused), `ReplayTransport`/`RecordingTransport` (compose record or replay onto any client), `Cassette::from_env`. *Requires `cassette` feature.* |
 | [`hooks`](https://docs.rs/loopctl/latest/loopctl/hooks/index.html) | Bidirectional lifecycle control (allow/block/ask before tool use). *Requires `hooks` feature.* |
 | [`manifest`](https://docs.rs/loopctl/latest/loopctl/manifest/index.html) | The v1 `loop.yaml` manifest model — strict serde types for every section, named profile overlays with documented merge semantics, compose-style environment interpolation, span-bearing validation errors, and the JSON Schema export that keeps editor tooling in sync with the parser. *Requires `manifest` feature.* |
 | [`mcp`](https://docs.rs/loopctl/latest/loopctl/mcp/index.html) | MCP client + server adapters — `McpToolProvider` connects to a Model Context Protocol server and wraps each of its tools as an ordinary `Tool`; `McpServerAdapter` serves a `ToolRegistry` over MCP/stdio to any MCP client. *Requires `mcp` feature.* |
@@ -219,6 +219,63 @@ let mut agent = BareLoop::new(
 // assert!(result.is_ok());
 ```
 
+### Record and replay
+
+The `cassette` feature turns any provider client's transport into a cassette: a YAML file of scrubbed exchanges, matched on request bytes. Replay answers from the file and fails a request that was not recorded, by name — so a suite runs offline against what a provider once accepted, and a client refactor that drifts a byte stops the run. Recording wraps the carrier the client already uses, keeps what the scrub policy allows (credentials never enter a file), and writes the cassette when the transport is dropped.
+
+```toml
+[dependencies]
+loopctl = { version = "0.7", features = ["cassette", "openai"] }
+```
+
+```rust,no_run
+use loopctl::api::ApiClient;
+use loopctl::cassette::{Cassette, RecordingTransport, ReplayTransport};
+use loopctl::provider::transport::ReqwestTransport;
+use loopctl::transport::HttpTransport;
+use std::sync::Arc;
+
+let request = loopctl::api::StreamRequest::new(vec![loopctl::message::Message::user(
+    "Say hello in exactly 3 words.",
+)]);
+
+// Replay a committed cassette: no network, dummy credentials, every request matched by bytes.
+let replay = Arc::new(
+    ReplayTransport::from_path("tests/cassettes/openai/minimal_text.yaml")
+        .expect("the cassette reads"),
+);
+let offline = loopctl::provider::OpenAiClient::builder()
+    .with_api_key(loopctl::cassette::CASSETTE_KEY)
+    .with_base_url("http://cassette.local/v1")
+    .with_model("gpt-4.1-mini")
+    .with_stream_usage(true)
+    .with_transport(replay)
+    .build()
+    .expect("the client builds");
+let _replayed = offline.stream_messages(&request);
+
+// Record a live session: the client's own carrier inside (`ReqwestTransport`),
+// the cassette written once the transport and every body it handed out are dropped.
+let inner: Arc<dyn HttpTransport> = Arc::new(ReqwestTransport::new(reqwest::Client::new()));
+let recording = Arc::new(RecordingTransport::to_file(
+    Arc::clone(&inner),
+    "tests/cassettes/openai/my_scenario.yaml",
+));
+let live = loopctl::provider::OpenAiClient::builder()
+    .with_transport(recording)
+    .build()
+    .expect("the client builds");
+let _recorded = live.stream_messages(&request);
+
+// Or let the environment decide for both: unset is no cassette at all,
+// `LOOPCTL_CASSETTE=record` records, `LOOPCTL_CASSETTE=replay` replays.
+let transport = Cassette::from_env("tests/cassettes/openai/my_scenario.yaml", Some(inner))
+    .expect("the cassette reads");
+let _name = transport.as_ref().map(|carrier| carrier.name());
+```
+
+Every committed cassette under `tests/cassettes/` parses with `CassetteFile::read`, `scan_for_secrets` reads a finished file for anything that must never be committed, and the recorder refuses to write one it flags.
+
 ### Structured Output
 
 Two paths, one decision: **native** enforcement where the provider supports it,
@@ -344,7 +401,7 @@ let only idempotent tools settle that step, before resuming from it.
 | `bedrock` | No | `providers`, `streaming`, `anthropic`, `hmac`, `sha2`, `hex` | AWS Bedrock (`BedrockClient`) — SigV4 auth, Anthropic-native + Converse paths, binary event-stream decoding |
 | `hooks` | No | — | Bidirectional lifecycle hooks (allow/block/ask before tool use, compaction) |
 | `wire-tap` | No | `providers` | A host-installed tap on every provider exchange (`provider::wire::WireTap`, installed with `with_wire_tap` on the six client builders): each request's head and body bytes as sent (the headers the client itself applied — transport defaults such as `User-Agent` ride the request but are not reported), the response's head, every streamed frame as it arrived, and one summary at the end — credential headers and key-like query values redacted by name, bodies passed as received for the host's own retention policy |
-| `cassette` | No | `serde_yaml_ng` | The provider record/replay engine (`loopctl::cassette`): the cassette format every committed fixture parses with (`CassetteFile`), the scrubber that keeps credentials out of a file (`scrub`, `scan_for_secrets`), the replay index that matches body bytes and contract-header presence (`ReplayIndex`), and a recorder that writes atomically and refuses a file carrying a secret (`Recorder`) |
+| `cassette` | No | `serde_yaml_ng` | The provider record/replay engine (`loopctl::cassette`): the cassette format every committed fixture parses with (`CassetteFile`), the scrubber that keeps credentials out of a file (`scrub`, `scan_for_secrets`), the replay index that matches body bytes and contract-header presence (`ReplayIndex`), a recorder that writes atomically and refuses a file carrying a secret (`Recorder`), and the two transports a host composes onto any client with `with_transport` — `ReplayTransport`, which fails an unrecorded request by name, and `RecordingTransport`, which wraps the client's own carrier; `Cassette::from_env` picks one from `LOOPCTL_CASSETTE` |
 | `testing` | No | — | Mock clients, tools, and test fixtures |
 | `tool_health` | No | — | Per-tool health monitoring, circuit breakers, and self-healing routing |
 | `tool_shield` | No | `tool_health` | `ToolSafetyShield` risk evaluation (`UnixShield` reference patterns) + opt-in `SafetyShieldMiddleware` enforcement of Block decisions |

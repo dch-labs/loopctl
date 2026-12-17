@@ -1,0 +1,992 @@
+//! Pins for the cassette transports: `ReplayTransport`, `RecordingTransport`,
+//! and `Cassette::from_env` (`loopctl::cassette`, feature `cassette`).
+//!
+//! Replay is the outbound-drift guard as a transport — a committed cassette
+//! serves a real `OpenAiClient` and a two-turn `BareLoop` run offline, and a
+//! drifted request fails the exchange by name. Recording wraps a carrier and
+//! keeps what the scrub policy allows: the same bytes replay, twice-recorded
+//! sessions are byte-identical, a body dropped early records what was read,
+//! and no credential reaches the file. The `openai` pins need the `openai`
+//! feature; the `LOOPCTL_CASSETTE` switch pin needs `testing`, for the
+//! `EnvGuard` that makes a process-wide variable safe to flip in a test.
+//!
+//! Run: `cargo test --features cassette,openai --test cassette_transport`
+
+#![cfg(feature = "cassette")]
+#![allow(
+    clippy::pedantic,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing
+)]
+
+#[path = "common/scripted_transport.rs"]
+#[allow(dead_code)]
+mod scripted_transport;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::StreamExt;
+use loopctl::api::error::ApiError;
+use loopctl::cassette::scrub::CASSETTE_KEY;
+use loopctl::cassette::{Recorder, RecordingTransport, ReplayTransport, scan_for_secrets};
+use loopctl::transport::{
+    BodyStream, BoxSendFuture, Chunk, Header, HttpTransport, Method, TransportRequest,
+    TransportResponse,
+};
+use scripted_transport::{Body, Scripted, ScriptedTransport};
+
+/// The crate root, for the committed cassettes the `openai` pins replay.
+///
+/// Resolved from the manifest dir, so the pins find the fixtures wherever
+/// cargo launches the binary.
+#[cfg(feature = "openai")]
+fn root() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// A POST of `body` to `url`, carrying `headers`.
+///
+/// Built field by field rather than through a constructor, so the test says
+/// exactly what goes on the wire.
+fn post(url: &str, headers: &[(&str, &str)], body: &str) -> TransportRequest {
+    TransportRequest {
+        method: Method::Post,
+        url: url.to_string(),
+        headers: headers
+            .iter()
+            .map(|(name, value)| Header::new(*name, *value))
+            .collect(),
+        body: body.as_bytes().to_vec(),
+        deadline: None,
+    }
+}
+
+/// The request every recording and replay below is built around: an
+/// OpenAI-style chat completion with a credential in both the header and
+/// the query, so the scrub has something to do.
+///
+/// Sent as a client that holds the real key would send it; the replay side
+/// sends [`replay_request`] instead.
+fn chat_request(body: &str) -> TransportRequest {
+    post(
+        "https://api.openai.com/v1/chat/completions?key=AIzaRealKey0123456789&alt=sse",
+        &[
+            ("authorization", "Bearer sk-RealKey0123456789"),
+            ("content-type", "application/json"),
+            ("accept", "*/*"),
+            ("x-request-id", "abc"),
+        ],
+        body,
+    )
+}
+
+/// The same request as a replay client sends it: configured with the
+/// scrubber's dummy, so the query and the header carry what the cassette
+/// recorded, and the contract header is present.
+///
+/// Pointed at another host on purpose: the cassette routes on the path, never
+/// on where the recording was made.
+fn replay_request(body: &str) -> TransportRequest {
+    post(
+        "https://replay.invalid/v1/chat/completions?alt=sse&key=cassette-key",
+        &[
+            ("authorization", "Bearer anything"),
+            ("content-type", "application/json"),
+            ("accept", "*/*"),
+        ],
+        body,
+    )
+}
+
+/// A carrier whose body yields `chunks` and then fails, the way a connection
+/// drops mid-stream.
+///
+/// The status and headers say the exchange succeeded; only the body knows
+/// otherwise.
+#[derive(Debug)]
+struct FailingCarrier {
+    /// The chunks that arrive before the failure.
+    ///
+    /// One is enough for the pin: the client reads it, then the carrier fails.
+    chunks: Vec<Vec<u8>>,
+}
+
+impl HttpTransport for FailingCarrier {
+    fn send(
+        &self,
+        _request: TransportRequest,
+    ) -> BoxSendFuture<Result<TransportResponse, ApiError>> {
+        let mut items: Vec<Result<Chunk, ApiError>> =
+            self.chunks.iter().map(|chunk| Ok(chunk.clone())).collect();
+        items.push(Err(ApiError::http("the carrier failed mid-body")));
+        let body: BodyStream = Box::pin(futures::stream::iter(items));
+        Box::pin(async move {
+            Ok(TransportResponse {
+                status: 200,
+                headers: vec![Header::new("content-type", "text/event-stream")],
+                body,
+            })
+        })
+    }
+
+    fn name(&self) -> &'static str {
+        "failing"
+    }
+}
+
+/// A three-chunk SSE answer, as a streaming provider delivers one.
+///
+/// Carries a generated id in every chunk, so a recording that renames ids is
+/// seen to do so.
+fn sse_chunks() -> Vec<Vec<u8>> {
+    [
+        "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+        "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+        "data: [DONE]\n\n",
+    ]
+    .iter()
+    .map(|chunk| chunk.as_bytes().to_vec())
+    .collect()
+}
+
+/// A scripted carrier answering `chunks` as an SSE body with `content-type`
+/// and a request id the recorder must drop.
+///
+/// One answer per carrier: every pin builds its own, so the pins cannot
+/// consume each other's scripted exchanges.
+fn sse_carrier(chunks: Vec<Vec<u8>>) -> Arc<dyn HttpTransport> {
+    let scripted: Arc<ScriptedTransport> = ScriptedTransport::shared(vec![Scripted {
+        status: 200,
+        headers: vec![
+            Header::new("content-type", "text/event-stream"),
+            Header::new("x-request-id", "abc"),
+        ],
+        body: Body::Chunks(chunks),
+    }]);
+    scripted
+}
+
+/// The error a replay must answer with, or a panic naming what was served
+/// instead — `TransportResponse` has no `Debug`, so `expect_err` cannot.
+///
+/// Every miss in this file goes through here, so a served request is always
+/// reported as the surprise it is.
+fn expect_miss(
+    result: Result<TransportResponse, loopctl::api::error::ApiError>,
+    what: &str,
+) -> loopctl::api::error::ApiError {
+    match result {
+        Err(error) => error,
+        Ok(_) => panic!("{what}: the request was served"),
+    }
+}
+
+async fn read_body(response: &mut TransportResponse) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.body.next().await {
+        bytes.extend_from_slice(&chunk.expect("a chunk reads"));
+    }
+    bytes
+}
+
+/// A scratch cassette root with its `openai` directory in place.
+///
+/// The directory is what a written file names its provider by, so the pins
+/// write under it exactly as a host would.
+fn scratch() -> tempfile::TempDir {
+    let directory = tempfile::tempdir().expect("a scratch directory writes");
+    std::fs::create_dir_all(directory.path().join("openai"))
+        .expect("the provider directory creates");
+    directory
+}
+
+#[tokio::test]
+async fn test_record_then_replay_serves_identical_status_headers_and_bytes() {
+    let directory = scratch();
+    let path = directory.path().join("openai").join("sse.yaml");
+    let chunks = sse_chunks();
+    let inner = sse_carrier(sse_chunks());
+    let recorder = Arc::new(Recorder::new("openai"));
+    let recording = RecordingTransport::new(Arc::clone(&inner), Arc::clone(&recorder));
+    let mut first = recording
+        .send(chat_request(r#"{"model":"m","messages":[]}"#))
+        .await
+        .expect("the inner carrier answers");
+    let recorded_bytes = read_body(&mut first).await;
+    assert_eq!(
+        recorded_bytes,
+        chunks.concat(),
+        "the caller reads the inner carrier's bytes unchanged while they are teed"
+    );
+    recorder.write(&path).expect("a clean cassette writes");
+
+    let replay = ReplayTransport::from_path(&path).expect("the cassette reads back");
+    let mut second = replay
+        .send(replay_request(r#"{"model":"m","messages":[]}"#))
+        .await
+        .expect("the same request replays from another host: the path routes, not the host");
+    assert_eq!(second.status, first.status, "status is served as recorded");
+    assert_eq!(
+        second.header("content-type"),
+        first.header("content-type"),
+        "the load-bearing header is served as recorded"
+    );
+    assert_eq!(
+        second.header("x-request-id"),
+        None,
+        "and the request id is not: the response allowlist is what a cassette keeps"
+    );
+    let replayed_bytes = read_body(&mut second).await;
+    assert_eq!(
+        String::from_utf8_lossy(&replayed_bytes).replace("chatcmpl-cassette_1", "chatcmpl-1"),
+        String::from_utf8_lossy(&recorded_bytes),
+        "the three chunks replay byte for byte, the generated id a placeholder as in any recording"
+    );
+    assert_eq!(replay.name(), "cassette-replay");
+    assert_eq!(
+        replay.cassette_name(),
+        "openai/sse",
+        "named by directory and stem"
+    );
+}
+
+#[tokio::test]
+async fn test_replay_miss_names_the_request_and_the_kind() {
+    let directory = scratch();
+    let path = directory.path().join("openai").join("miss.yaml");
+    let recorder = Recorder::new("openai");
+    recorder
+        .record(
+            &chat_request(r#"{"model":"m","messages":[]}"#),
+            200,
+            &[Header::new("content-type", "text/event-stream")],
+            b"data: [DONE]\n\n",
+        )
+        .expect("a text exchange records");
+    recorder.write(&path).expect("a clean cassette writes");
+    let replay = ReplayTransport::from_path(&path).expect("the cassette reads back");
+
+    let drifted = expect_miss(
+        replay
+            .send(replay_request(r#"{"model":"m","messages":[ ]}"#))
+            .await,
+        "one changed body byte misses",
+    );
+    let loopctl::api::error::ApiError::Config(message) = &drifted else {
+        panic!("a miss is a configuration error, got {drifted:?}");
+    };
+    for needle in [
+        "cassette miss",
+        "body mismatch",
+        "POST /v1/chat/completions",
+        "key=cassette-key",
+        "[openai/miss]",
+    ] {
+        assert!(
+            message.contains(needle),
+            "the miss names {needle:?}: {message}"
+        );
+    }
+    assert!(
+        !message.contains("AIzaRealKey"),
+        "the query is spelled through the scrubber: {message}"
+    );
+
+    let real_key = expect_miss(
+        replay.send(chat_request("{}")).await,
+        "a request carrying the real key is no route: the recording never held it",
+    );
+    let text = real_key.to_string();
+    assert!(
+        text.contains("no route")
+            && text.contains("key=cassette-key")
+            && !text.contains("AIzaRealKey"),
+        "whichever way a request misses, the credential under a sensitive query name never reaches the message: {text}"
+    );
+
+    let directory = scratch();
+    let path = directory.path().join("openai").join("token.yaml");
+    let tokens = "alt=sse&access_token=ya29.real-secret-0123456789&sig=abc-real";
+    let oauth = |body: &str| {
+        post(
+            &format!("https://api.openai.com/v1/chat/completions?{tokens}"),
+            &[
+                ("authorization", "Bearer anything"),
+                ("content-type", "application/json"),
+                ("accept", "*/*"),
+            ],
+            body,
+        )
+    };
+    let recorder = Arc::new(Recorder::new("openai"));
+    let recording = RecordingTransport::new(sse_carrier(sse_chunks()), Arc::clone(&recorder));
+    let mut recorded = recording
+        .send(oauth("{}"))
+        .await
+        .expect("the inner carrier answers");
+    read_body(&mut recorded).await;
+    recorder.write(&path).expect("a clean cassette writes");
+    let file = std::fs::read_to_string(&path).expect("the cassette reads");
+    assert!(
+        file.contains("value: cassette-key")
+            && !file.contains("ya29.real")
+            && !file.contains("abc-real"),
+        "every sensitive query name — access_token and sig included — is scrubbed in the recording: {file}"
+    );
+    let token_replay = ReplayTransport::from_path(&path).expect("the cassette reads back");
+    let drifted = expect_miss(
+        token_replay
+            .send(oauth(r#"{"model":"m","messages":[ ]}"#))
+            .await,
+        "the real tokens are no route",
+    );
+    let text = drifted.to_string();
+    assert!(
+        text.contains("access_token=cassette-key")
+            && text.contains("sig=cassette-key")
+            && !text.contains("ya29.real"),
+        "and the miss message spells them scrubbed too: {text}"
+    );
+
+    let elsewhere = expect_miss(
+        replay
+            .send(post(
+                "https://api.openai.com/v1/other?alt=sse",
+                &[
+                    ("authorization", "any"),
+                    ("content-type", "application/json"),
+                ],
+                "{}",
+            ))
+            .await,
+        "another path is no route",
+    );
+    assert!(elsewhere.to_string().contains("no route"), "{elsewhere}");
+
+    let no_credential_header = expect_miss(
+        replay
+            .send(post(
+                "https://replay.invalid/v1/chat/completions?alt=sse&key=cassette-key",
+                &[("content-type", "application/json")],
+                "{}",
+            ))
+            .await,
+        "a missing contract header names itself",
+    );
+    let text = no_credential_header.to_string();
+    assert!(
+        text.contains("header missing") && text.contains("authorization"),
+        "the contract header is asserted by presence, and its absence by name: {text}"
+    );
+
+    let other_content_type = expect_miss(
+        replay
+            .send(post(
+                "https://replay.invalid/v1/chat/completions?alt=sse&key=cassette-key",
+                &[
+                    ("authorization", "Bearer anything"),
+                    ("content-type", "text/plain"),
+                    ("accept", "*/*"),
+                ],
+                r#"{"model":"m","messages":[]}"#,
+            ))
+            .await,
+        "a recorded allowlist header built differently misses",
+    );
+    let text = other_content_type.to_string();
+    assert!(
+        text.contains("header mismatch")
+            && text.contains("content-type")
+            && !text.contains("body mismatch"),
+        "a header drift is named for the header, not for the body: {text}"
+    );
+}
+
+#[tokio::test]
+async fn test_recorded_file_carries_no_credentials() {
+    let directory = scratch();
+    let path = directory.path().join("openai").join("credentials.yaml");
+    let recorder = Arc::new(Recorder::new("openai"));
+    let recording = RecordingTransport::new(sse_carrier(sse_chunks()), Arc::clone(&recorder));
+    let mut response = recording
+        .send(chat_request("{}"))
+        .await
+        .expect("the inner carrier answers");
+    read_body(&mut response).await;
+    recorder.write(&path).expect("a clean cassette writes");
+
+    let text = std::fs::read_to_string(&path).expect("the cassette reads");
+    assert!(
+        !text.contains("authorization") && !text.contains("x-api-key"),
+        "no credential header name reaches the file: {text}"
+    );
+    assert!(
+        !text.contains("AIzaRealKey") && !text.contains("sk-RealKey"),
+        "and no credential value does: {text}"
+    );
+    assert!(
+        text.contains(&format!("value: {CASSETTE_KEY}")),
+        "the query credential is replaced by the replay dummy: {text}"
+    );
+    assert!(
+        scan_for_secrets(&text).is_empty(),
+        "the scanner finds nothing: {text}"
+    );
+}
+
+#[tokio::test]
+async fn test_recording_twice_yields_identical_yaml() {
+    let directory = scratch();
+    let paths = [
+        directory.path().join("openai").join("first.yaml"),
+        directory.path().join("openai").join("second.yaml"),
+    ];
+    for path in &paths {
+        let inner = sse_carrier(vec![
+            br#"data: {"id":"msg_real0123456789","choices":[{"delta":{"content":"hi"}}]}"#.to_vec(),
+            b"data: [DONE]\n\n".to_vec(),
+        ]);
+        let recorder = Arc::new(Recorder::new("openai"));
+        let recording = RecordingTransport::new(inner, Arc::clone(&recorder));
+        let mut response = recording
+            .send(chat_request("{}"))
+            .await
+            .expect("the inner carrier answers");
+        read_body(&mut response).await;
+        recorder.write(path).expect("a clean cassette writes");
+    }
+    let first = std::fs::read_to_string(&paths[0]).expect("the first cassette reads");
+    let second = std::fs::read_to_string(&paths[1]).expect("the second cassette reads");
+    assert_eq!(
+        first, second,
+        "two recordings of one exchange are byte-identical: no timestamp, no raw id"
+    );
+    assert!(
+        first.contains("msg_cassette_1"),
+        "the generated id is a placeholder in both: {first}"
+    );
+}
+
+#[tokio::test]
+async fn test_recording_completes_when_the_caller_drops_the_body_early() {
+    let directory = scratch();
+    let path = directory.path().join("openai").join("early.yaml");
+    let chunks = sse_chunks();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let inner = sse_carrier(sse_chunks());
+        let recorder = Arc::new(Recorder::new("openai"));
+        {
+            let recording = RecordingTransport::new(inner, Arc::clone(&recorder));
+            let mut response = recording
+                .send(chat_request("{}"))
+                .await
+                .expect("the inner carrier answers");
+            let first = response
+                .body
+                .next()
+                .await
+                .expect("a first chunk arrives")
+                .expect("it reads");
+            assert_eq!(first, chunks[0]);
+            drop(response);
+        }
+        let file = recorder.finish();
+        assert_eq!(
+            file.interactions.len(),
+            1,
+            "the dropped body recorded what was read, with nothing waiting on a stream nobody polls"
+        );
+        let expected = String::from_utf8(chunks[0].clone())
+            .expect("utf8")
+            .replace("chatcmpl-1", "chatcmpl-cassette_1");
+        assert_eq!(
+            file.interactions[0].then.body.as_deref(),
+            Some(expected.as_str()),
+            "exactly the one chunk the caller read, its generated id placeholdered like any recording"
+        );
+        assert_eq!(file.interactions[0].then.status, Some(200));
+    })
+    .await
+    .expect("recording a dropped body does not hang");
+
+    {
+        let inner = sse_carrier(sse_chunks());
+        let recording = RecordingTransport::to_file(inner, &path);
+        let mut response = recording
+            .send(chat_request("{}"))
+            .await
+            .expect("the inner carrier answers");
+        let _ = response
+            .body
+            .next()
+            .await
+            .expect("a first chunk arrives")
+            .expect("it reads");
+        drop(response);
+    }
+    let text = std::fs::read_to_string(&path).expect("dropping the transport wrote the cassette");
+    assert!(
+        text.contains("chatcmpl-cassette_1\"") && text.split("data:").count() == 2,
+        "one chunk of the body is on disk: {text}"
+    );
+}
+
+#[tokio::test]
+async fn test_a_body_that_outlives_the_transport_is_still_in_the_cassette() {
+    let directory = scratch();
+    let path = directory.path().join("openai").join("late_body.yaml");
+    let chunks = sse_chunks();
+    let mut response = {
+        let inner = sse_carrier(sse_chunks());
+        let recording = RecordingTransport::to_file(inner, &path);
+        recording
+            .send(chat_request("{}"))
+            .await
+            .expect("the inner carrier answers")
+    };
+    assert!(
+        !path.exists(),
+        "the transport is gone with the body still unread: nothing is written yet"
+    );
+    let read = read_body(&mut response).await;
+    drop(response);
+    let file = loopctl::cassette::CassetteFile::read(&path)
+        .expect("the body's drop, the last holder, wrote the cassette");
+    assert_eq!(
+        file.interactions.len(),
+        1,
+        "the exchange reached the file after the transport was gone"
+    );
+    let expected = String::from_utf8(chunks.concat())
+        .expect("utf8")
+        .replace("chatcmpl-1", "chatcmpl-cassette_1");
+    assert_eq!(
+        file.interactions[0].then.body.as_deref(),
+        Some(expected.as_str()),
+        "recorded whole, since the body was read to its end"
+    );
+    assert_eq!(read, chunks.concat());
+}
+
+#[tokio::test]
+async fn test_a_carrier_failure_mid_body_is_not_a_recording() {
+    let directory = scratch();
+    let path = directory.path().join("openai").join("failed_body.yaml");
+    let recorder = Arc::new(Recorder::new("openai"));
+    {
+        let failing: Arc<dyn HttpTransport> = Arc::new(FailingCarrier {
+            chunks: sse_chunks()[..1].to_vec(),
+        });
+        let recording = RecordingTransport::new(Arc::clone(&failing), Arc::clone(&recorder));
+        let mut response = recording
+            .send(chat_request("{}"))
+            .await
+            .expect("the carrier answers its head");
+        let mut events = Vec::new();
+        while let Some(item) = response.body.next().await {
+            events.push(item.err().map(|_| "error").unwrap_or("chunk"));
+        }
+        assert_eq!(
+            events,
+            ["chunk", "error"],
+            "the client sees the one good chunk, then the failure"
+        );
+    }
+    assert!(
+        recorder.finish().interactions.is_empty(),
+        "a body the carrier failed to finish is not a recording of what the provider returned"
+    );
+
+    let written = {
+        let failing: Arc<dyn HttpTransport> = Arc::new(FailingCarrier {
+            chunks: sse_chunks()[..1].to_vec(),
+        });
+        let recording = RecordingTransport::to_file(failing, &path);
+        let mut response = recording
+            .send(chat_request("{}"))
+            .await
+            .expect("the carrier answers its head");
+        while let Some(_item) = response.body.next().await {}
+        drop(response);
+        recording
+    };
+    drop(written);
+    assert!(
+        !path.exists(),
+        "nothing was recorded, so nothing was written"
+    );
+}
+
+#[tokio::test]
+async fn test_the_drop_time_write_refuses_a_cassette_that_carries_a_secret() {
+    let directory = scratch();
+    let path = directory.path().join("openai").join("leak.yaml");
+    let inner: Arc<dyn HttpTransport> = ScriptedTransport::shared(vec![Scripted::status(
+        200,
+        vec![Header::new("content-type", "text/event-stream")],
+        "the server echoed: Authorization: Bearer sk-abcdefghijklmnopqrstuvwxyz0123",
+    )]);
+    let recording = RecordingTransport::to_file(inner, &path);
+    let mut response = recording
+        .send(chat_request("{}"))
+        .await
+        .expect("the inner carrier answers");
+    read_body(&mut response).await;
+    drop(response);
+    drop(recording);
+    assert!(
+        !path.exists(),
+        "a refused write leaves nothing on disk, least of all the secret"
+    );
+    let leaked_temporary = path.with_file_name(".leak.yaml.tmp");
+    assert!(
+        !leaked_temporary.exists(),
+        "and no temporary file behind it"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn test_from_env_is_off_by_default_and_replay_without_inner() {
+    use loopctl::cassette::{Cassette, CassetteError};
+
+    let directory = scratch();
+    let path = directory.path().join("openai").join("switch.yaml");
+    let recorder = Recorder::new("openai");
+    recorder
+        .record(
+            &chat_request("{}"),
+            200,
+            &[Header::new("content-type", "text/event-stream")],
+            b"ok",
+        )
+        .expect("a text exchange records");
+    recorder.write(&path).expect("a clean cassette writes");
+
+    let env = loopctl::testing::EnvGuard::acquire(&["LOOPCTL_CASSETTE"]);
+    env.remove("LOOPCTL_CASSETTE");
+    assert!(
+        Cassette::from_env(&path, None)
+            .expect("unset is not an error")
+            .is_none(),
+        "unset means no cassette: a host that never heard of one runs unchanged"
+    );
+    env.set("LOOPCTL_CASSETTE", "");
+    assert!(
+        Cassette::from_env(&path, None)
+            .expect("empty is not an error")
+            .is_none(),
+        "empty reads as unset"
+    );
+
+    env.set("LOOPCTL_CASSETTE", "replay");
+    let transport = Cassette::from_env(&path, None)
+        .expect("replay reads the cassette")
+        .expect("replay needs no inner transport");
+    assert_eq!(transport.name(), "cassette-replay");
+    let mut response = transport
+        .send(replay_request("{}"))
+        .await
+        .expect("it replays");
+    assert_eq!(
+        read_body(&mut response).await,
+        b"ok",
+        "served from the file the switch named"
+    );
+
+    env.set("LOOPCTL_CASSETTE", "record");
+    match Cassette::from_env(&path, None) {
+        Err(CassetteError::RecordingWithoutTransport) => {}
+        other => panic!("record with nothing to forward through is refused: {other:?}"),
+    }
+    let transport = Cassette::from_env(
+        directory.path().join("openai").join("live.yaml"),
+        Some(sse_carrier(sse_chunks())),
+    )
+    .expect("record wraps the inner transport")
+    .expect("and yields one");
+    assert_eq!(transport.name(), "cassette-record");
+}
+
+/// The README's "Record and replay" example, as the fence spells it.
+///
+/// Nothing in the gate compiles a README fence, so the example is kept
+/// compiled here and the fence is pinned to this copy by text: the two cannot
+/// drift apart, and a reader who pastes the README gets code that builds.
+#[cfg(feature = "openai")]
+#[test]
+fn the_readme_record_and_replay_example_compiles() {
+    #[allow(unused)]
+    fn readme_example() {
+        // <readme-example>
+        use loopctl::api::ApiClient;
+        use loopctl::cassette::{Cassette, RecordingTransport, ReplayTransport};
+        use loopctl::provider::transport::ReqwestTransport;
+        use loopctl::transport::HttpTransport;
+        use std::sync::Arc;
+
+        let request = loopctl::api::StreamRequest::new(vec![loopctl::message::Message::user(
+            "Say hello in exactly 3 words.",
+        )]);
+
+        // Replay a committed cassette: no network, dummy credentials, every request matched by bytes.
+        let replay = Arc::new(
+            ReplayTransport::from_path("tests/cassettes/openai/minimal_text.yaml")
+                .expect("the cassette reads"),
+        );
+        let offline = loopctl::provider::OpenAiClient::builder()
+            .with_api_key(loopctl::cassette::CASSETTE_KEY)
+            .with_base_url("http://cassette.local/v1")
+            .with_model("gpt-4.1-mini")
+            .with_stream_usage(true)
+            .with_transport(replay)
+            .build()
+            .expect("the client builds");
+        let _replayed = offline.stream_messages(&request);
+
+        // Record a live session: the client's own carrier inside (`ReqwestTransport`),
+        // the cassette written once the transport and every body it handed out are dropped.
+        let inner: Arc<dyn HttpTransport> = Arc::new(ReqwestTransport::new(reqwest::Client::new()));
+        let recording = Arc::new(RecordingTransport::to_file(
+            Arc::clone(&inner),
+            "tests/cassettes/openai/my_scenario.yaml",
+        ));
+        let live = loopctl::provider::OpenAiClient::builder()
+            .with_transport(recording)
+            .build()
+            .expect("the client builds");
+        let _recorded = live.stream_messages(&request);
+
+        // Or let the environment decide for both: unset is no cassette at all,
+        // `LOOPCTL_CASSETTE=record` records, `LOOPCTL_CASSETTE=replay` replays.
+        let transport = Cassette::from_env("tests/cassettes/openai/my_scenario.yaml", Some(inner))
+            .expect("the cassette reads");
+        let _name = transport.as_ref().map(|carrier| carrier.name());
+        // </readme-example>
+    }
+
+    let readme = include_str!("../README.md");
+    let section = readme
+        .split("### Record and replay")
+        .nth(1)
+        .expect("the README has the section");
+    let fence = section
+        .split("```rust,no_run\n")
+        .nth(1)
+        .expect("the section opens a rust,no_run fence")
+        .split("\n```")
+        .next()
+        .expect("the fence closes");
+    let here = include_str!("cassette_transport.rs");
+    let copy = here
+        .split("// <readme-example>\n")
+        .nth(1)
+        .expect("the compiled copy opens")
+        .split("// </readme-example>")
+        .next()
+        .expect("the compiled copy closes");
+    let normalize = |text: &str| {
+        text.lines()
+            .map(str::trim_start)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(
+        normalize(copy),
+        normalize(fence),
+        "the README fence and the compiled copy are the same code"
+    );
+}
+
+#[cfg(feature = "openai")]
+#[tokio::test]
+async fn test_openai_client_replays_a_cassette_end_to_end() {
+    use loopctl::api::ApiClient;
+
+    let cassette = root().join("tests/cassettes/openai/minimal_text.yaml");
+    let replay: Arc<dyn HttpTransport> =
+        Arc::new(ReplayTransport::from_path(&cassette).expect("the committed cassette reads"));
+    let client = loopctl::provider::OpenAiClient::builder()
+        .with_api_key(CASSETTE_KEY)
+        .with_base_url("http://cassette.local/v1")
+        .with_model("gpt-4.1-mini")
+        .with_stream_usage(true)
+        .with_transport(replay)
+        .build()
+        .expect("the client builds");
+    let request = loopctl::api::StreamRequest::new(vec![loopctl::message::Message::user(
+        "Say hello in exactly 3 words.",
+    )]);
+    let mut stream = client.stream_messages(&request);
+    let mut text = String::new();
+    while let Some(event) = stream.next().await {
+        if let loopctl::stream::StreamEvent::IndexedDelta(delta) =
+            event.expect("every event replays")
+            && let loopctl::stream::DeltaPart::Text { text: chunk } = &delta.delta
+        {
+            text.push_str(chunk);
+        }
+    }
+    let recorded = loopctl::cassette::CassetteFile::read(&cassette).expect("the cassette reads");
+    let recorded_body = recorded.interactions[0]
+        .then
+        .body
+        .as_deref()
+        .expect("a body");
+    let recorded_text: Vec<String> = recorded_body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|payload| *payload != "[DONE]")
+        .filter_map(|payload| serde_json::from_str::<serde_json::Value>(payload).ok())
+        .filter_map(|frame| {
+            frame["choices"][0]["delta"]["content"]
+                .as_str()
+                .map(str::to_string)
+        })
+        .collect::<Vec<String>>();
+    assert_eq!(
+        text,
+        recorded_text.concat(),
+        "the client streams the recorded answer, offline"
+    );
+    assert!(!text.is_empty(), "the recorded answer says something");
+}
+
+#[cfg(feature = "openai")]
+#[tokio::test]
+async fn test_bare_loop_runs_offline_against_a_cassette() {
+    use std::pin::Pin;
+
+    use loopctl::engine::RunConfig;
+    use loopctl::engine::core::Loop;
+    use loopctl::tool::{Tool, ToolContext, ToolError, ToolOutput, ToolSchema};
+    use loopctl::{config::SessionConfig, engine::BareLoop, tool::ToolRegistry};
+
+    /// The scenario's fixed tool, as the committed cassettes script it.
+    ///
+    /// It answers `42` whatever it is asked, so the recorded second turn's
+    /// request is the same on every run.
+    struct GetWeather;
+
+    impl Tool for GetWeather {
+        fn name(&self) -> &str {
+            "get_weather"
+        }
+        fn description(&self) -> &str {
+            "Get the current weather for a city."
+        }
+        fn schema(&self) -> ToolSchema {
+            ToolSchema::new(
+                "get_weather",
+                "Get the current weather for a city.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "city": { "type": "string" } },
+                    "required": ["city"]
+                }),
+            )
+        }
+        fn call(
+            &self,
+            _input: serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send + '_>> {
+            Box::pin(async move { Ok(ToolOutput::text("42")) })
+        }
+    }
+
+    let directory = scratch();
+    let path = directory.path().join("openai").join("two_turns.yaml");
+    let recorded = |scenario: &str| {
+        let file = loopctl::cassette::CassetteFile::read(
+            root()
+                .join("tests/cassettes/openai")
+                .join(format!("{scenario}.yaml")),
+        )
+        .expect("a committed cassette reads");
+        file.interactions[0].then.body.clone().expect("a body")
+    };
+    let tool_call = recorded("tool_call_lifecycle");
+    let answer = recorded("minimal_text");
+    // Before its first turn the client probes the wire twice — a thinking
+    // probe and a model listing — and takes an empty answer from each. They
+    // are exchanges like any other: recorded ahead of the turns, replayed
+    // ahead of them.
+    let scripted: Arc<dyn HttpTransport> = ScriptedTransport::shared(vec![
+        Scripted::ok(""),
+        Scripted::ok(""),
+        Scripted {
+            status: 200,
+            headers: vec![Header::new("content-type", "text/event-stream")],
+            body: Body::Chunks(vec![tool_call.into_bytes()]),
+        },
+        Scripted {
+            status: 200,
+            headers: vec![Header::new("content-type", "text/event-stream")],
+            body: Body::Chunks(vec![answer.into_bytes()]),
+        },
+    ]);
+
+    let run_once = |transport: Arc<dyn HttpTransport>| async move {
+        let client = loopctl::provider::OpenAiClient::builder()
+            .with_api_key(CASSETTE_KEY)
+            .with_base_url("http://cassette.local/v1")
+            .with_model("gpt-4.1")
+            .with_stream_usage(true)
+            .with_transport(transport)
+            .build()
+            .expect("the client builds");
+        let registry = ToolRegistry::new();
+        registry.register(GetWeather);
+        let mut agent = BareLoop::new(Arc::new(client), registry, SessionConfig::default());
+        agent
+            .run(
+                "Use the get_weather tool to check the weather in Paris.",
+                &RunConfig::default(),
+            )
+            .await
+            .expect("the two-turn run completes")
+    };
+
+    let recorded_run = run_once(Arc::new(RecordingTransport::to_file(scripted, &path))).await;
+    assert_eq!(
+        recorded_run.turns.len(),
+        2,
+        "a tool-call turn, then the answer"
+    );
+    let cassette = loopctl::cassette::CassetteFile::read(&path)
+        .expect("dropping the recording transport wrote the cassette");
+    let chat_exchanges = cassette
+        .interactions
+        .iter()
+        .filter(|interaction| interaction.when.path.as_deref() == Some("/v1/chat/completions"))
+        .count();
+    assert_eq!(
+        chat_exchanges,
+        2,
+        "one chat exchange per turn, after the client's probes: {} recorded",
+        cassette.interactions.len()
+    );
+
+    let replayed_run = run_once(Arc::new(
+        ReplayTransport::from_path(&path).expect("the cassette reads back"),
+    ))
+    .await;
+    assert_eq!(replayed_run.turns.len(), 2);
+    assert_eq!(
+        replayed_run.output.as_deref(),
+        recorded_run.output.as_deref(),
+        "the replayed run answers exactly what the recorded run did"
+    );
+    assert!(
+        replayed_run
+            .output
+            .as_deref()
+            .is_some_and(|text| !text.is_empty())
+    );
+}

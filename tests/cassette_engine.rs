@@ -997,6 +997,74 @@ fn test_a_name_escaped_more_than_once_is_the_documented_limit() {
     );
 }
 
+#[test]
+fn test_a_tab_inside_a_sensitive_query_name_does_not_evade_the_scrub() {
+    // A URL parser strips tab, line feed, and carriage return from a URL
+    // before sending it, so `access_` + tab + `token` reaches the provider as
+    // `access_token`; the scrubber has to read the name the same way or the
+    // credential is recorded under a name that only looks different.
+    for ignored in ["\t", "\n", "\r"] {
+        let pairs = scrubbed_query(&format!(
+            "https://x/v1/y?access_{ignored}token=ya29.real-secret-012345&keep=1"
+        ));
+        assert_eq!(
+            pairs[0].value, CASSETTE_KEY,
+            "a {ignored:?} inside the name is ignored, as the carrier ignores it"
+        );
+        assert_eq!(
+            pairs[0].name,
+            format!("access_{ignored}token"),
+            "and the recorded pair keeps the spelling as sent"
+        );
+        assert_eq!(pairs[1], pair("keep", "1"), "a neighbour is untouched");
+    }
+    let escaped = scrubbed_query("https://x/v1/y?access_%0Atoken=ya29.real-secret-012345");
+    assert_eq!(
+        escaped[0].value, CASSETTE_KEY,
+        "a line feed spelled as an escape decodes to the same name"
+    );
+    let neighbour = scrubbed_query("https://x/v1/y?key\ts=abc&keep=1");
+    assert_eq!(
+        neighbour[0],
+        pair("key\ts", "abc"),
+        "a name that is no sensitive name once the tab is gone is kept: only the sensitive set is scrubbed"
+    );
+}
+
+#[test]
+fn test_path_of_skips_the_slashes_after_the_scheme_so_userinfo_stays_out_of_the_path() {
+    use loopctl::cassette::scrub::path_of;
+    // A URL parser skips every slash between the scheme and the authority, so
+    // `https:////user:pw@host/v1` is a request to `host` carrying the userinfo
+    // `user:pw`, routed on `/v1`. Read any other way, the userinfo lands in a
+    // recorded path and in a miss message.
+    assert_eq!(
+        path_of("https:////user:opaque-value@host/v1/chat/completions?x=1"),
+        "/v1/chat/completions",
+        "the authority is found behind every slash, and the userinfo stays in it"
+    );
+    assert_eq!(
+        path_of("https://user:opaque-value@host/v1"),
+        "/v1",
+        "the canonical spelling is unchanged"
+    );
+    assert_eq!(
+        path_of("https:\\\\user:opaque-value@host\\v1"),
+        "/v1",
+        "a backslash is a slash to the parser, and is one here"
+    );
+    assert_eq!(
+        path_of("https:///v1/messages"),
+        "/messages",
+        "three slashes make `v1` the host, as the parser reads it"
+    );
+    assert_eq!(
+        path_of("v1/messages:latest"),
+        "v1/messages:latest",
+        "a path with a colon in it is not a scheme and a rest"
+    );
+}
+
 /// A bare-sequence rendering of `interactions`, for building an index
 /// without touching the disk.
 ///

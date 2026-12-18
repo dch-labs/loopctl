@@ -318,7 +318,7 @@ async fn test_replay_miss_names_the_request_and_the_kind() {
         "cassette miss",
         "body mismatch",
         "POST /v1/chat/completions",
-        "key=cassette-key",
+        "alt=…&key=…",
         "[openai/miss]",
     ] {
         assert!(
@@ -327,8 +327,8 @@ async fn test_replay_miss_names_the_request_and_the_kind() {
         );
     }
     assert!(
-        !message.contains("AIzaRealKey"),
-        "the query is spelled through the scrubber: {message}"
+        !message.contains("AIzaRealKey") && !message.contains("alt=sse"),
+        "the query is spelled by its names, every value elided: {message}"
     );
 
     let real_key = expect_miss(
@@ -337,10 +337,8 @@ async fn test_replay_miss_names_the_request_and_the_kind() {
     );
     let text = real_key.to_string();
     assert!(
-        text.contains("no route")
-            && text.contains("key=cassette-key")
-            && !text.contains("AIzaRealKey"),
-        "whichever way a request misses, the credential under a sensitive query name never reaches the message: {text}"
+        text.contains("no route") && text.contains("key=…") && !text.contains("AIzaRealKey"),
+        "whichever way a request misses, no query value reaches the message: {text}"
     );
 
     let directory = scratch();
@@ -381,10 +379,8 @@ async fn test_replay_miss_names_the_request_and_the_kind() {
     );
     let text = drifted.to_string();
     assert!(
-        text.contains("access_token=cassette-key")
-            && text.contains("sig=cassette-key")
-            && !text.contains("ya29.real"),
-        "and the miss message spells them scrubbed too: {text}"
+        text.contains("access_token=…") && text.contains("sig=…") && !text.contains("ya29.real"),
+        "and the miss message spells their names and elides their values: {text}"
     );
 
     let elsewhere = expect_miss(
@@ -787,6 +783,193 @@ async fn test_a_send_pending_at_the_transport_drop_writes_nothing_until_it_resol
         2,
         "and the final cassette carries both exchanges"
     );
+}
+
+#[tokio::test]
+async fn test_a_miss_message_elides_every_query_value_whatever_its_name() {
+    // A miss message ends up in a host's logs. The scrubber replaces the
+    // values under the names it knows; a value under a name it does not know —
+    // `note` here — or under a name escaped more than once is a value all the
+    // same, so the message spells names alone.
+    let directory = scratch();
+    let path = directory.path().join("openai").join("elided.yaml");
+    let recorder = Recorder::new("openai");
+    recorder
+        .record(
+            &replay_request("{}"),
+            200,
+            &[Header::new("content-type", "text/event-stream")],
+            b"ok",
+        )
+        .expect("a text exchange records");
+    recorder.write(&path).expect("a clean cassette writes");
+    let replay = ReplayTransport::from_path(&path).expect("the cassette reads back");
+    let miss = expect_miss(
+        replay
+            .send(post(
+                "https://replay.invalid/v1/chat/completions?alt=sse&key=not-the-key&note=hunter2&%2561pi_key=ya29.real-secret-012345",
+                &[
+                    ("authorization", "Bearer anything"),
+                    ("content-type", "application/json"),
+                ],
+                "{}",
+            ))
+            .await,
+        "a recorded pair carried with another value is no route",
+    );
+    let text = miss.to_string();
+    assert!(
+        text.contains("?alt=…&key=…&note=…&%2561pi_key=…") && !text.contains("alt=sse"),
+        "every pair is named, in order, with its value elided: {text}"
+    );
+    for value in ["not-the-key", "hunter2", "ya29.real"] {
+        assert!(
+            !text.contains(value),
+            "no query value reaches the message, not even {value:?}: {text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_a_tabbed_sensitive_query_name_never_reaches_a_cassette_or_a_miss() {
+    // A URL parser strips tabs from a URL before sending it, so a request
+    // spelled `access_` + tab + `token=` reaches the provider as
+    // `access_token=`; the cassette has to scrub the value all the same, and
+    // the miss message to elide it.
+    let directory = scratch();
+    let path = directory.path().join("openai").join("tabbed.yaml");
+    let tabbed = |body: &str| {
+        post(
+            "https://api.openai.com/v1/chat/completions?access_\ttoken=ya29.real-secret-012345&alt=sse",
+            &[
+                ("authorization", "Bearer anything"),
+                ("content-type", "application/json"),
+            ],
+            body,
+        )
+    };
+    let recorder = Arc::new(Recorder::new("openai"));
+    let recording = RecordingTransport::new(sse_carrier(sse_chunks()), Arc::clone(&recorder));
+    let mut recorded = recording
+        .send(tabbed("{}"))
+        .await
+        .expect("the inner carrier answers");
+    read_body(&mut recorded).await;
+    recorder.write(&path).expect("a clean cassette writes");
+    let file = std::fs::read_to_string(&path).expect("the cassette reads");
+    assert!(
+        file.contains("cassette-key") && !file.contains("ya29.real"),
+        "the value is scrubbed under a name the carrier reads as access_token: {file}"
+    );
+
+    let replay = ReplayTransport::from_path(&path).expect("the cassette reads back");
+    let miss = expect_miss(
+        replay.send(tabbed(r#"{"model":"m","messages":[ ]}"#)).await,
+        "the real key under a tabbed name is no route",
+    );
+    let text = miss.to_string();
+    assert!(
+        text.contains("access_\ttoken=…") && !text.contains("ya29.real"),
+        "and the miss message names the pair as sent and elides the value: {text}"
+    );
+}
+
+#[tokio::test]
+async fn test_the_authoritys_userinfo_never_reaches_a_cassette_or_a_miss() {
+    // A URL parser skips every slash between the scheme and the authority, so
+    // `https:////user:pw@host/v1` is a request to `host` carrying the userinfo
+    // `user:pw`, routed on `/v1`. Read any other way, the userinfo lands in
+    // the recorded path and in a miss message.
+    let directory = scratch();
+    let path = directory.path().join("openai").join("userinfo.yaml");
+    let url = "https:////user:opaque-value@api.openai.com/v1/chat/completions?alt=sse&key=AIzaRealKey0123456789";
+    let recorder = Recorder::new("openai");
+    recorder
+        .record(
+            &post(
+                url,
+                &[
+                    ("authorization", "Bearer anything"),
+                    ("content-type", "application/json"),
+                ],
+                "{}",
+            ),
+            200,
+            &[Header::new("content-type", "text/event-stream")],
+            b"ok",
+        )
+        .expect("a text exchange records");
+    recorder.write(&path).expect("a clean cassette writes");
+    let file = std::fs::read_to_string(&path).expect("the cassette reads");
+    assert!(
+        file.contains("path: /v1/chat/completions") && !file.contains("opaque-value"),
+        "the recorded path is the path alone: {file}"
+    );
+
+    let replay = ReplayTransport::from_path(&path).expect("the cassette reads back");
+    let miss = expect_miss(
+        replay
+            .send(post(
+                &format!("{url}&extra=1"),
+                &[
+                    ("authorization", "Bearer anything"),
+                    ("content-type", "application/json"),
+                ],
+                "{}",
+            ))
+            .await,
+        "an unrecorded query pair is no route",
+    );
+    let text = miss.to_string();
+    assert!(
+        text.contains("POST /v1/chat/completions?") && !text.contains("opaque-value"),
+        "the miss names the path and never the userinfo: {text}"
+    );
+}
+
+#[test]
+fn test_writes_through_one_recorder_take_turns_on_the_staging_file() {
+    // Two writers on one recorder — a host publishing through the handle while
+    // a `to_file` transport's drop publishes the same path — stage into one
+    // sibling file. Unserialized, one writer's rename takes the file the other
+    // is still writing, and the second rename finds nothing to publish.
+    let directory = scratch();
+    let path = directory.path().join("openai").join("turns.yaml");
+    let recorder = Arc::new(Recorder::new("openai"));
+    let big = "x".repeat(2 * 1024);
+    for _ in 0..16 {
+        recorder
+            .record(
+                &chat_request("{}"),
+                200,
+                &[Header::new("content-type", "text/event-stream")],
+                big.as_bytes(),
+            )
+            .expect("a text exchange records");
+    }
+    let barrier = Arc::new(std::sync::Barrier::new(16));
+    let writers: Vec<_> = (0..16)
+        .map(|_| {
+            let recorder = Arc::clone(&recorder);
+            let path = path.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..3 {
+                    recorder
+                        .write(&path)
+                        .expect("every write lands: the writers take turns");
+                }
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.join().expect("a writer did not panic");
+    }
+    let file = loopctl::cassette::CassetteFile::read(&path).expect("the published cassette parses");
+    assert_eq!(file.interactions.len(), 16, "and it carries every exchange");
+    let staging = path.with_file_name(".turns.yaml.tmp");
+    assert!(!staging.exists(), "no staging file is left behind");
 }
 
 #[cfg(feature = "testing")]

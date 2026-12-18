@@ -18,6 +18,7 @@
 //! [`Cassette::from_env`] picks one from `LOOPCTL_CASSETTE` for a host that
 //! wants the switch without the wiring: unset means no cassette at all.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -34,7 +35,9 @@ use super::MODE_ENV;
 use super::format::{CassetteError, CassetteFile, Pair, WhenSpec, directory_provider};
 use super::record::Recorder;
 use super::replay::{Miss, ReplayIndex, method_name};
-use super::scrub::{keep_request_headers, keep_response_header_pairs, path_of, scrubbed_query};
+use super::scrub::{
+    keep_request_headers, keep_response_header_pairs, path_of, query_pairs, scrubbed_query,
+};
 
 /// A cassette in memory, answering requests as a transport.
 ///
@@ -201,7 +204,11 @@ impl RecordingTransport {
     /// The handle a host reads or writes through when it keeps the cassette in
     /// its own hands.
     /// With [`to_file`](Self::to_file) the drop writes it, so a host rarely
-    /// needs this.
+    /// needs this; a host that wants to publish to the automatic path itself
+    /// while the session is still recording is better served by
+    /// [`new`](Self::new), which writes only when told. Whatever the route,
+    /// writes through one recorder take turns, so a manual write and the
+    /// drop-time one never share the staging file nor commit out of order.
     #[must_use]
     pub fn recorder(&self) -> Arc<Recorder> {
         Arc::clone(&self.flush.recorder)
@@ -574,8 +581,10 @@ impl Cassette {
     /// of cassettes runs unchanged. `record` wraps `inner` in a
     /// [`RecordingTransport`] that writes `path` when dropped, and needs the
     /// inner transport to forward through. Any other value — `replay`
-    /// included — answers from the cassette at `path` through a
-    /// [`ReplayTransport`] and ignores `inner`, so a typo can never record.
+    /// included, and a value that is not Unicode included — answers from the
+    /// cassette at `path` through a [`ReplayTransport`] and ignores `inner`,
+    /// so a typo can never record, and no value the variable can hold runs the
+    /// host unchanged.
     ///
     /// # Errors
     ///
@@ -586,29 +595,70 @@ impl Cassette {
         path: impl AsRef<Path>,
         inner: Option<Arc<dyn HttpTransport>>,
     ) -> Result<Option<Arc<dyn HttpTransport>>, CassetteError> {
-        match std::env::var(MODE_ENV)
-            .ok()
-            .filter(|value| !value.is_empty())
-            .as_deref()
-        {
-            None => Ok(None),
-            Some("record") => {
+        match selected(std::env::var_os(MODE_ENV).as_deref()) {
+            Selected::Off => Ok(None),
+            Selected::Record => {
                 let inner = inner.ok_or(CassetteError::RecordingWithoutTransport)?;
                 Ok(Some(Arc::new(RecordingTransport::to_file(inner, path))))
             }
-            Some(_) => Ok(Some(Arc::new(ReplayTransport::from_path(path)?))),
+            Selected::Replay => Ok(Some(Arc::new(ReplayTransport::from_path(path)?))),
         }
+    }
+}
+
+/// What a `LOOPCTL_CASSETTE` value asks for.
+///
+/// The three outcomes of [`selected`], which reads the variable as the
+/// process holds it. [`Cassette::from_env`](Cassette::from_env) builds the
+/// transport each one asks for, and only one of them reaches a network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Selected {
+    /// Unset or empty: no cassette at all.
+    ///
+    /// The default. A host that never heard of cassettes runs unchanged, and
+    /// whatever transport it already had is the one that gets installed.
+    Off,
+
+    /// `record`: wrap the inner transport and write the cassette on drop.
+    ///
+    /// The one value that reaches a network, so the one value that needs an
+    /// inner transport to forward through. Without one it is refused.
+    Record,
+
+    /// Anything else, `replay` included: answer from the cassette.
+    ///
+    /// A typo lands here, and so does a value the process could not decode.
+    /// Neither can record, and neither runs the host unchanged.
+    Replay,
+}
+
+/// The mode `value` — the variable as the process holds it — selects.
+///
+/// Read as [`OsStr`], so a value that is not Unicode is a value like any other
+/// and not an absence. It selects replay, exactly as a typo does, and a host
+/// is never routed to its live carrier by bytes it could not decode.
+fn selected(value: Option<&OsStr>) -> Selected {
+    let Some(value) = value else {
+        return Selected::Off;
+    };
+    match value.to_str() {
+        Some("") => Selected::Off,
+        Some("record") => Selected::Record,
+        Some(_) | None => Selected::Replay,
     }
 }
 
 /// The message a miss fails the exchange with.
 ///
-/// The query is spelled through [`scrubbed_query`], so a credential under a
-/// sensitive query name never reaches an error message.
+/// The request is spelled by its method, path, and query names, every query
+/// value elided: the message ends up in a host's logs, and a value under a
+/// name the scrubber does not know — or under one escaped more than once —
+/// is a value all the same. The path is [`path_of`]'s, so no authority
+/// userinfo reaches it either.
 /// The kind comes first, so a log line names the rule before the request; the
 /// cassette name closes it in square brackets.
 fn miss_message(request: &TransportRequest, cassette_name: &str, miss: &Miss) -> String {
-    let query = scrubbed_query(&request.url);
+    let query = query_pairs(&request.url);
     let query_spelling = if query.is_empty() {
         String::new()
     } else {
@@ -616,7 +666,7 @@ fn miss_message(request: &TransportRequest, cassette_name: &str, miss: &Miss) ->
             "?{}",
             query
                 .iter()
-                .map(|pair| format!("{}={}", pair.name, pair.value))
+                .map(|(name, _)| format!("{name}=…"))
                 .collect::<Vec<_>>()
                 .join("&")
         )
@@ -730,5 +780,33 @@ mod tests {
                 && !MID_BODY_FAILURE_NOTICE.contains('{'),
             "the notice says an exchange went unrecorded and has no slot for the carrier's error: {MID_BODY_FAILURE_NOTICE}"
         );
+    }
+
+    #[test]
+    fn an_undecodable_switch_value_selects_replay_like_any_other_unrecognized_value() {
+        use std::ffi::{OsStr, OsString};
+        assert_eq!(selected(None), Selected::Off, "unset is no cassette");
+        assert_eq!(
+            selected(Some(OsStr::new(""))),
+            Selected::Off,
+            "empty reads as unset"
+        );
+        assert_eq!(selected(Some(OsStr::new("record"))), Selected::Record);
+        assert_eq!(selected(Some(OsStr::new("replay"))), Selected::Replay);
+        assert_eq!(
+            selected(Some(OsStr::new("replai"))),
+            Selected::Replay,
+            "a typo replays"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bytes = OsString::from_vec(vec![b'r', 0xFF]);
+            assert_eq!(
+                selected(Some(bytes.as_os_str())),
+                Selected::Replay,
+                "a value the process could not decode is a value, not an absence: it never routes a host to its live carrier"
+            );
+        }
     }
 }

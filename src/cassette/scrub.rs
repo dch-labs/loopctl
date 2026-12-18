@@ -20,6 +20,8 @@
 //! [`TransportResponse`] the way a recording would — without touching it,
 //! since a recording transport forwards the exchange as it came.
 
+use std::borrow::Cow;
+
 use crate::transport::{Header, TransportResponse};
 
 use super::format::{Interaction, Pair};
@@ -67,8 +69,9 @@ pub const RESPONSE_HEADER_ALLOWLIST: [&str; 2] = ["content-type", "retry-after"]
 /// is what makes a query credential matchable at all.
 /// The names are the wire tap's, so a credential is the same set of names to
 /// the scrubber, the miss message, and the tap. A name is matched after one
-/// round of percent-decoding; one escaped more than once is not matched,
-/// and its value is kept for a person to review.
+/// round of percent-decoding, with tab, line feed, and carriage return
+/// ignored as a URL parser ignores them; one escaped more than once is not
+/// matched, and its value is kept for a person to review.
 pub const SENSITIVE_QUERY_PARAMS: [&str; 6] =
     ["key", "api_key", "apikey", "token", "access_token", "sig"];
 
@@ -97,20 +100,35 @@ fn is_forbidden_header(name: &str) -> bool {
 /// Whether a query parameter's value is a credential.
 ///
 /// By name, against [`SENSITIVE_QUERY_PARAMS`], case-insensitively, with the
-/// name's percent-escapes decoded once for the comparison: a client may spell
-/// `access%5Ftoken` or `%61pi_key`, and the wire treats it as the same name.
+/// name read as the carrier's URL parser reads it: tab, line feed, and
+/// carriage return ignored, since a parser strips them from a URL before it
+/// is sent and `access_\ttoken` reaches the provider as `access_token`; and
+/// the name's percent-escapes decoded once for the comparison, since a client
+/// may spell `access%5Ftoken` or `%61pi_key` and the wire treats it as the
+/// same name.
 /// A name escaped more than once (`%2561pi_key`) is not recognised — the
 /// scrubber decodes once, as a URL parser does — and its value is kept, which
 /// is one of the reasons a cassette's query values are reviewed before it is
 /// shared. A match's value becomes [`CASSETTE_KEY`] on the way into a
 /// cassette, while the recorded pair keeps the name as it was spelled.
 fn is_sensitive_query(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    SENSITIVE_QUERY_PARAMS.contains(&lower.as_str())
-        || percent_decoded(name).is_some_and(|decoded| {
-            let lower = decoded.to_ascii_lowercase();
-            SENSITIVE_QUERY_PARAMS.contains(&lower.as_str())
-        })
+    spells_sensitive_name(name)
+        || percent_decoded(name).is_some_and(|decoded| spells_sensitive_name(&decoded))
+}
+
+/// Whether `name`, read as a URL parser reads it, is one of
+/// [`SENSITIVE_QUERY_PARAMS`].
+///
+/// Lowercased, and with the tab, line feed, and carriage return a URL parser
+/// strips from a URL removed. Those bytes never reach the provider, so a name
+/// that spells a sensitive name without them is that name.
+fn spells_sensitive_name(name: &str) -> bool {
+    let spelled: String = name
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    SENSITIVE_QUERY_PARAMS.contains(&spelled.as_str())
 }
 
 /// `name` with its percent-escapes decoded, for comparison against the
@@ -156,18 +174,34 @@ fn pair_of(header: &Header) -> Pair {
 /// for the same path hits. The query is matched pair by pair instead, so a
 /// reordered query still hits; a URL spelled without a scheme is taken to be
 /// a path already, and a URL whose authority ends the string routes on `/`.
+/// Every slash between the scheme and the authority is skipped, as a URL
+/// parser skips them, and the authority ends at the first slash after it —
+/// so `https:////user:pw@host/v1`, which a parser reads as a request to
+/// `host` carrying the userinfo `user:pw`, routes on `/v1`, and the userinfo
+/// never reaches a recorded path or a miss message.
+/// A backslash is a slash to the parser for these schemes, and is one here:
+/// a path the input spells after a backslash comes back with the slash the
+/// carrier routes on, the one spelling that is not a slice of the input.
 #[must_use]
-pub fn path_of(url: &str) -> &str {
+pub fn path_of(url: &str) -> Cow<'_, str> {
     let without_query = url.split('?').next().unwrap_or(url);
-    let Some(scheme_end) = without_query.find("://") else {
-        return without_query;
+    let Some((scheme, rest)) = without_query.split_once(':') else {
+        return Cow::Borrowed(without_query);
     };
-    let authority = without_query
-        .get(scheme_end.saturating_add(3)..)
-        .unwrap_or("");
-    match authority.find('/') {
-        Some(slash) => authority.get(slash..).unwrap_or("/"),
-        None => "/",
+    let is_scheme = !scheme.is_empty()
+        && scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
+    if !is_scheme || !(rest.starts_with('/') || rest.starts_with('\\')) {
+        return Cow::Borrowed(without_query);
+    }
+    let authority = rest.trim_start_matches(['/', '\\']);
+    match authority.find(['/', '\\']) {
+        Some(slash) => match authority.get(slash..).unwrap_or("/") {
+            path if path.starts_with('/') => Cow::Borrowed(path),
+            path => Cow::Owned(format!("/{}", path.get(1..).unwrap_or(""))),
+        },
+        None => Cow::Borrowed("/"),
     }
 }
 
@@ -195,8 +229,8 @@ pub fn query_pairs(url: &str) -> Vec<(String, String)> {
 ///
 /// Sensitive values replaced by [`CASSETTE_KEY`], everything else verbatim and
 /// in URL order.
-/// This is also how a miss message spells a URL, so a credential never reaches
-/// an error.
+/// A miss message spells these names and elides every value, so no query
+/// value reaches an error.
 #[must_use]
 pub fn scrubbed_query(url: &str) -> Vec<Pair> {
     query_pairs(url)

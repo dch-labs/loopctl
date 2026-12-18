@@ -48,6 +48,16 @@ pub struct Recorder {
     /// file. Shared behind a mutex so a transport can record from the task that
     /// served the exchange.
     interactions: Mutex<Vec<Interaction>>,
+
+    /// Held by [`write`](Self::write) for its whole duration.
+    ///
+    /// One recorder can have two writers — a host publishing through the
+    /// handle while a `to_file` transport's drop publishes the same path — and
+    /// both stage into one sibling file. Under this lock they take turns, so
+    /// they never share the staging file and never commit out of order: the
+    /// snapshot is taken under the lock too, and the recorder only grows, so
+    /// the last writer to take it publishes the fullest cassette.
+    publishing: Mutex<()>,
 }
 
 impl Recorder {
@@ -61,6 +71,7 @@ impl Recorder {
         Self {
             provider: provider.into(),
             interactions: Mutex::new(Vec::new()),
+            publishing: Mutex::new(()),
         }
     }
 
@@ -177,6 +188,10 @@ impl Recorder {
     /// written. Otherwise the text lands in a sibling temporary file that is
     /// renamed over `path`, so a reader never sees a partial cassette and a
     /// failed write leaves the previous file as it was.
+    /// Writes through one recorder take turns, so a host's own write and a
+    /// transport's drop-time write to the same path never share the staging
+    /// file nor publish out of order: whichever takes the lock last carries
+    /// every exchange recorded before it.
     ///
     /// # Errors
     ///
@@ -185,6 +200,7 @@ impl Recorder {
     /// [`CassetteError::Io`] when the directory, the temporary file, or the
     /// rename fails.
     pub fn write(&self, path: impl AsRef<Path>) -> Result<(), CassetteError> {
+        let _turn = recover_guard(self.publishing.lock());
         let path = path.as_ref();
         let yaml = self.finish().to_yaml()?;
         let violations = scan_for_secrets(&yaml);

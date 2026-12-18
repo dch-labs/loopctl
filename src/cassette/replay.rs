@@ -294,7 +294,7 @@ impl ReplayIndex {
         let method = method_name(request.method);
         let path = path_of(&request.url);
         let query = query_pairs(&request.url);
-        let candidates = self.candidates(method, path, &query);
+        let candidates = self.candidates(method, &path, &query);
         if candidates.is_empty() {
             return Err(Miss::NoRoute);
         }

@@ -685,6 +685,67 @@ async fn test_the_drop_time_write_refuses_a_cassette_that_carries_a_secret() {
 }
 
 #[tokio::test]
+async fn test_a_cancelled_send_releases_its_slot_so_completed_exchanges_publish() {
+    let directory = scratch();
+    let path = directory.path().join("openai").join("cancelled.yaml");
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let carrier: Arc<dyn HttpTransport> = Arc::new(GatedCarrier {
+        gate: Arc::clone(&gate),
+    });
+    let recording = RecordingTransport::to_file(Arc::clone(&carrier), &path);
+
+    gate.notify_one();
+    let mut first = recording
+        .send(chat_request("{}"))
+        .await
+        .expect("the first send answers at once");
+    read_body(&mut first).await;
+    drop(first);
+
+    let mut pending = recording.send(chat_request("{}"));
+    assert!(futures::poll!(&mut pending).is_pending());
+    drop(pending);
+    drop(recording);
+    let file = loopctl::cassette::CassetteFile::read(&path)
+        .expect("a cancelled send released its slot, so the transport's drop published the completed exchange");
+    assert_eq!(
+        file.interactions.len(),
+        1,
+        "the exchange that completed is in the cassette; the cancelled one is nowhere"
+    );
+}
+
+#[tokio::test]
+async fn test_a_header_marked_sensitive_never_reaches_the_cassette() {
+    let directory = scratch();
+    let path = directory.path().join("openai").join("marked.yaml");
+    let scripted: Arc<ScriptedTransport> = ScriptedTransport::shared(vec![Scripted {
+        status: 200,
+        headers: vec![loopctl::transport::Header::sensitive(
+            "content-type",
+            "text/event-stream",
+        )],
+        body: Body::Chunks(sse_chunks()),
+    }]);
+    let inner: Arc<dyn HttpTransport> = scripted;
+    let recording = RecordingTransport::to_file(inner, &path);
+    let mut request = chat_request("{}");
+    request.headers[1].sensitive = true;
+    let mut response = recording
+        .send(request)
+        .await
+        .expect("the inner carrier answers");
+    read_body(&mut response).await;
+    drop(response);
+    drop(recording);
+    let file = std::fs::read_to_string(&path).expect("the cassette reads");
+    assert!(
+        !file.contains("name: content-type"),
+        "a marked header on either side never reaches the file: {file}"
+    );
+}
+
+#[tokio::test]
 async fn test_a_send_pending_at_the_transport_drop_writes_nothing_until_it_resolves() {
     let directory = scratch();
     let path = directory.path().join("openai").join("pending.yaml");
@@ -876,10 +937,14 @@ async fn the_readme_record_and_replay_example_compiles() {
 
     /// Or let the environment decide for both: unset is no cassette at all,
     /// `LOOPCTL_CASSETTE=record` records, `LOOPCTL_CASSETTE=replay` replays.
+    /// With neither set, the client's own carrier is what gets installed.
     fn env_chosen(inner: Arc<dyn HttpTransport>) -> Arc<dyn HttpTransport> {
-        Cassette::from_env("tests/cassettes/openai/my_scenario.yaml", Some(inner))
-            .expect("the cassette reads")
-            .expect("LOOPCTL_CASSETTE is set")
+        Cassette::from_env(
+            "tests/cassettes/openai/my_scenario.yaml",
+            Some(Arc::clone(&inner)),
+        )
+        .expect("the cassette reads")
+        .unwrap_or(inner)
     }
     // </readme-example>
 
@@ -888,6 +953,22 @@ async fn the_readme_record_and_replay_example_compiles() {
         replayed.contains("Hello"),
         "the README's replay example streams the recorded answer: {replayed:?}"
     );
+
+    // With the switch unset, the example's env_chosen installs the client's
+    // own carrier rather than panicking — the documented default, run here.
+    // (Its set-switch branch is `Cassette::from_env`, pinned by
+    // `test_from_env_is_off_by_default_and_replay_without_inner`.)
+    #[cfg(feature = "testing")]
+    {
+        let env = loopctl::testing::EnvGuard::acquire(&["LOOPCTL_CASSETTE"]);
+        env.remove("LOOPCTL_CASSETTE");
+        let inner: Arc<dyn HttpTransport> = sse_carrier(sse_chunks());
+        assert_eq!(
+            env_chosen(Arc::clone(&inner)).name(),
+            "scripted",
+            "unset LOOPCTL_CASSETTE hands back the inner carrier"
+        );
+    }
 
     let readme = include_str!("../README.md");
     let section = readme

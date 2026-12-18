@@ -764,7 +764,11 @@ fn test_recorder_writes_what_replay_reads() {
     binary_cassette.interactions[0].when.body_base64 = Some("AAEC".to_string());
     let binary_index = ReplayIndex::new(binary_cassette);
     assert_eq!(
-        binary_index.find(&post("https://x/v1/binary", &[], "{}")),
+        binary_index.find(&post(
+            "https://x/v1/binary",
+            &[("authorization", "any")],
+            "{}"
+        )),
         Err(Miss::BinaryBody),
         "a base64 body is refused at replay, never matched as nothing"
     );
@@ -843,7 +847,11 @@ fn test_a_binary_response_body_is_refused_like_a_binary_request() {
     cassette.interactions[0].then.body_base64 = Some("AAEC".to_string());
     let index = ReplayIndex::new(cassette);
     assert_eq!(
-        index.find(&post("https://x/v1/binary", &[], "{}")),
+        index.find(&post(
+            "https://x/v1/binary",
+            &[("authorization", "any")],
+            "{}"
+        )),
         Err(Miss::BinaryBody),
         "a binary response body is refused by name, never served as an ordinary response with its body missing"
     );
@@ -895,6 +903,97 @@ fn test_the_scanner_keeps_what_it_does_not_recognize() {
     assert!(
         !scan_for_secrets("Authorization: Bearer dGhpc19pc19ub3RfYV9rbm93bl9zaGFwZQ==").is_empty(),
         "a bearer token is"
+    );
+}
+
+#[test]
+fn test_a_header_marked_sensitive_is_dropped_whatever_its_name() {
+    let mut request = post(
+        "https://x/v1/messages",
+        &[("content-type", "application/json"), ("accept", "*/*")],
+        "{}",
+    );
+    request.headers[0].sensitive = true;
+    let kept = keep_request_headers(&request.headers);
+    assert_eq!(
+        kept,
+        vec![pair("accept", "*/*")],
+        "an allowlisted request header the host marked sensitive is dropped, mark and value"
+    );
+    let mut response = TransportResponse::from_bytes(
+        200,
+        vec![
+            Header::new("content-type", "text/event-stream"),
+            Header::new("retry-after", "7"),
+        ],
+        Vec::new(),
+    );
+    response.headers[1].sensitive = true;
+    assert_eq!(
+        keep_response_headers(&response),
+        vec![pair("content-type", "text/event-stream")],
+        "and so is an allowlisted response header: the mark outranks the name on both sides"
+    );
+}
+
+#[test]
+fn test_a_binary_candidate_is_skipped_so_a_text_exchange_on_the_same_route_replays() {
+    let mut binary = interaction("https://x/v1/messages", None, None, "{}", 200, None, "ok");
+    binary.then.body = None;
+    binary.then.body_base64 = Some("AAEC".to_string());
+    let text = interaction(
+        "https://x/v1/messages",
+        None,
+        Some(vec![pair("content-type", "application/json")]),
+        "{\"model\":\"m\"}",
+        200,
+        None,
+        "served",
+    );
+    let index = ReplayIndex::new(CassetteFile {
+        version: FORMAT_VERSION,
+        provider: "anthropic".to_string(),
+        interactions: vec![binary, text],
+    });
+    let request = post(
+        "https://x/v1/messages",
+        &[
+            ("x-api-key", "any"),
+            ("anthropic-version", "v"),
+            ("content-type", "application/json"),
+        ],
+        "{\"model\":\"m\"}",
+    );
+    let found = index
+        .find(&request)
+        .expect("the binary candidate is skipped, and the text one behind it replays");
+    assert_eq!(found.then.body.as_deref(), Some("served"));
+
+    let mut only_binary = interaction("https://x/v1/only", None, None, "{}", 200, None, "ok");
+    only_binary.when.body_base64 = Some("AAEC".to_string());
+    let index = ReplayIndex::new(CassetteFile {
+        version: FORMAT_VERSION,
+        provider: "anthropic".to_string(),
+        interactions: vec![only_binary],
+    });
+    assert_eq!(
+        index.find(&post(
+            "https://x/v1/only",
+            &[("x-api-key", "any"), ("anthropic-version", "v")],
+            "{}"
+        )),
+        Err(Miss::BinaryBody),
+        "a route that was binary all along is still refused by name"
+    );
+}
+
+#[test]
+fn test_a_name_escaped_more_than_once_is_the_documented_limit() {
+    let pairs = scrubbed_query("https://x/v1/y?%2561pi_key=ya29.real-secret-012345");
+    assert_eq!(
+        pairs[0],
+        pair("%2561pi_key", "ya29.real-secret-012345"),
+        "the scrubber decodes once, as a URL parser does; a twice-escaped name is not recognised, and its value is kept for a person to review"
     );
 }
 

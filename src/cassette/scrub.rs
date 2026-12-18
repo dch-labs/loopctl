@@ -1,15 +1,17 @@
 //! The scrub policy: what a cassette keeps, and what it must never hold.
 //!
 //! Redact real data, never invent data. Credentials never enter a file —
-//! a request header that carries one is dropped, never recorded under a
+//! a request header that carries one is dropped, by its name or by the
+//! host's own [`sensitive`](Header::sensitive) mark, never recorded under a
 //! placeholder name, and a sensitive query value becomes
 //! [`CASSETTE_KEY`], the dummy replay clients are configured with, so the
 //! scrubbed bytes are the bytes replay sends. Response headers are kept to
-//! an allowlist, since everything else a provider sends is noise at best and
-//! a leak at worst. Provider-generated ids become deterministic placeholders
-//! across the whole file, so a re-recorded cassette answers the same
-//! interactions without a hand-edit pass. [`scan_for_secrets`] then reads a
-//! finished file for anything that must never be committed, and the
+//! an allowlist and never carry a sensitive mark's value either, since
+//! everything else a provider sends is noise at best and a leak at worst.
+//! Provider-generated ids become deterministic placeholders across the whole
+//! file, so a re-recorded cassette answers the same interactions without a
+//! hand-edit pass. [`scan_for_secrets`] then reads a finished file for
+//! anything that must never be committed, and the
 //! recorder refuses to write a file it flags.
 //!
 //! Two layers share one policy: [`scrub`] runs over recorded
@@ -64,7 +66,9 @@ pub const RESPONSE_HEADER_ALLOWLIST: [&str; 2] = ["content-type", "retry-after"]
 /// A client configured with [`CASSETTE_KEY`] sends the recorded bytes, which
 /// is what makes a query credential matchable at all.
 /// The names are the wire tap's, so a credential is the same set of names to
-/// the scrubber, the miss message, and the tap.
+/// the scrubber, the miss message, and the tap. A name is matched after one
+/// round of percent-decoding; one escaped more than once is not matched,
+/// and its value is kept for a person to review.
 pub const SENSITIVE_QUERY_PARAMS: [&str; 6] =
     ["key", "api_key", "apikey", "token", "access_token", "sig"];
 
@@ -93,10 +97,13 @@ fn is_forbidden_header(name: &str) -> bool {
 /// Whether a query parameter's value is a credential.
 ///
 /// By name, against [`SENSITIVE_QUERY_PARAMS`], case-insensitively, with the
-/// name's percent-escapes decoded for the comparison: a client may spell
+/// name's percent-escapes decoded once for the comparison: a client may spell
 /// `access%5Ftoken` or `%61pi_key`, and the wire treats it as the same name.
-/// A match's value becomes [`CASSETTE_KEY`] on the way into a cassette, while
-/// the recorded pair keeps the name as it was spelled.
+/// A name escaped more than once (`%2561pi_key`) is not recognised — the
+/// scrubber decodes once, as a URL parser does — and its value is kept, which
+/// is one of the reasons a cassette's query values are reviewed before it is
+/// shared. A match's value becomes [`CASSETTE_KEY`] on the way into a
+/// cassette, while the recorded pair keeps the name as it was spelled.
 fn is_sensitive_query(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     SENSITIVE_QUERY_PARAMS.contains(&lower.as_str())
@@ -131,7 +138,9 @@ fn percent_decoded(name: &str) -> Option<String> {
 
 /// One header as the pair a cassette keeps.
 ///
-/// Name and value as sent; a header's sensitive mark never enters a file.
+/// Name and value as sent; a header's sensitive mark never enters a file,
+/// because a header that carries one never reaches this function — both keep
+/// passes drop it whole, mark and value.
 /// The pair is what the cassette's YAML spells as a `{name, value}` map.
 fn pair_of(header: &Header) -> Pair {
     Pair {
@@ -209,13 +218,16 @@ pub fn scrubbed_query(url: &str) -> Vec<Pair> {
 /// A credential-bearing header never enters the result whatever its name
 /// spells, so the file cannot carry one for the safety scan to find.
 /// A header on the allowlist whose name is forbidden — a leak in the recording
-/// rule — is dropped by the same pass.
+/// rule — is dropped by the same pass, and so is one the host marked
+/// [`sensitive`](Header::sensitive): the mark is the host's own word that the
+/// value is a credential, and the cassette honours it over the name.
 #[must_use]
 pub fn keep_request_headers(headers: &[Header]) -> Vec<Pair> {
     headers
         .iter()
         .filter(|header| {
-            REQUEST_HEADER_ALLOWLIST.contains(&header.name.to_ascii_lowercase().as_str())
+            !header.sensitive
+                && REQUEST_HEADER_ALLOWLIST.contains(&header.name.to_ascii_lowercase().as_str())
                 && !is_forbidden_header(&header.name)
         })
         .map(pair_of)
@@ -239,13 +251,16 @@ pub fn keep_response_headers(response: &TransportResponse) -> Vec<Pair> {
 /// The header-list form, for a recorder that reads a response's body before it
 /// has a [`TransportResponse`] to hand over.
 /// Names are compared without regard to case, so a provider's `Content-Type` is
-/// kept as readily as `content-type`.
+/// kept as readily as `content-type`, and a header the host marked
+/// [`sensitive`](Header::sensitive) is dropped whatever its name, as on the
+/// request side.
 #[must_use]
 pub fn keep_response_header_pairs(headers: &[Header]) -> Vec<Pair> {
     headers
         .iter()
         .filter(|header| {
-            RESPONSE_HEADER_ALLOWLIST.contains(&header.name.to_ascii_lowercase().as_str())
+            !header.sensitive
+                && RESPONSE_HEADER_ALLOWLIST.contains(&header.name.to_ascii_lowercase().as_str())
         })
         .map(pair_of)
         .collect()

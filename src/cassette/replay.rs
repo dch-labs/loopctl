@@ -96,10 +96,14 @@ pub enum Miss {
         /// candidates and several headers differ: the first is the one to fix.
         name: String,
     },
-    /// A candidate carries a base64 body, which this engine refuses to replay.
+    /// A candidate carries a base64 body, which this engine refuses to replay
+    /// — and it was the whole route.
     ///
+    /// A candidate that carries one is skipped, so a text exchange recorded
+    /// on the same route still replays past it; the miss is named only when
+    /// every candidate on the route carried one and nothing could be served.
     /// Matching nothing and serving nothing would lose the drift guard
-    /// silently, so the index refuses it by name.
+    /// silently, so the index refuses the fixture by name.
     /// A cassette never gains a binary body through this engine, since the
     /// recorder refuses one on the way in.
     BinaryBody,
@@ -274,14 +278,18 @@ impl ReplayIndex {
     /// its value; every recorded header on the allowlist must match by value;
     /// the provider's contract headers must be present; and the body must
     /// match byte for byte. The first interaction in file order that matches
-    /// wins.
+    /// wins. A candidate carrying a base64 body on either side is skipped
+    /// rather than matched, so a text exchange on the same route still
+    /// replays; it is named only when the whole route was binary.
     ///
     /// # Errors
     ///
     /// [`Miss::NoRoute`] when nothing shares the route; [`Miss::BinaryBody`]
-    /// when a candidate carries a base64 body; [`Miss::HeaderMissing`] when
-    /// a contract header is absent; [`Miss::BodyMismatch`] when the recorded
-    /// headers match but the body does not.
+    /// when every candidate on the route carries a base64 body;
+    /// [`Miss::HeaderMissing`] when a contract header is absent;
+    /// [`Miss::HeaderMismatch`] when a recorded allowlist header differs;
+    /// [`Miss::BodyMismatch`] when the recorded headers match but the body
+    /// does not.
     pub fn find(&self, request: &TransportRequest) -> Result<&Interaction, Miss> {
         let method = method_name(request.method);
         let path = path_of(&request.url);
@@ -290,13 +298,6 @@ impl ReplayIndex {
         if candidates.is_empty() {
             return Err(Miss::NoRoute);
         }
-        if candidates.iter().any(|position| {
-            self.interactions.get(*position).is_some_and(|interaction| {
-                interaction.when.body_base64.is_some() || interaction.then.body_base64.is_some()
-            })
-        }) {
-            return Err(Miss::BinaryBody);
-        }
         for name in contract_headers(&self.provider) {
             if request.header(name).is_none() {
                 return Err(Miss::HeaderMissing((*name).to_string()));
@@ -304,10 +305,17 @@ impl ReplayIndex {
         }
         let mut body_blocked = 0_usize;
         let mut header_missed: Option<String> = None;
+        let mut binary_skipped = 0_usize;
+        let mut considered = 0_usize;
         for position in &candidates {
             let Some(interaction) = self.interactions.get(*position) else {
                 continue;
             };
+            if interaction.when.body_base64.is_some() || interaction.then.body_base64.is_some() {
+                binary_skipped = binary_skipped.saturating_add(1);
+                continue;
+            }
+            considered = considered.saturating_add(1);
             match first_header_mismatch(&interaction.when, request) {
                 Some(name) => header_missed = header_missed.or(Some(name)),
                 None if recorded_body_matches(interaction, &request.body) => {
@@ -321,6 +329,9 @@ impl ReplayIndex {
                 candidates: body_blocked,
             });
         }
+        if considered == 0 && binary_skipped > 0 {
+            return Err(Miss::BinaryBody);
+        }
         Err(Miss::HeaderMismatch {
             name: header_missed.unwrap_or_default(),
         })
@@ -331,7 +342,7 @@ impl ReplayIndex {
     /// Status defaults to `200` where the recording left it open, the
     /// allowlisted headers ride as recorded, and a text body is served
     /// verbatim; a base64 body is never reached, since [`find`](Self::find)
-    /// refuses the interaction that carries it.
+    /// skips the interaction that carries it.
     /// Everything the client sees is what the scrub let into the file — nothing
     /// is reconstructed or reclassified.
     #[must_use]

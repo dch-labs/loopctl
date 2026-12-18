@@ -178,6 +178,12 @@ impl RecordingTransport {
     /// channel a drop has.
     /// Nothing is written when nothing was recorded, so a session that never
     /// reached the provider leaves no empty cassette.
+    ///
+    /// One recording session owns a path at a time. A session that still
+    /// holds a send or a body publishes when the last of them is gone, so a
+    /// successor recording to the same path can be overwritten by that late
+    /// write: settle the old session first — let its sends resolve and its
+    /// bodies drop — or give each session a path of its own.
     #[must_use]
     pub fn to_file(inner: Arc<dyn HttpTransport>, path: impl AsRef<Path>) -> Self {
         let path = path.as_ref();
@@ -212,17 +218,14 @@ impl HttpTransport for RecordingTransport {
         let flush = Arc::clone(&self.flush);
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
-            flush.body_opened();
+            let slot = flush.body_opened();
             let TransportResponse {
                 status,
                 headers,
                 body,
             } = match inner.send(request).await {
                 Ok(response) => response,
-                Err(error) => {
-                    flush.body_closed();
-                    return Err(error);
-                }
+                Err(error) => return Err(error),
             };
             let response_headers = keep_response_header_pairs(&headers);
             let body = Box::pin(TeeBody {
@@ -231,7 +234,7 @@ impl HttpTransport for RecordingTransport {
                 request_body,
                 status,
                 response_headers,
-                flush,
+                slot,
                 buffer: Vec::new(),
                 recorded: false,
             });
@@ -257,9 +260,11 @@ impl Drop for RecordingTransport {
 /// The end of a recording session: where the exchanges go, and the moment
 /// the cassette is written.
 ///
-/// The transport and every body it handed out hold a handle. The cassette is
-/// written when the transport has been dropped and no body is still unread,
-/// so a stream that outlives the client that opened it is still in the file.
+/// The transport, every send it issued, and every body it handed out hold a
+/// handle. The cassette is written when the transport has been dropped and
+/// no send or body is outstanding, so a stream that outlives the client that
+/// opened it is still in the file, and a send cancelled before its response
+/// releases its handle as surely as one that completes.
 /// A refused or failed write is announced on stderr, the one channel a drop
 /// has.
 #[derive(Debug)]
@@ -298,12 +303,13 @@ struct FlushState {
     /// nothing to write either way.
     transport_alive: bool,
 
-    /// Sends in flight and bodies handed out, none yet dropped.
+    /// Sends in flight and bodies handed out, none yet released.
     ///
     /// A send counts from the moment it is issued, before its response
     /// arrives, so a transport dropped while a send is pending writes
-    /// nothing until that send resolves or fails. A send that fails before
-    /// any body exists closes itself at once, since there is nothing to read.
+    /// nothing until that send is over. The slot that holds the count is
+    /// released by a response, a failure, or a cancellation alike, so no send
+    /// can hold the final write open for good.
     bodies: usize,
 
     /// Set once the cassette has been written, so the second of two releases
@@ -327,17 +333,20 @@ impl Flush {
         }
     }
 
-    /// A send issued or a body handed out: the write waits for its drop, and
+    /// A send issued or a body handed out: the write waits for its end, and
     /// an exchange that arrives after a write puts the cassette back in the
-    /// pipeline.
-    fn body_opened(&self) {
+    /// pipeline. The slot handed back releases the count when it drops, so a
+    /// send cancelled before its response arrives releases it too.
+    fn body_opened(self: &Arc<Self>) -> SendSlot {
         let mut state = recover_guard(self.state.lock());
         state.bodies = state.bodies.saturating_add(1);
         state.written = false;
+        SendSlot(Arc::clone(self))
     }
 
-    /// A body dropped, or a send failed before any body existed: write if the
-    /// transport is gone and nothing else is outstanding.
+    /// A send over — its body dropped, the carrier failed, or the send future
+    /// cancelled: write if the transport is gone and nothing else is
+    /// outstanding.
     fn body_closed(&self) {
         let mut state = recover_guard(self.state.lock());
         state.bodies = state.bodies.saturating_sub(1);
@@ -445,9 +454,14 @@ struct TeeBody {
     /// The client's response still carries every header the provider sent.
     response_headers: Vec<Pair>,
 
-    /// Where the exchange goes when it is recorded, and what waits for this
-    /// body's drop before writing.
-    flush: Arc<Flush>,
+    /// The send's claim on the flush, taken over from the send future when
+    /// the response arrived.
+    ///
+    /// The exchange is recorded through it, and it is released when this body
+    /// drops — after the recording — so the final write sees both. A body that
+    /// outlives the transport holds the write open through this slot and no
+    /// other way.
+    slot: SendSlot,
 
     /// The response bytes read so far.
     ///
@@ -477,7 +491,7 @@ impl TeeBody {
         }
         self.recorded = true;
         let when = self.head.clone();
-        if let Err(error) = self.flush.recorder.record_exchange(
+        if let Err(error) = self.slot.0.recorder.record_exchange(
             when,
             &self.request_body,
             self.status,
@@ -501,9 +515,7 @@ impl Stream for TeeBody {
             }
             Poll::Ready(Some(Err(error))) => {
                 this.recorded = true;
-                eprintln!(
-                    "cassette: an exchange was not recorded: the carrier failed mid-body ({error})"
-                );
+                eprintln!("{MID_BODY_FAILURE_NOTICE}");
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Ready(None) => {
@@ -518,9 +530,32 @@ impl Stream for TeeBody {
 impl Drop for TeeBody {
     fn drop(&mut self) {
         self.record();
-        self.flush.body_closed();
     }
 }
+
+/// A send's claim on the flush.
+///
+/// Opened when the send is issued and held by the send future until the
+/// response arrives, then moved into the body it tees. Dropping the guard is
+/// what releases the count, so a future cancelled before its response — when
+/// neither the error branch nor the body's drop ever runs — still releases
+/// it, and the final write is never held open by a send nobody is polling.
+struct SendSlot(Arc<Flush>);
+
+impl Drop for SendSlot {
+    fn drop(&mut self) {
+        self.0.body_closed();
+    }
+}
+
+/// The notice for an exchange the carrier failed to finish.
+///
+/// The failure itself is reported to the caller, who decides what to do with
+/// its text. The process's stderr learns only that an exchange went
+/// unrecorded, since a carrier's error can carry request context a host
+/// would never have logged.
+const MID_BODY_FAILURE_NOTICE: &str =
+    "cassette: an exchange was not recorded: the carrier failed mid-body";
 
 /// The host's switch between record, replay, and no cassette.
 ///
@@ -685,6 +720,15 @@ mod tests {
             other,
             CassetteError::BinaryBody.to_string(),
             "every other refusal reads as it does for a caller"
+        );
+    }
+
+    #[test]
+    fn a_mid_body_failure_notice_carries_no_carrier_error_text() {
+        assert!(
+            MID_BODY_FAILURE_NOTICE.contains("was not recorded")
+                && !MID_BODY_FAILURE_NOTICE.contains('{'),
+            "the notice says an exchange went unrecorded and has no slot for the carrier's error: {MID_BODY_FAILURE_NOTICE}"
         );
     }
 }

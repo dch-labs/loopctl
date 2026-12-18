@@ -146,7 +146,8 @@ pub struct RecordingTransport {
     /// Where each completed exchange goes, and when the cassette is written.
     ///
     /// Shared with every body the transport tees, so the write waits for the
-    /// last of them.
+    /// last of them. A transport built with [`new`](Self::new) carries one
+    /// without a path, so it never writes on its own.
     flush: Arc<Flush>,
 }
 
@@ -211,13 +212,19 @@ impl HttpTransport for RecordingTransport {
         let flush = Arc::clone(&self.flush);
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
+            flush.body_opened();
             let TransportResponse {
                 status,
                 headers,
                 body,
-            } = inner.send(request).await?;
+            } = match inner.send(request).await {
+                Ok(response) => response,
+                Err(error) => {
+                    flush.body_closed();
+                    return Err(error);
+                }
+            };
             let response_headers = keep_response_header_pairs(&headers);
-            flush.body_opened();
             let body = Box::pin(TeeBody {
                 inner: body,
                 head,
@@ -258,6 +265,10 @@ impl Drop for RecordingTransport {
 #[derive(Debug)]
 struct Flush {
     /// The recorder the exchanges go to.
+    ///
+    /// One recorder per transport, shared by every body it hands out, so the
+    /// exchanges land in the order they were served. The recorder outlives
+    /// the transport when a body does, which is what lets a late body record.
     recorder: Arc<Recorder>,
 
     /// The cassette written at the end, if any; `None` for a transport built
@@ -265,16 +276,34 @@ struct Flush {
     path: Option<PathBuf>,
 
     /// What the write waits on.
+    ///
+    /// The transport's being alive, the outstanding sends and bodies, and
+    /// whether a write already happened; all under one mutex. The write
+    /// holds that mutex for its whole duration, so the state it decides on
+    /// is the state it publishes.
     state: Mutex<FlushState>,
 }
 
 /// What [`Flush`] waits on before it writes.
+///
+/// Read and written under the flush's mutex, which the write itself holds
+/// from its decision to its last byte, so two releases never act on the
+/// same state at once. Every field changes under that lock and nowhere else.
 #[derive(Debug)]
 struct FlushState {
     /// Cleared when the transport is dropped.
+    ///
+    /// The first of the two releases: a body may still be unread, and the
+    /// write waits for it. A transport that was never built with a path has
+    /// nothing to write either way.
     transport_alive: bool,
 
-    /// Bodies handed out and not yet dropped.
+    /// Sends in flight and bodies handed out, none yet dropped.
+    ///
+    /// A send counts from the moment it is issued, before its response
+    /// arrives, so a transport dropped while a send is pending writes
+    /// nothing until that send resolves or fails. A send that fails before
+    /// any body exists closes itself at once, since there is nothing to read.
     bodies: usize,
 
     /// Set once the cassette has been written, so the second of two releases
@@ -298,15 +327,17 @@ impl Flush {
         }
     }
 
-    /// A body handed out: the write waits for its drop, and an exchange that
-    /// arrives after a write puts the cassette back in the pipeline.
+    /// A send issued or a body handed out: the write waits for its drop, and
+    /// an exchange that arrives after a write puts the cassette back in the
+    /// pipeline.
     fn body_opened(&self) {
         let mut state = recover_guard(self.state.lock());
         state.bodies = state.bodies.saturating_add(1);
         state.written = false;
     }
 
-    /// A body dropped: write if the transport is gone and this was the last.
+    /// A body dropped, or a send failed before any body existed: write if the
+    /// transport is gone and nothing else is outstanding.
     fn body_closed(&self) {
         let mut state = recover_guard(self.state.lock());
         state.bodies = state.bodies.saturating_sub(1);
@@ -315,25 +346,29 @@ impl Flush {
     }
 
     /// The transport dropped: write if no body is unread.
+    ///
+    /// A send still pending keeps the count above zero, so the write waits
+    /// for that send to resolve or fail and its body to be dropped. The
+    /// release is the transport's own `Drop`, so it runs exactly once.
     fn transport_closed(&self) {
         recover_guard(self.state.lock()).transport_alive = false;
         self.write_if_done();
     }
 
-    /// Write the cassette once nothing is left to wait for.
+    /// Write the cassette once nothing is left to wait for, under the lock.
+    ///
+    /// The write holds the state lock from its decision to its last byte, so
+    /// two releases — a transport drop on one thread, a body's drop on
+    /// another — never write at once, never share the staging file, and never
+    /// commit a snapshot out of order. A body arriving during a write waits
+    /// for the lock, then puts the cassette back in the pipeline, and the
+    /// rewrite that follows carries every exchange.
     fn write_if_done(&self) {
-        let due = {
-            let mut state = recover_guard(self.state.lock());
-            if state.transport_alive || state.bodies != 0 || state.written {
-                false
-            } else {
-                state.written = true;
-                true
-            }
-        };
-        if !due {
+        let mut state = recover_guard(self.state.lock());
+        if state.transport_alive || state.bodies != 0 || state.written {
             return;
         }
+        state.written = true;
         let Some(path) = &self.path else {
             return;
         };
@@ -342,10 +377,28 @@ impl Flush {
         }
         if let Err(error) = self.recorder.write(path) {
             eprintln!(
-                "cassette: the recording was not written to {}: {error}",
-                path.display()
+                "cassette: the recording was not written to {}: {}",
+                path.display(),
+                refusal_summary(&error)
             );
         }
+    }
+}
+
+/// The refusal to announce at drop time, without the credential it refused.
+///
+/// The scanner's findings name the token shapes they matched together with
+/// the matched values — right for a caller holding the cassette, wrong for a
+/// process's stderr, which diagnostic readers and logs may retain. A secrets
+/// refusal is announced by count alone; every other refusal reads as it does
+/// for a caller.
+fn refusal_summary(error: &CassetteError) -> String {
+    match error {
+        CassetteError::Secrets(violations) => format!(
+            "{} finding(s) the scanner refused; the matched values are withheld from this log",
+            violations.len()
+        ),
+        other => other.to_string(),
     }
 }
 
@@ -605,5 +658,33 @@ impl fmt::Display for RecordingTransport {
             Some(path) => write!(f, "cassette-record({})", path.display()),
             None => write!(f, "cassette-record"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_secrets_refusal_is_announced_without_the_matched_values() {
+        let findings = vec![
+            "OpenAI-style key present (sk-abcdefghijklmnopqrstuvwxyz0123)".to_string(),
+            "bearer token present".to_string(),
+        ];
+        let summary = refusal_summary(&CassetteError::Secrets(findings));
+        assert!(
+            !summary.contains("sk-abcdef"),
+            "a matched value never reaches the log: {summary}"
+        );
+        assert!(
+            summary.contains("2 finding(s)"),
+            "the count does: {summary}"
+        );
+        let other = refusal_summary(&CassetteError::BinaryBody);
+        assert_eq!(
+            other,
+            CassetteError::BinaryBody.to_string(),
+            "every other refusal reads as it does for a caller"
+        );
     }
 }

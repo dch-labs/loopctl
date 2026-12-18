@@ -92,10 +92,41 @@ fn is_forbidden_header(name: &str) -> bool {
 
 /// Whether a query parameter's value is a credential.
 ///
-/// By name, against [`SENSITIVE_QUERY_PARAMS`], case-insensitively.
-/// A match's value becomes [`CASSETTE_KEY`] on the way into a cassette.
+/// By name, against [`SENSITIVE_QUERY_PARAMS`], case-insensitively, with the
+/// name's percent-escapes decoded for the comparison: a client may spell
+/// `access%5Ftoken` or `%61pi_key`, and the wire treats it as the same name.
+/// A match's value becomes [`CASSETTE_KEY`] on the way into a cassette, while
+/// the recorded pair keeps the name as it was spelled.
 fn is_sensitive_query(name: &str) -> bool {
-    SENSITIVE_QUERY_PARAMS.contains(&name.to_ascii_lowercase().as_str())
+    let lower = name.to_ascii_lowercase();
+    SENSITIVE_QUERY_PARAMS.contains(&lower.as_str())
+        || percent_decoded(name).is_some_and(|decoded| {
+            let lower = decoded.to_ascii_lowercase();
+            SENSITIVE_QUERY_PARAMS.contains(&lower.as_str())
+        })
+}
+
+/// `name` with its percent-escapes decoded, for comparison against the
+/// sensitive names alone.
+///
+/// An escape that is not two hex digits, or decoded bytes that are not UTF-8,
+/// answer `None`, and the caller compares the name as spelled: a name the
+/// client could not have meant as an escape is not one. The decoded text is
+/// never recorded or matched — only the sensitive-name comparison sees it.
+fn percent_decoded(name: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(name.len());
+    let mut bytes = name.as_bytes().iter().copied();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = bytes.next().and_then(|b| char::from(b).to_digit(16))?;
+            let low = bytes.next().and_then(|b| char::from(b).to_digit(16))?;
+            let value = high.checked_mul(16)?.checked_add(low)?;
+            out.push(u8::try_from(value).ok()?);
+        } else {
+            out.push(byte);
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// One header as the pair a cassette keeps.

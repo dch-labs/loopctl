@@ -770,6 +770,134 @@ fn test_recorder_writes_what_replay_reads() {
     );
 }
 
+#[test]
+fn test_body_mismatch_counts_only_the_candidates_whose_headers_matched() {
+    let json = Some(vec![pair("content-type", "application/json")]);
+    let plain = Some(vec![pair("content-type", "text/plain")]);
+    let index = ReplayIndex::new(CassetteFile {
+        version: FORMAT_VERSION,
+        provider: "anthropic".to_string(),
+        interactions: vec![
+            interaction(
+                "https://x/v1/messages",
+                None,
+                plain,
+                r#"{"model":"a"}"#,
+                200,
+                None,
+                "first",
+            ),
+            interaction(
+                "https://x/v1/messages",
+                None,
+                json.clone(),
+                r#"{"model":"b"}"#,
+                200,
+                None,
+                "second",
+            ),
+            interaction(
+                "https://x/v1/messages",
+                None,
+                json,
+                r#"{"model":"c"}"#,
+                200,
+                None,
+                "third",
+            ),
+        ],
+    });
+    let request = post(
+        "https://x/v1/messages",
+        &[
+            ("x-api-key", "any"),
+            ("anthropic-version", "v"),
+            ("content-type", "application/json"),
+        ],
+        r#"{"model":"none"}"#,
+    );
+    assert_eq!(
+        index.find(&request),
+        Err(Miss::BodyMismatch { candidates: 2 }),
+        "two candidates had the request's headers and differed only in the body; the one whose recorded content-type differed never got as far as its body"
+    );
+}
+
+#[test]
+fn test_a_binary_response_body_is_refused_like_a_binary_request() {
+    let mut cassette = CassetteFile::parse(
+        &index_interactions_yaml(&[interaction(
+            "https://x/v1/binary",
+            None,
+            None,
+            "{}",
+            200,
+            None,
+            "ok",
+        )]),
+        "openai",
+    )
+    .expect("it parses");
+    cassette.interactions[0].when.body_base64 = None;
+    cassette.interactions[0].then.body = None;
+    cassette.interactions[0].then.body_base64 = Some("AAEC".to_string());
+    let index = ReplayIndex::new(cassette);
+    assert_eq!(
+        index.find(&post("https://x/v1/binary", &[], "{}")),
+        Err(Miss::BinaryBody),
+        "a binary response body is refused by name, never served as an ordinary response with its body missing"
+    );
+}
+
+#[test]
+fn test_a_percent_encoded_sensitive_query_name_is_scrubbed_but_spelled_as_sent() {
+    let pairs = scrubbed_query("https://x/v1/y?%61ccess_token=ya29.real-secret-012345&keep=1");
+    assert_eq!(
+        pairs[0].name, "%61ccess_token",
+        "the recorded pair keeps the spelling the client sent"
+    );
+    assert_eq!(
+        pairs[0].value, CASSETTE_KEY,
+        "and the value is scrubbed all the same"
+    );
+    assert_eq!(pairs[1], pair("keep", "1"), "a neighbour is untouched");
+    let escaped = scrubbed_query("https://x/v1/y?access%5Ftoken=ya29.real-secret-012345");
+    assert_eq!(
+        escaped[0].value, CASSETTE_KEY,
+        "an escaped underscore decodes the same way"
+    );
+    let malformed = scrubbed_query("https://x/v1/y?token%zz=abc&token%=abc");
+    assert_eq!(
+        malformed[0],
+        pair("token%zz", "abc"),
+        "a name the client could not have meant as an escape is compared as spelled"
+    );
+    assert_eq!(malformed[1], pair("token%", "abc"));
+}
+
+#[test]
+fn test_the_scanner_keeps_what_it_does_not_recognize() {
+    // The README's warning rests on this: a secret inside a body, or a token
+    // of a shape the scanner does not know, is kept — the policy drops
+    // credential headers and scrubs sensitive query names, and the scanner
+    // refuses only the shapes it can name, so a cassette's bodies are
+    // reviewed by whoever recorded it before it is shared.
+    let body_secret = r#"{"messages":[{"role":"user","content":"my password is hunter2 and the combination is 1234"}]}"#;
+    assert!(
+        scan_for_secrets(body_secret).is_empty(),
+        "a secret in a body is not the scanner's to know"
+    );
+    let unknown_token = "Authorization: Token dGhpc19pc19ub3RfYV9rbm93bl9zaGFwZQ==";
+    assert!(
+        scan_for_secrets(unknown_token).is_empty(),
+        "nor is a token of a shape it does not know — `Token`, not `Bearer`"
+    );
+    assert!(
+        !scan_for_secrets("Authorization: Bearer dGhpc19pc19ub3RfYV9rbm93bl9zaGFwZQ==").is_empty(),
+        "a bearer token is"
+    );
+}
+
 /// A bare-sequence rendering of `interactions`, for building an index
 /// without touching the disk.
 ///

@@ -64,19 +64,21 @@ pub enum Miss {
     /// The first absent one in the provider's order, by name.
     /// Only presence is checked; the value is the credential's business.
     HeaderMissing(String),
-    /// The route and headers matched, but no candidate carries the request's
-    /// body bytes.
+    /// The route and recorded headers matched, but no candidate carries the
+    /// request's body bytes.
     ///
-    /// `candidates` is how many interactions looked like the request up to its
-    /// body, so a reader can tell a lone drift from a route many recordings
-    /// share.
+    /// `candidates` is how many interactions had the request's headers and
+    /// differed only in the body, so a reader can tell a lone drift from a
+    /// route many recordings share. An interaction whose recorded headers
+    /// differ is reported as a header miss instead, since that is the rule
+    /// it broke.
     BodyMismatch {
         /// The interactions that shared the route, query, and headers.
         ///
-        /// How many looked like the request up to its body, so a reader can
-        /// tell a lone drift from a route many recordings share.
-        /// The count is taken after the query and header checks, so a one
-        /// means the request looked exactly like a single recorded exchange.
+        /// How many interactions had the request's headers and differed only
+        /// in the body, so a reader can tell a lone drift from a route many
+        /// recordings share. An interaction whose recorded headers differ is
+        /// not counted: it never got as far as its body.
         candidates: usize,
     },
     /// A recorded header on the allowlist differs from the request's, and no
@@ -89,7 +91,9 @@ pub enum Miss {
     HeaderMismatch {
         /// The recorded header whose value the request spelled differently.
         ///
-        /// The first such header of the first candidate on the route.
+        /// The first such header of the first candidate on the route, in the
+        /// recording's own spelling. One name is reported even when several
+        /// candidates and several headers differ: the first is the one to fix.
         name: String,
     },
     /// A candidate carries a base64 body, which this engine refuses to replay.
@@ -287,9 +291,9 @@ impl ReplayIndex {
             return Err(Miss::NoRoute);
         }
         if candidates.iter().any(|position| {
-            self.interactions
-                .get(*position)
-                .is_some_and(|interaction| interaction.when.body_base64.is_some())
+            self.interactions.get(*position).is_some_and(|interaction| {
+                interaction.when.body_base64.is_some() || interaction.then.body_base64.is_some()
+            })
         }) {
             return Err(Miss::BinaryBody);
         }
@@ -298,7 +302,7 @@ impl ReplayIndex {
                 return Err(Miss::HeaderMissing((*name).to_string()));
             }
         }
-        let mut body_blocked = false;
+        let mut body_blocked = 0_usize;
         let mut header_missed: Option<String> = None;
         for position in &candidates {
             let Some(interaction) = self.interactions.get(*position) else {
@@ -309,12 +313,12 @@ impl ReplayIndex {
                 None if recorded_body_matches(interaction, &request.body) => {
                     return Ok(interaction);
                 }
-                None => body_blocked = true,
+                None => body_blocked = body_blocked.saturating_add(1),
             }
         }
-        if body_blocked {
+        if body_blocked > 0 {
             return Err(Miss::BodyMismatch {
-                candidates: candidates.len(),
+                candidates: body_blocked,
             });
         }
         Err(Miss::HeaderMismatch {

@@ -138,6 +138,41 @@ impl HttpTransport for FailingCarrier {
     }
 }
 
+/// A carrier that answers only once its gate lets a send through.
+///
+/// Holds a response back so a test can drop the transport while a send is
+/// still pending, then let the send resolve; one `notify_one` per send it
+/// should answer.
+#[derive(Debug)]
+struct GatedCarrier {
+    /// Opened by the test, one permit per send it lets through.
+    gate: Arc<tokio::sync::Notify>,
+}
+
+impl HttpTransport for GatedCarrier {
+    fn send(
+        &self,
+        _request: TransportRequest,
+    ) -> BoxSendFuture<Result<TransportResponse, ApiError>> {
+        let gate = Arc::clone(&self.gate);
+        Box::pin(async move {
+            gate.notified().await;
+            let body: BodyStream = Box::pin(futures::stream::iter(vec![Ok::<Chunk, ApiError>(
+                b"data: [DONE]\n\n".to_vec(),
+            )]));
+            Ok(TransportResponse {
+                status: 200,
+                headers: vec![Header::new("content-type", "text/event-stream")],
+                body,
+            })
+        })
+    }
+
+    fn name(&self) -> &'static str {
+        "gated"
+    }
+}
+
 /// A three-chunk SSE answer, as a streaming provider delivers one.
 ///
 /// Carries a generated id in every chunk, so a recording that renames ids is
@@ -649,6 +684,50 @@ async fn test_the_drop_time_write_refuses_a_cassette_that_carries_a_secret() {
     );
 }
 
+#[tokio::test]
+async fn test_a_send_pending_at_the_transport_drop_writes_nothing_until_it_resolves() {
+    let directory = scratch();
+    let path = directory.path().join("openai").join("pending.yaml");
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let carrier: Arc<dyn HttpTransport> = Arc::new(GatedCarrier {
+        gate: Arc::clone(&gate),
+    });
+    let recording = RecordingTransport::to_file(Arc::clone(&carrier), &path);
+
+    gate.notify_one();
+    let mut first = recording
+        .send(chat_request("{}"))
+        .await
+        .expect("the first send answers at once");
+    read_body(&mut first).await;
+    drop(first);
+
+    let mut pending = recording.send(chat_request("{}"));
+    assert!(
+        futures::poll!(&mut pending).is_pending(),
+        "the second send is pending on the gate"
+    );
+    drop(recording);
+    assert!(
+        !path.exists(),
+        "the transport is gone with a send pending: nothing is written, and nothing will be until the send resolves"
+    );
+
+    gate.notify_one();
+    let mut second = pending
+        .await
+        .expect("the pending send resolves after the transport is gone");
+    read_body(&mut second).await;
+    drop(second);
+    let file = loopctl::cassette::CassetteFile::read(&path)
+        .expect("the last body's drop wrote the cassette");
+    assert_eq!(
+        file.interactions.len(),
+        2,
+        "and the final cassette carries both exchanges"
+    );
+}
+
 #[cfg(feature = "testing")]
 #[tokio::test]
 async fn test_from_env_is_off_by_default_and_replay_without_inner() {
@@ -717,28 +796,54 @@ async fn test_from_env_is_off_by_default_and_replay_without_inner() {
 /// Nothing in the gate compiles a README fence, so the example is kept
 /// compiled here and the fence is pinned to this copy by text: the two cannot
 /// drift apart, and a reader who pastes the README gets code that builds.
+/// The replay half runs for real — the committed cassette is on disk and the
+/// transport never reaches a network; the recording half needs a live key and
+/// is compiled, not run.
 #[cfg(feature = "openai")]
-#[test]
-fn the_readme_record_and_replay_example_compiles() {
-    #[allow(unused)]
-    fn readme_example() {
-        // <readme-example>
-        use loopctl::api::ApiClient;
-        use loopctl::cassette::{Cassette, RecordingTransport, ReplayTransport};
-        use loopctl::provider::transport::ReqwestTransport;
-        use loopctl::transport::HttpTransport;
-        use std::sync::Arc;
+#[allow(unused)]
+#[tokio::test]
+async fn the_readme_record_and_replay_example_compiles() {
+    // <readme-example>
+    use futures::StreamExt;
+    use loopctl::api::{ApiClient, StreamRequest};
+    use loopctl::cassette::{Cassette, RecordingTransport, ReplayTransport};
+    use loopctl::provider::OpenAiClient;
+    use loopctl::provider::transport::ReqwestTransport;
+    use loopctl::stream::{DeltaPart, StreamEvent};
+    use loopctl::transport::HttpTransport;
+    use std::sync::Arc;
 
-        let request = loopctl::api::StreamRequest::new(vec![loopctl::message::Message::user(
+    /// One chat completion, as every example below sends it.
+    fn request() -> StreamRequest {
+        StreamRequest::new(vec![loopctl::message::Message::user(
             "Say hello in exactly 3 words.",
-        )]);
+        )])
+    }
 
-        // Replay a committed cassette: no network, dummy credentials, every request matched by bytes.
+    /// The assistant's text from one streamed completion, polled to its end.
+    async fn answer(client: &OpenAiClient, request: &StreamRequest) -> String {
+        let mut text = String::new();
+        let mut stream = client.stream_messages(request);
+        while let Some(event) = stream.next().await {
+            if let StreamEvent::IndexedDelta(delta) = event.expect("every event arrives")
+                && let DeltaPart::Text { text: chunk } = &delta.delta
+            {
+                text.push_str(chunk);
+            }
+        }
+        text
+    }
+
+    /// Replay a committed cassette: no network, dummy credentials, every request
+    /// matched by bytes. The committed cassettes live in the loopctl repository
+    /// under `tests/cassettes/<provider>/`; copy the one you want into your crate
+    /// before running this.
+    async fn replay_committed() -> String {
         let replay = Arc::new(
             ReplayTransport::from_path("tests/cassettes/openai/minimal_text.yaml")
                 .expect("the cassette reads"),
         );
-        let offline = loopctl::provider::OpenAiClient::builder()
+        let offline = OpenAiClient::builder()
             .with_api_key(loopctl::cassette::CASSETTE_KEY)
             .with_base_url("http://cassette.local/v1")
             .with_model("gpt-4.1-mini")
@@ -746,28 +851,43 @@ fn the_readme_record_and_replay_example_compiles() {
             .with_transport(replay)
             .build()
             .expect("the client builds");
-        let _replayed = offline.stream_messages(&request);
+        answer(&offline, &request()).await
+    }
 
-        // Record a live session: the client's own carrier inside (`ReqwestTransport`),
-        // the cassette written once the transport and every body it handed out are dropped.
+    /// Record a live session: the client's own carrier inside (`ReqwestTransport`),
+    /// the cassette written once the transport and every body it handed out are
+    /// dropped — so the stream is read to its end and the client dropped here,
+    /// before anything reads the file.
+    async fn record_live() -> String {
         let inner: Arc<dyn HttpTransport> = Arc::new(ReqwestTransport::new(reqwest::Client::new()));
-        let recording = Arc::new(RecordingTransport::to_file(
-            Arc::clone(&inner),
-            "tests/cassettes/openai/my_scenario.yaml",
-        ));
-        let live = loopctl::provider::OpenAiClient::builder()
-            .with_transport(recording)
+        let path = "tests/cassettes/openai/my_scenario.yaml";
+        let recording = RecordingTransport::to_file(Arc::clone(&inner), path);
+        let recording: Arc<dyn HttpTransport> = Arc::new(recording);
+        let live = OpenAiClient::builder()
+            .with_api_key(std::env::var("OPENAI_API_KEY").expect("OPENAI_API_KEY is set"))
+            .with_transport(Arc::clone(&recording))
             .build()
             .expect("the client builds");
-        let _recorded = live.stream_messages(&request);
-
-        // Or let the environment decide for both: unset is no cassette at all,
-        // `LOOPCTL_CASSETTE=record` records, `LOOPCTL_CASSETTE=replay` replays.
-        let transport = Cassette::from_env("tests/cassettes/openai/my_scenario.yaml", Some(inner))
-            .expect("the cassette reads");
-        let _name = transport.as_ref().map(|carrier| carrier.name());
-        // </readme-example>
+        let text = answer(&live, &request()).await;
+        drop(live);
+        drop(recording);
+        text
     }
+
+    /// Or let the environment decide for both: unset is no cassette at all,
+    /// `LOOPCTL_CASSETTE=record` records, `LOOPCTL_CASSETTE=replay` replays.
+    fn env_chosen(inner: Arc<dyn HttpTransport>) -> Arc<dyn HttpTransport> {
+        Cassette::from_env("tests/cassettes/openai/my_scenario.yaml", Some(inner))
+            .expect("the cassette reads")
+            .expect("LOOPCTL_CASSETTE is set")
+    }
+    // </readme-example>
+
+    let replayed = replay_committed().await;
+    assert!(
+        replayed.contains("Hello"),
+        "the README's replay example streams the recorded answer: {replayed:?}"
+    );
 
     let readme = include_str!("../README.md");
     let section = readme

@@ -178,10 +178,12 @@ impl RecordingTransport {
     /// the wire's contract headers.
     /// A body still unread at that point is recorded as read up to its last
     /// chunk. A write the drop cannot complete — a refusal, a failure, or a
-    /// capture the recorder refused an exchange of — is announced on stderr,
-    /// the one channel a drop has, and the cassette that was already at `path`
-    /// is removed when there is one and it can be; the notice says which, so
-    /// a stale one is never silently replayed as this run's.
+    /// capture the recorder refused or lost an exchange of, a carrier failing
+    /// mid-body included — is announced on stderr, the one channel a drop has,
+    /// and the cassette that was already at `path` is removed when there is
+    /// one and it can be, never one the session published through
+    /// [`recorder`](Self::recorder); the notice says which, so a stale one is
+    /// never silently replayed as this run's.
     /// Nothing is written when nothing was recorded and nothing was refused,
     /// so a session that never reached the provider leaves no empty cassette
     /// — and whatever was at `path` stays.
@@ -388,9 +390,14 @@ impl Flush {
     /// rewrite that follows carries every exchange.
     /// A write that fails removes the cassette that was already at the path:
     /// nobody is told of the failure but stderr, and the one thing worse than
-    /// no cassette is the previous run's served as this one's. A capture the
-    /// recorder refused an exchange of fails the write the same way, so an
-    /// incomplete cassette is never published in place of a complete one.
+    /// no cassette is the previous run's served as this one's. The removal runs
+    /// under the recorder's turn, so a host publishing through the handle
+    /// cannot land between the failure and it, and never when the session has
+    /// published through the handle — what is at the path is then its own. A
+    /// capture the recorder refused or lost an exchange of fails the write the
+    /// same way, so an incomplete cassette is never published in place of a
+    /// complete one, and a capture that lost its only exchange takes this path
+    /// rather than the no-capture one.
     fn write_if_done(&self) {
         let mut state = recover_guard(self.state.lock());
         if state.transport_alive || state.bodies != 0 || state.written {
@@ -403,12 +410,13 @@ impl Flush {
         if self.recorder.is_empty() && self.recorder.refusals() == 0 {
             return;
         }
-        if let Err(error) = self.recorder.write(path) {
+        let (result, earlier) = self.recorder.write_or_retire(path, || retire_earlier(path));
+        if let Err(error) = result {
             announce(format_args!(
                 "cassette: the recording was not written to {}: {}; {}",
                 path.display(),
                 refusal_summary(&error),
-                retire_earlier(path)
+                earlier.unwrap_or(Earlier::Published)
             ));
         }
     }
@@ -418,7 +426,8 @@ impl Flush {
 ///
 /// Spelled into the drop-time notice, so the notice never claims a removal
 /// that did not happen. The outcome is decided by one `remove_file`, whose
-/// three results map onto the three variants.
+/// three results map onto three variants, with the fourth for a path the
+/// session has itself published to, which is never removed.
 #[derive(Debug)]
 enum Earlier {
     /// There was none to remove.
@@ -437,6 +446,12 @@ enum Earlier {
     /// path. The cassette there is stale by this run's account, and still
     /// readable.
     Kept(std::io::Error),
+    /// Nothing was removed: the cassette there is this session's own.
+    ///
+    /// A host published through the handle before the drop-time write, and
+    /// that write then failed. The file at the path is the one the host was
+    /// told was written, not a stale one, so it is left in place.
+    Published,
 }
 
 impl fmt::Display for Earlier {
@@ -450,6 +465,10 @@ impl fmt::Display for Earlier {
             Self::Kept(error) => write!(
                 f,
                 "an earlier cassette there could not be removed ({error}) and may replay as this run's"
+            ),
+            Self::Published => write!(
+                f,
+                "the cassette there is this session's own publication and was left in place"
             ),
         }
     }
@@ -511,7 +530,8 @@ fn refusal_summary(error: &CassetteError) -> String {
 /// on a stream nobody polls.
 /// The recording happens on the reader's own polls; no task is spawned.
 /// An inner carrier that fails mid-body is not a recording of what the
-/// provider returned, so the exchange is dropped and the failure announced.
+/// provider returned, so the exchange is dropped, counted as a refusal so
+/// the capture is not published as the whole, and the failure announced.
 struct TeeBody {
     /// The inner carrier's body, forwarded chunk for chunk.
     ///
@@ -609,6 +629,7 @@ impl Stream for TeeBody {
             }
             Poll::Ready(Some(Err(error))) => {
                 this.recorded = true;
+                this.slot.0.recorder.refuse_exchange();
                 announce(format_args!("{MID_BODY_FAILURE_NOTICE}"));
                 Poll::Ready(Some(Err(error)))
             }

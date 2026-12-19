@@ -653,6 +653,126 @@ async fn test_a_carrier_failure_mid_body_is_not_a_recording() {
 }
 
 #[tokio::test]
+async fn test_a_carrier_failure_mid_body_leaves_the_capture_incomplete_so_nothing_is_published() {
+    // The live reader sees the carrier's error and can stop. A publisher
+    // holding only the recorder — the drop-time write, or a host through the
+    // handle — could not tell that history from a clean one, and would publish
+    // the rest as the whole session, or, with nothing else captured, take the
+    // no-capture branch and leave the earlier cassette to replay as this
+    // run's. The failure is counted like a binary refusal, so a write refuses
+    // the capture and the drop-time write retires the earlier cassette.
+    let directory = scratch();
+    let path = directory.path().join("openai").join("incomplete.yaml");
+    let earlier = Recorder::new("openai");
+    earlier
+        .record(
+            &chat_request("{}"),
+            200,
+            &[Header::new("content-type", "text/event-stream")],
+            b"the earlier run",
+        )
+        .expect("a text exchange records");
+    earlier.write(&path).expect("the earlier cassette writes");
+
+    let recorder = Arc::new(Recorder::new("openai"));
+    {
+        let failing: Arc<dyn HttpTransport> = Arc::new(FailingCarrier {
+            chunks: sse_chunks()[..1].to_vec(),
+        });
+        let recording = RecordingTransport::new(Arc::clone(&failing), Arc::clone(&recorder));
+        let mut response = recording
+            .send(chat_request("{}"))
+            .await
+            .expect("the carrier answers its head");
+        while let Some(_item) = response.body.next().await {}
+        drop(response);
+    }
+    assert_eq!(
+        recorder.refusals(),
+        1,
+        "the lost exchange is counted, so the capture reads as incomplete"
+    );
+    assert!(
+        matches!(
+            recorder.write(&path),
+            Err(loopctl::cassette::CassetteError::IncompleteCapture { refused: 1 })
+        ),
+        "a host publishing through the handle is refused, not handed a cassette missing the exchange"
+    );
+    assert!(
+        path.exists(),
+        "an explicit write never retires: the earlier cassette is the host's to deal with"
+    );
+
+    let recording = RecordingTransport::to_file(
+        Arc::new(FailingCarrier {
+            chunks: sse_chunks()[..1].to_vec(),
+        }),
+        &path,
+    );
+    let mut response = recording
+        .send(chat_request("{}"))
+        .await
+        .expect("the carrier answers its head");
+    while let Some(_item) = response.body.next().await {}
+    drop(response);
+    drop(recording);
+    assert!(
+        !path.exists(),
+        "with nothing else captured the drop-time write still takes the publishing path: the capture is refused and the earlier cassette retired, not left to replay as this run's"
+    );
+}
+
+#[tokio::test]
+async fn test_a_failed_drop_time_write_never_retires_the_cassette_the_host_published() {
+    // The handle is public: a host may publish through it while the session
+    // records, and that write succeeded. When the drop-time write then fails —
+    // here on a secret a later exchange carried — the file at the path is the
+    // host's own publication, not a stale one, and is left in place. The
+    // retirement runs under the recorder's turn as well, so a host write can
+    // never land between a failed drop-time write and its removal.
+    let directory = scratch();
+    let path = directory.path().join("openai").join("ours.yaml");
+    let inner: Arc<dyn HttpTransport> = ScriptedTransport::shared(vec![
+        Scripted::status(
+            200,
+            vec![Header::new("content-type", "text/event-stream")],
+            "clean",
+        ),
+        Scripted::status(
+            200,
+            vec![Header::new("content-type", "text/event-stream")],
+            "the server echoed: Authorization: Bearer sk-abcdefghijklmnopqrstuvwxyz0123",
+        ),
+    ]);
+    let recording = RecordingTransport::to_file(Arc::clone(&inner), &path);
+    let mut first = recording
+        .send(chat_request("{}"))
+        .await
+        .expect("the inner carrier answers");
+    read_body(&mut first).await;
+    drop(first);
+    recording
+        .recorder()
+        .write(&path)
+        .expect("the host publishes the clean exchange through the handle");
+    let published = std::fs::read_to_string(&path).expect("the host's cassette reads");
+
+    let mut second = recording
+        .send(chat_request("{}"))
+        .await
+        .expect("the inner carrier answers again");
+    read_body(&mut second).await;
+    drop(second);
+    drop(recording);
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("the host's cassette still reads"),
+        published,
+        "a failed drop-time write retires only what the session did not publish itself"
+    );
+}
+
+#[tokio::test]
 async fn test_the_drop_time_write_refuses_a_cassette_that_carries_a_secret() {
     let directory = scratch();
     let path = directory.path().join("openai").join("leak.yaml");

@@ -289,15 +289,17 @@ pub enum CassetteError {
     /// Replay refuses a cassette that carries one the same way, through
     /// [`Miss::BinaryBody`](crate::cassette::Miss::BinaryBody).
     BinaryBody,
-    /// Exchanges were refused during the capture, so a cassette of the rest
-    /// would be missing them.
+    /// Exchanges were refused or lost during the capture, so a cassette of
+    /// the rest would be missing them.
     ///
     /// A recording transport refuses a binary body by name and lets the live
     /// exchange go on, so the session succeeds while the capture grows a
-    /// hole. The recorder counts the refusals, and a write refuses to publish
-    /// what is left as though it were the whole session.
+    /// hole; a carrier that fails mid-body loses its exchange the same way,
+    /// the live reader getting the error. The recorder counts both, and a
+    /// write refuses to publish what is left as though it were the whole
+    /// session.
     IncompleteCapture {
-        /// The exchanges the recorder refused during this capture.
+        /// The exchanges the recorder refused or lost during this capture.
         ///
         /// Counted as they were refused, before any scrub. A host comparing
         /// it with its own exchange count knows exactly how short the cassette

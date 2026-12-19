@@ -413,18 +413,22 @@ pub fn scan_for_secrets(text: &str) -> Vec<String> {
     ] {
         let mut from = 0;
         while let Some(found) = text.get(from..).and_then(|rest| rest.find(needle)) {
-            let start = from.saturating_add(found).saturating_add(needle.len());
+            let needle_start = from.saturating_add(found);
+            let start = needle_start.saturating_add(needle.len());
+            let mid_token = text
+                .as_bytes()
+                .get(needle_start.wrapping_sub(1))
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-');
+            if mid_token {
+                from = start;
+                continue;
+            }
             let run: String = text.get(start..).map_or_else(Default::default, |rest| {
                 rest.chars()
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
                     .collect()
             });
-            let needle_start = from.saturating_add(found);
-            let mid_token = text
-                .as_bytes()
-                .get(needle_start.wrapping_sub(1))
-                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-');
-            if run.len() >= 16 && !mid_token {
+            if run.len() >= 16 {
                 violations.push(format!("{what} present ({needle}{run})"));
                 break;
             }

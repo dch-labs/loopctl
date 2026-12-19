@@ -177,16 +177,18 @@ impl RecordingTransport {
     /// directory the file sits in — so a recording and its replay agree on
     /// the wire's contract headers.
     /// A body still unread at that point is recorded as read up to its last
-    /// chunk; a refused or failed write is announced on stderr, the one
-    /// channel a drop has, and removes the cassette that was already at
-    /// `path`, so a stale one is never replayed as this run's.
-    /// Nothing is written when nothing was recorded, so a session that never
-    /// reached the provider leaves no empty cassette — and whatever was at
-    /// `path` stays.
-    /// Publication is reported to nobody: a host that must know the cassette
-    /// at `path` is this session's, because it replays it next, uses
-    /// [`new`](Self::new) and [`Recorder::write`], which returns the refusal
-    /// or the failure.
+    /// chunk. A write the drop cannot complete — a refusal, a failure, or a
+    /// capture the recorder refused an exchange of — is announced on stderr,
+    /// the one channel a drop has, and the cassette that was already at `path`
+    /// is removed when there is one and it can be; the notice says which, so
+    /// a stale one is never silently replayed as this run's.
+    /// Nothing is written when nothing was recorded and nothing was refused,
+    /// so a session that never reached the provider leaves no empty cassette
+    /// — and whatever was at `path` stays.
+    /// Publication is reported to nobody but stderr: a host that must know
+    /// the cassette at `path` is this session's, because it replays it next,
+    /// uses [`new`](Self::new) and [`Recorder::write`], which returns the
+    /// refusal or the failure.
     ///
     /// One recording session owns a path at a time. A session that still
     /// holds a send or a body publishes when the last of them is gone, so a
@@ -228,10 +230,9 @@ impl HttpTransport for RecordingTransport {
     ) -> BoxSendFuture<Result<TransportResponse, ApiError>> {
         let head = kept_head(&request);
         let request_body = request.body.clone();
-        let flush = Arc::clone(&self.flush);
+        let slot = self.flush.body_opened();
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
-            let slot = flush.body_opened();
             let TransportResponse {
                 status,
                 headers,
@@ -387,7 +388,9 @@ impl Flush {
     /// rewrite that follows carries every exchange.
     /// A write that fails removes the cassette that was already at the path:
     /// nobody is told of the failure but stderr, and the one thing worse than
-    /// no cassette is the previous run's served as this one's.
+    /// no cassette is the previous run's served as this one's. A capture the
+    /// recorder refused an exchange of fails the write the same way, so an
+    /// incomplete cassette is never published in place of a complete one.
     fn write_if_done(&self) {
         let mut state = recover_guard(self.state.lock());
         if state.transport_alive || state.bodies != 0 || state.written {
@@ -397,18 +400,90 @@ impl Flush {
         let Some(path) = &self.path else {
             return;
         };
-        if self.recorder.is_empty() {
+        if self.recorder.is_empty() && self.recorder.refusals() == 0 {
             return;
         }
         if let Err(error) = self.recorder.write(path) {
-            let _unused = std::fs::remove_file(path);
-            eprintln!(
-                "cassette: the recording was not written to {}: {}; an earlier cassette there, if any, was removed so it is not replayed as this run's",
+            announce(format_args!(
+                "cassette: the recording was not written to {}: {}; {}",
                 path.display(),
-                refusal_summary(&error)
-            );
+                refusal_summary(&error),
+                retire_earlier(path)
+            ));
         }
     }
+}
+
+/// What became of the cassette a failed publication found at the path.
+///
+/// Spelled into the drop-time notice, so the notice never claims a removal
+/// that did not happen. The outcome is decided by one `remove_file`, whose
+/// three results map onto the three variants.
+#[derive(Debug)]
+enum Earlier {
+    /// There was none to remove.
+    ///
+    /// Nothing was at the path, so nothing can replay as this run's. The
+    /// notice says there was nothing rather than staying silent about it.
+    Absent,
+    /// It was removed, so it cannot replay as this run's.
+    ///
+    /// The outcome the notice promises when it can. It is the common case:
+    /// a re-recording over an earlier cassette of the same path.
+    Removed,
+    /// It is still there: the removal failed, and it may replay as this run's.
+    ///
+    /// The error rides into the notice, so a reader knows not to trust the
+    /// path. The cassette there is stale by this run's account, and still
+    /// readable.
+    Kept(std::io::Error),
+}
+
+impl fmt::Display for Earlier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Absent => write!(f, "no cassette was there"),
+            Self::Removed => write!(
+                f,
+                "an earlier cassette there was removed so it is not replayed as this run's"
+            ),
+            Self::Kept(error) => write!(
+                f,
+                "an earlier cassette there could not be removed ({error}) and may replay as this run's"
+            ),
+        }
+    }
+}
+
+/// Remove the cassette at `path` once this run's publication has failed, so
+/// a stale one is not replayed as this run's — when there is one and it can
+/// be removed, and saying so either way.
+fn retire_earlier(path: &Path) -> Earlier {
+    match std::fs::remove_file(path) {
+        Ok(()) => Earlier::Removed,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Earlier::Absent,
+        Err(error) => Earlier::Kept(error),
+    }
+}
+
+/// Say `message` on stderr, as well as stderr allows.
+///
+/// The one channel a drop has, and not a reliable one: `eprintln!` panics
+/// when the write fails, and a panic inside a drop takes the cleanup down
+/// with it. So the write is attempted and its failure dropped — a diagnostic
+/// that cannot be delivered is lost, never turned into a second failure.
+fn announce(message: fmt::Arguments<'_>) {
+    announce_to(&mut std::io::stderr().lock(), message);
+}
+
+/// [`announce`] against `writer`, for a pin that hands it a refusing one.
+///
+/// Every result is dropped: the message is one line, and a writer that
+/// refuses it is a lost diagnostic, not an error to raise. The flush is
+/// attempted too, for a stderr that buffers.
+fn announce_to(writer: &mut dyn std::io::Write, message: fmt::Arguments<'_>) {
+    let _unused = writer.write_fmt(format_args!("{message}\n"));
+    let _unused = writer.flush();
 }
 
 /// The refusal to announce at drop time, without the credential it refused.
@@ -515,7 +590,9 @@ impl TeeBody {
             &self.response_headers,
             &self.buffer,
         ) {
-            eprintln!("cassette: an exchange was not recorded: {error}");
+            announce(format_args!(
+                "cassette: an exchange was not recorded: {error}"
+            ));
         }
     }
 }
@@ -532,7 +609,7 @@ impl Stream for TeeBody {
             }
             Poll::Ready(Some(Err(error))) => {
                 this.recorded = true;
-                eprintln!("{MID_BODY_FAILURE_NOTICE}");
+                announce(format_args!("{MID_BODY_FAILURE_NOTICE}"));
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Ready(None) => {
@@ -818,5 +895,80 @@ mod tests {
                 "a value the process could not decode is a value, not an absence: it never routes a host to its live carrier"
             );
         }
+    }
+
+    /// A stderr that refuses every write, the way a closed pipe does.
+    struct Refusing;
+
+    impl std::io::Write for Refusing {
+        fn write(&mut self, _bytes: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("stderr is closed"))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("stderr is closed"))
+        }
+    }
+
+    #[test]
+    fn a_diagnostic_never_panics_when_stderr_refuses_it() {
+        announce_to(
+            &mut Refusing,
+            format_args!("cassette: {MID_BODY_FAILURE_NOTICE}"),
+        );
+        let mut heard = Vec::new();
+        announce_to(
+            &mut heard,
+            format_args!(
+                "cassette: {}",
+                refusal_summary(&CassetteError::Secrets(vec![
+                    "OpenAI-style key present (sk-abcdefghijklmnopqrstuvwxyz0123)".to_string(),
+                ]))
+            ),
+        );
+        let heard = String::from_utf8(heard).expect("the notice is text");
+        assert!(
+            heard.ends_with('\n') && heard.contains("1 finding(s)") && !heard.contains("sk-abcdef"),
+            "a stderr that listens hears the notice, redacted, one line: {heard}"
+        );
+    }
+
+    #[test]
+    fn the_earlier_cassette_is_retired_only_when_there_is_one_to_remove() {
+        let directory = tempfile::tempdir().expect("a scratch directory writes");
+        let path = directory.path().join("openai").join("earlier.yaml");
+        std::fs::create_dir_all(path.parent().expect("the path has a directory"))
+            .expect("the provider directory creates");
+        assert!(
+            matches!(retire_earlier(&path), Earlier::Absent),
+            "nothing there: nothing to remove, and the notice says so"
+        );
+        std::fs::write(&path, "earlier").expect("the earlier cassette writes");
+        assert!(
+            matches!(retire_earlier(&path), Earlier::Removed),
+            "a cassette there is removed"
+        );
+        assert!(!path.exists());
+        std::fs::create_dir(&path)
+            .expect("a directory stands in for a cassette that cannot be unlinked");
+        assert!(
+            matches!(retire_earlier(&path), Earlier::Kept(_)),
+            "a removal that fails is reported, not assumed"
+        );
+        assert!(
+            path.is_dir(),
+            "and the thing that could not be removed is still there"
+        );
+        assert!(
+            Earlier::Absent
+                .to_string()
+                .contains("no cassette was there")
+        );
+        assert!(Earlier::Removed.to_string().contains("was removed"));
+        assert!(
+            Earlier::Kept(std::io::Error::other("x"))
+                .to_string()
+                .contains("could not be removed (x) and may replay")
+        );
     }
 }

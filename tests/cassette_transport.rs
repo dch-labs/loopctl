@@ -964,7 +964,7 @@ fn test_writes_through_one_recorder_take_turns_on_the_staging_file() {
             .to_path_buf();
         std::thread::spawn(move || {
             while !stop.load(Ordering::Acquire) {
-                let staged = staged_files_in(&beside, ".turns.yaml.");
+                let staged = staged_files_in(&beside, ".cassette-");
                 if staged > 1 {
                     overlaps.fetch_add(1, Ordering::AcqRel);
                 }
@@ -1002,17 +1002,17 @@ fn test_writes_through_one_recorder_take_turns_on_the_staging_file() {
     assert_eq!(
         staged_files_in(
             path.parent().expect("the cassette has a directory"),
-            ".turns.yaml."
+            ".cassette-"
         ),
         0,
         "no staging file is left behind"
     );
 }
 
-/// How many files in `directory` are staging files whose name starts with
+/// How many entries in `directory` are staging entries whose name starts with
 /// `prefix`.
 ///
-/// Counted by listing, since a staging file's name is nobody's to predict.
+/// Counted by listing, since a staging entry's name is nobody's to predict.
 fn staged_files_in(directory: &std::path::Path, prefix: &str) -> usize {
     std::fs::read_dir(directory)
         .map(|entries| {
@@ -1020,8 +1020,7 @@ fn staged_files_in(directory: &std::path::Path, prefix: &str) -> usize {
                 .filter_map(Result::ok)
                 .filter(|entry| {
                     let name = entry.file_name();
-                    let name = name.to_string_lossy();
-                    name.starts_with(prefix) && name.ends_with(".tmp")
+                    name.to_string_lossy().starts_with(prefix)
                 })
                 .count()
         })
@@ -1070,12 +1069,12 @@ fn test_the_staging_file_never_touches_a_file_it_did_not_create() {
                 let name = entry.file_name();
                 name.to_string_lossy().into_owned()
             })
-            .filter(|name| name.ends_with(".tmp"))
+            .filter(|name| name.ends_with(".tmp") || name.starts_with(".cassette-"))
             .collect();
     assert_eq!(
         leftovers,
         vec![".bystander.yaml.tmp".to_string()],
-        "the only `.tmp` beside the cassette is the bystander itself: nothing of the write's is left"
+        "the only staging-looking entry beside the cassette is the bystander itself: nothing of the write's is left"
     );
 }
 
@@ -1114,7 +1113,10 @@ fn test_a_cassette_name_that_is_not_unicode_publishes_under_its_own_bytes() {
     let staged = std::fs::read_dir(directory.path().join("openai"))
         .expect("the directory lists")
         .filter_map(Result::ok)
-        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+        .filter(|entry| {
+            let name = entry.file_name();
+            name.to_string_lossy().starts_with(".cassette-")
+        })
         .count();
     assert_eq!(staged, 0, "and nothing is left staged beside it");
 }
@@ -1329,6 +1331,118 @@ async fn test_a_session_that_records_nothing_leaves_the_earlier_cassette_as_it_w
         std::fs::read_to_string(&path).expect("the earlier cassette still reads"),
         before,
         "a session that never reached the provider neither writes nor removes"
+    );
+}
+
+#[tokio::test]
+async fn test_a_send_issued_but_never_polled_holds_the_write_until_it_is_dropped() {
+    // A send counts from the moment it is issued, not from its first poll: a
+    // host that drops the transport while a send it issued sits unpolled — a
+    // stream nothing has started reading — must not see the cassette
+    // published without that exchange and then rewritten under it. The slot
+    // is reserved before the future is handed back, and released when the
+    // future is dropped, polled or not.
+    let directory = scratch();
+    let path = directory.path().join("openai").join("unpolled.yaml");
+    let recording = RecordingTransport::to_file(sse_carrier(sse_chunks()), &path);
+    let mut first = recording
+        .send(chat_request("{}"))
+        .await
+        .expect("the first send answers");
+    read_body(&mut first).await;
+    drop(first);
+    let never_polled = recording.send(chat_request("{}"));
+    drop(recording);
+    assert!(
+        !path.exists(),
+        "the write waits for the issued send, polled or not"
+    );
+    drop(never_polled);
+    let file = loopctl::cassette::CassetteFile::read(&path)
+        .expect("the unpolled send's drop released the write");
+    assert_eq!(
+        file.interactions.len(),
+        1,
+        "and the completed exchange is in the cassette"
+    );
+}
+
+#[tokio::test]
+async fn test_a_cassette_missing_a_refused_exchange_is_not_published() {
+    // A binary response body is refused by name and the live exchange goes
+    // on, so the session succeeds while the capture grows a hole. A write of
+    // that capture refuses too: an explicit write returns the refusal, so the
+    // host learns the cassette would be incomplete, and nothing is published.
+    let directory = scratch();
+    let path = directory.path().join("openai").join("hole.yaml");
+    let inner: Arc<dyn HttpTransport> = ScriptedTransport::shared(vec![
+        Scripted::status(
+            200,
+            vec![Header::new("content-type", "text/event-stream")],
+            "text",
+        ),
+        Scripted {
+            status: 200,
+            headers: vec![Header::new("content-type", "application/octet-stream")],
+            body: Body::Chunks(vec![vec![0xFF, 0x00, 0xFE]]),
+        },
+    ]);
+    let recorder = Arc::new(Recorder::new("openai"));
+    let recording = RecordingTransport::new(inner, Arc::clone(&recorder));
+    for _ in 0..2 {
+        let mut response = recording
+            .send(chat_request("{}"))
+            .await
+            .expect("the live exchange succeeds, whatever the capture thinks of its body");
+        read_body(&mut response).await;
+    }
+    assert_eq!(
+        recorder.refusals(),
+        1,
+        "the refusal is counted, though the live session never saw it"
+    );
+    match recorder.write(&path) {
+        Err(loopctl::cassette::CassetteError::IncompleteCapture { refused: 1 }) => {}
+        other => panic!("a capture with a hole is refused by count: {other:?}"),
+    }
+    assert!(!path.exists(), "and nothing is published");
+}
+
+#[tokio::test]
+async fn test_a_session_whose_every_exchange_was_refused_retires_the_earlier_cassette() {
+    // With every exchange refused the recorder is empty, and an empty
+    // recorder used to publish nothing and leave the path alone — so the
+    // earlier cassette replayed as this run's. A session that reached the
+    // provider and captured nothing usable retires it like any failed
+    // publication.
+    let directory = scratch();
+    let path = directory.path().join("openai").join("all_refused.yaml");
+    let earlier = Recorder::new("openai");
+    earlier
+        .record(
+            &chat_request("{}"),
+            200,
+            &[Header::new("content-type", "text/event-stream")],
+            b"the earlier run",
+        )
+        .expect("a text exchange records");
+    earlier.write(&path).expect("the earlier cassette writes");
+    let inner: Arc<dyn HttpTransport> = ScriptedTransport::shared(vec![Scripted {
+        status: 200,
+        headers: vec![Header::new("content-type", "application/octet-stream")],
+        body: Body::Chunks(vec![vec![0xFF]]),
+    }]);
+    let recording = RecordingTransport::to_file(inner, &path);
+    let mut response = recording
+        .send(chat_request("{}"))
+        .await
+        .expect("the live exchange succeeds");
+    read_body(&mut response).await;
+    drop(response);
+    drop(recording);
+    assert!(
+        !path.exists(),
+        "the earlier cassette is not left to replay as a run that captured nothing usable"
     );
 }
 

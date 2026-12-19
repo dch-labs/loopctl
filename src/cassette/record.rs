@@ -10,12 +10,11 @@
 //! whose text carries a secret and otherwise writes atomically, so a failed
 //! or refused write leaves no half file behind.
 
-use std::ffi::OsString;
 use std::fs::OpenOptions;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::error::recover_guard;
 use crate::transport::{Header, TransportRequest};
@@ -62,6 +61,16 @@ pub struct Recorder {
     /// snapshot is taken under the lock too, and the recorder only grows, so
     /// the last writer to take it publishes the fullest cassette.
     publishing: Mutex<()>,
+
+    /// The exchanges refused so far, for the write to refuse an incomplete
+    /// capture.
+    ///
+    /// Counted as [`record_exchange`](Self::record_exchange) refuses them, a
+    /// binary body each; the live exchange those belong to goes on, so only
+    /// this count says the capture grew a hole. Read by
+    /// [`refusals`](Self::refusals) and by [`write`](Self::write), which
+    /// refuses to publish the rest as the whole session.
+    refused: AtomicUsize,
 }
 
 impl Recorder {
@@ -76,6 +85,7 @@ impl Recorder {
             provider: provider.into(),
             interactions: Mutex::new(Vec::new()),
             publishing: Mutex::new(()),
+            refused: AtomicUsize::new(0),
         }
     }
 
@@ -130,7 +140,10 @@ impl Recorder {
     /// # Errors
     ///
     /// [`CassetteError::BinaryBody`] when either body is not UTF-8 text;
-    /// nothing is recorded for the exchange in that case.
+    /// nothing is recorded for the exchange in that case, and the refusal is
+    /// counted — a later [`write`](Self::write) refuses the capture as
+    /// incomplete rather than publish a cassette the exchange is missing
+    /// from.
     pub(crate) fn record_exchange(
         &self,
         mut when: WhenSpec,
@@ -139,19 +152,36 @@ impl Recorder {
         response_headers: &[Pair],
         body: &[u8],
     ) -> Result<(), CassetteError> {
-        when.body = Some(request_text(request_body)?);
-        let response_body = text_or_binary(body)?;
+        let (request, response) = match (request_text(request_body), text_or_binary(body)) {
+            (Ok(request), Ok(response)) => (request, response),
+            (Err(error), _) | (_, Err(error)) => {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                return Err(error);
+            }
+        };
+        when.body = Some(request);
         let interaction = Interaction {
             when,
             then: ThenSpec {
                 status: Some(status),
                 header: (!response_headers.is_empty()).then_some(response_headers.to_vec()),
-                body: response_body,
+                body: response,
                 body_base64: None,
             },
         };
         recover_guard(self.interactions.lock()).push(interaction);
         Ok(())
+    }
+
+    /// The exchanges the recorder has refused so far.
+    ///
+    /// A binary body each, refused by name while the live exchange went on.
+    /// A host that wants to know whether its capture is whole compares this
+    /// with zero before trusting the cassette; a nonzero count makes
+    /// [`write`](Self::write) refuse.
+    #[must_use]
+    pub fn refusals(&self) -> usize {
+        self.refused.load(Ordering::Relaxed)
     }
 
     /// Whether nothing has been recorded.
@@ -198,15 +228,22 @@ impl Recorder {
     /// transport's drop-time write to the same path never share the staging
     /// file nor publish out of order: whichever takes the lock last carries
     /// every exchange recorded before it.
+    /// A capture the recorder refused an exchange of is not published at all:
+    /// the cassette would be missing it, and a reader could not tell.
     ///
     /// # Errors
     ///
-    /// [`CassetteError::Secrets`] when the scrubbed text still carries a
-    /// secret; [`CassetteError::Parse`] when it does not serialize;
-    /// [`CassetteError::Io`] when the directory, the temporary file, or the
-    /// rename fails.
+    /// [`CassetteError::IncompleteCapture`] when the recorder refused an
+    /// exchange, whatever else was recorded; [`CassetteError::Secrets`] when
+    /// the scrubbed text still carries a secret; [`CassetteError::Parse`]
+    /// when it does not serialize; [`CassetteError::Io`] when the directory,
+    /// the temporary file, or the rename fails.
     pub fn write(&self, path: impl AsRef<Path>) -> Result<(), CassetteError> {
         let _turn = recover_guard(self.publishing.lock());
+        let refused = self.refused.load(Ordering::Relaxed);
+        if refused != 0 {
+            return Err(CassetteError::IncompleteCapture { refused });
+        }
         let path = path.as_ref();
         let yaml = self.finish().to_yaml()?;
         let violations = scan_for_secrets(&yaml);
@@ -223,49 +260,71 @@ impl Recorder {
 /// The file [`Recorder::write`] stages a cassette in, created for one
 /// publication and never shared.
 ///
-/// A hidden sibling of the target, named for the target's own file name —
-/// taken as `OsStr`, never lossily, so two cassette names that differ only in
-/// bytes no `str` spells never collapse onto one staging name — and made
-/// unique with the process id and a counter, then created exclusively. So a
-/// write never touches a file it did not create, whatever sits at a name a
-/// deterministic scheme would have picked, and two writers never share one.
-/// Dropping it before the rename removes it, so a failed write leaves no
-/// staging file behind; the rename that publishes it stays on one filesystem,
-/// so a reader never sees a partial cassette.
+/// A hidden directory beside the target under a short name of its own — the
+/// process id and a counter, never the target's name, so no length limit on
+/// the target can make the staging name too long — created exclusively, with
+/// the staged file inside it and the handle to that file kept. Reservation,
+/// write, rename, and cleanup all act on entries only this writer can reach:
+/// the bytes go through the handle that reserved the file, the rename moves
+/// the file out of a directory nobody else names, and the cleanup removes the
+/// directory and nothing else, disarmed once the rename has taken the file.
+/// So a write never touches a file it did not create, two writers never share
+/// a staging entry, and a failed write leaves nothing behind. The rename that
+/// publishes it stays on one filesystem, so a reader never sees a partial
+/// cassette.
 #[derive(Debug)]
 struct StagingFile {
-    /// Where the staged bytes are, until the rename takes them.
+    /// The staging directory, ours alone until the cleanup.
     ///
-    /// A hidden sibling of the target, named by [`create`](Self::create). It
-    /// is removed by `drop` unless the rename took it first.
+    /// Created exclusively beside the target by [`create`](Self::create). It
+    /// is removed by `drop` with whatever is inside it, unless the rename took
+    /// the file and [`persist`](Self::persist) removed the empty directory.
+    directory: PathBuf,
+
+    /// The staged file's path, inside the staging directory, until the rename
+    /// takes it.
+    ///
+    /// A name nobody else spells, in a directory nobody else names. The
+    /// rename that publishes it takes it from here.
     path: PathBuf,
+
+    /// The handle the exclusive create returned, kept through the write.
+    ///
+    /// Owned from reservation to publication. What is written is the file
+    /// that was reserved, and nothing that arrived at its path since.
+    handle: std::fs::File,
+
+    /// Whether the rename has published the file, which disarms the cleanup.
+    ///
+    /// Set by [`persist`](Self::persist) once the rename succeeds. After
+    /// that there is nothing of this writer's left to remove.
+    published: bool,
 }
 
 impl StagingFile {
-    /// Create the staging file beside `target`, exclusively.
+    /// Create the staging file beside `target`, in a directory of its own.
     ///
-    /// The name carries the process id and a counter, so no two writers share
-    /// one, and the file is opened with `create_new`, so an existing file is
-    /// never opened: a name already taken is skipped, never truncated.
+    /// The directory's name carries the process id and a counter, and it is
+    /// created exclusively, so no two writers share one and an existing
+    /// entry is never opened: a name already taken is skipped, never reused.
+    /// The file inside is created exclusively in turn.
     ///
     /// # Errors
     ///
-    /// [`CassetteError::Io`] when the file cannot be created, or when every
-    /// staging name tried is already taken.
+    /// [`CassetteError::Io`] when the directory or the file cannot be created,
+    /// or when every staging name tried is already taken.
     fn create(target: &Path) -> Result<Self, CassetteError> {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
-        let directory = target
+        let beside = target
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         for _ in 0..64 {
             let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-            let mut name = OsString::from(".");
-            name.push(target.file_name().unwrap_or_default());
-            name.push(format!(".{}.{serial}.tmp", std::process::id()));
-            let path = directory.join(name);
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => return Ok(Self { path }),
+            let directory =
+                beside.join(format!(".cassette-{}.{serial}.staging", std::process::id()));
+            match std::fs::create_dir(&directory) {
+                Ok(()) => return Self::inside(directory),
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error.into()),
             }
@@ -275,29 +334,61 @@ impl StagingFile {
         )))
     }
 
-    /// Write `bytes` to the staging file and rename it over `target`.
+    /// The staged file, created exclusively inside `directory`.
+    ///
+    /// Named `staged`, which only this writer reaches: the directory around
+    /// it is this writer's alone.
+    ///
+    /// # Errors
+    ///
+    /// [`CassetteError::Io`] when the file cannot be created; the directory is
+    /// removed again.
+    fn inside(directory: PathBuf) -> Result<Self, CassetteError> {
+        let path = directory.join("staged");
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(handle) => Ok(Self {
+                directory,
+                path,
+                handle,
+                published: false,
+            }),
+            Err(error) => {
+                let _unused = std::fs::remove_dir(&directory);
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Write `bytes` through the reserved handle and rename the file over
+    /// `target`.
     ///
     /// The rename is the publication: a reader of `target` sees either the
-    /// previous file or the whole of the new one, never a part.
+    /// previous file or the whole of the new one, never a part. The directory
+    /// the file left is empty and ours, and goes with it.
     ///
     /// # Errors
     ///
     /// [`CassetteError::Io`] when the write or the rename fails; the staging
-    /// file is removed again, and `target` is as it was.
-    fn persist(self, target: &Path, bytes: &[u8]) -> Result<(), CassetteError> {
-        std::fs::write(&self.path, bytes)?;
+    /// directory is removed again, and `target` is as it was.
+    fn persist(mut self, target: &Path, bytes: &[u8]) -> Result<(), CassetteError> {
+        self.handle.write_all(bytes)?;
         std::fs::rename(&self.path, target)?;
+        self.published = true;
+        let _unused = std::fs::remove_dir(&self.directory);
         Ok(())
     }
 }
 
 impl Drop for StagingFile {
-    /// Remove the staging file, unless the rename has already taken it.
+    /// Remove the staging directory, unless the rename has already taken the
+    /// file.
     ///
-    /// A failed write leaves nothing behind. A successful one has nothing
-    /// left to remove.
+    /// Only an unpublished directory is this writer's to remove. A published
+    /// file has left it, and whatever is there since is not ours.
     fn drop(&mut self) {
-        let _unused = std::fs::remove_file(&self.path);
+        if !self.published {
+            let _unused = std::fs::remove_dir_all(&self.directory);
+        }
     }
 }
 
@@ -338,4 +429,37 @@ fn text_or_binary(bytes: &[u8]) -> Result<Option<String>, CassetteError> {
     std::str::from_utf8(bytes)
         .map(|text| Some(text.to_string()))
         .map_err(|_| CassetteError::BinaryBody)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_staging_file_removes_only_what_it_did_not_publish() {
+        let directory = tempfile::tempdir().expect("a scratch directory writes");
+        let target = directory.path().join("cassette.yaml");
+        let unpublished = StagingFile::create(&target).expect("a staging file creates");
+        let staging_directory = unpublished.directory.clone();
+        assert!(
+            staging_directory.is_dir(),
+            "the staged file lives in a directory of its own"
+        );
+        drop(unpublished);
+        assert!(
+            !staging_directory.exists(),
+            "dropped unpublished, the whole staging directory goes"
+        );
+
+        let mut published = StagingFile::create(&target).expect("a staging file creates");
+        published.published = true;
+        let arrived = published.directory.join("someone-else's");
+        std::fs::write(&arrived, "not ours").expect("a file arrives in the staging directory");
+        drop(published);
+        assert_eq!(
+            std::fs::read_to_string(&arrived).expect("it reads"),
+            "not ours",
+            "once published the cleanup is disarmed: whatever is in the staging directory is not ours to remove"
+        );
+    }
 }

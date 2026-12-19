@@ -283,6 +283,21 @@ fn test_find_matches_body_bytes_and_query_order_insensitively() {
         Err(Miss::NoRoute),
         "a recorded query pair the request spells differently is no route"
     );
+
+    let with_extra = post(
+        "https://x/v1/messages?key=cassette-key&alt=sse&extra=1",
+        &[
+            ("content-type", "application/json"),
+            ("x-api-key", "k"),
+            ("anthropic-version", "v"),
+        ],
+        r#"{"model":"m","messages":[]}"#,
+    );
+    let found = index.find(&with_extra);
+    assert!(
+        found.is_ok(),
+        "a query pair the request adds beyond the recording is not a drift: a new option alone does not miss, so a pin that cares about it asserts on the request itself: {found:?}"
+    );
 }
 
 #[test]

@@ -148,6 +148,10 @@ impl fmt::Display for CassetteError {
                 f,
                 "a binary body has no text form in this format version; the recording is refused rather than dropped"
             ),
+            Self::IncompleteCapture { refused } => write!(
+                f,
+                "cassette capture is incomplete: {refused} exchange(s) were refused by the recorder, so the rest is not the session"
+            ),
             Self::RecordingWithoutTransport => write!(
                 f,
                 "cassette record mode needs an inner transport to forward through; nothing was recorded"
@@ -164,6 +168,7 @@ impl std::error::Error for CassetteError {
             Self::Secrets(_)
             | Self::Version { .. }
             | Self::BinaryBody
+            | Self::IncompleteCapture { .. }
             | Self::RecordingWithoutTransport => None,
         }
     }

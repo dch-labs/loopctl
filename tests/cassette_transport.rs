@@ -879,26 +879,24 @@ async fn test_the_authoritys_userinfo_never_reaches_a_cassette_or_a_miss() {
     // A URL parser skips every slash between the scheme and the authority, so
     // `https:////user:pw@host/v1` is a request to `host` carrying the userinfo
     // `user:pw`, routed on `/v1`. Read any other way, the userinfo lands in
-    // the recorded path and in a miss message.
+    // the recorded path and in a miss message — and the slashed spelling has
+    // to route on the same path as the canonical one, or a cassette recorded
+    // from either misses the other.
     let directory = scratch();
     let path = directory.path().join("openai").join("userinfo.yaml");
-    let url = "https:////user:opaque-value@api.openai.com/v1/chat/completions?alt=sse&key=AIzaRealKey0123456789";
-    let recorder = Recorder::new("openai");
-    recorder
-        .record(
-            &post(
-                url,
-                &[
-                    ("authorization", "Bearer anything"),
-                    ("content-type", "application/json"),
-                ],
-                "{}",
-            ),
-            200,
-            &[Header::new("content-type", "text/event-stream")],
-            b"ok",
-        )
-        .expect("a text exchange records");
+    let slashed = "https:////user:opaque-value@api.openai.com/v1/chat/completions?alt=sse&key=AIzaRealKey0123456789";
+    let canonical = "https://replay.invalid/v1/chat/completions?alt=sse&key=cassette-key";
+    let headers = [
+        ("authorization", "Bearer anything"),
+        ("content-type", "application/json"),
+    ];
+    let recorder = Arc::new(Recorder::new("openai"));
+    let recording = RecordingTransport::new(sse_carrier(sse_chunks()), Arc::clone(&recorder));
+    let mut recorded = recording
+        .send(post(slashed, &headers, "{}"))
+        .await
+        .expect("the inner carrier answers");
+    read_body(&mut recorded).await;
     recorder.write(&path).expect("a clean cassette writes");
     let file = std::fs::read_to_string(&path).expect("the cassette reads");
     assert!(
@@ -907,16 +905,20 @@ async fn test_the_authoritys_userinfo_never_reaches_a_cassette_or_a_miss() {
     );
 
     let replay = ReplayTransport::from_path(&path).expect("the cassette reads back");
+    let mut served = replay
+        .send(post(canonical, &headers, "{}"))
+        .await
+        .expect("the canonical spelling routes on the same path as the slashed one");
+    let served_body =
+        String::from_utf8(read_body(&mut served).await).expect("the recorded SSE is text");
+    assert!(
+        served_body.contains("\"content\":\"Hello\"") && served_body.ends_with("data: [DONE]\n\n"),
+        "and is served the recording's body: {served_body}"
+    );
+
     let miss = expect_miss(
         replay
-            .send(post(
-                &format!("{url}&extra=1"),
-                &[
-                    ("authorization", "Bearer anything"),
-                    ("content-type", "application/json"),
-                ],
-                "{}",
-            ))
+            .send(post(&format!("{slashed}&extra=1"), &headers, "{}"))
             .await,
         "an unrecorded query pair is no route",
     );
@@ -1033,6 +1035,50 @@ async fn test_from_env_is_off_by_default_and_replay_without_inner() {
     .expect("record wraps the inner transport")
     .expect("and yields one");
     assert_eq!(transport.name(), "cassette-record");
+}
+
+#[cfg(all(feature = "testing", unix))]
+#[tokio::test]
+async fn test_from_env_with_an_undecodable_switch_value_replays_like_a_typo() {
+    // A process can hold a variable as bytes no `str` spells. Read as
+    // "unset", such a value would hand a replay-intended host its live
+    // carrier; it has to read as a value, and every value but `record`
+    // replays.
+    use std::os::unix::ffi::OsStringExt;
+
+    let directory = scratch();
+    let path = directory.path().join("openai").join("undecodable.yaml");
+    let recorder = Recorder::new("openai");
+    recorder
+        .record(
+            &chat_request("{}"),
+            200,
+            &[Header::new("content-type", "text/event-stream")],
+            b"ok",
+        )
+        .expect("a text exchange records");
+    recorder.write(&path).expect("a clean cassette writes");
+
+    let env = loopctl::testing::EnvGuard::acquire(&["LOOPCTL_CASSETTE"]);
+    let bytes = std::ffi::OsString::from_vec(vec![b'r', 0xFF, b'e', b'p', b'l', b'a', b'y']);
+    env.set_os("LOOPCTL_CASSETTE", &bytes);
+    let transport = loopctl::cassette::Cassette::from_env(&path, Some(sse_carrier(sse_chunks())))
+        .expect("an undecodable value is not an error")
+        .expect("and is not an absence: the host's own carrier is never installed by bytes it could not decode");
+    assert_eq!(
+        transport.name(),
+        "cassette-replay",
+        "it replays, exactly as a typo does"
+    );
+    let mut response = transport
+        .send(replay_request("{}"))
+        .await
+        .expect("it replays");
+    assert_eq!(
+        read_body(&mut response).await,
+        b"ok",
+        "served from the file the switch named"
+    );
 }
 
 /// The README's "Record and replay" example, as the fence spells it.

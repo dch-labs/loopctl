@@ -3104,6 +3104,30 @@ impl EnvGuard {
         unsafe { std::env::set_var(name, value) }
     }
 
+    /// Set a snapshotted variable to bytes that need not be Unicode, under
+    /// the held lock.
+    ///
+    /// For a variable a process holds as bytes no `str` spells — the pin for
+    /// a reader that must treat an undecodable value as a value and never as
+    /// an absence. Otherwise it mirrors [`set`](Self::set), the snapshot
+    /// assertion included, and the restored value round-trips because the
+    /// snapshot was taken as `OsString`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `name` was not snapshotted — the mutation would not be
+    /// restored on drop.
+    pub fn set_os(&self, name: &'static str, value: &std::ffi::OsStr) {
+        assert!(
+            self.saved
+                .iter()
+                .any(|(snapshotted, _)| *snapshotted == name),
+            "setting {name} without a snapshot: Drop would not restore it"
+        );
+        // SAFETY: the guard holds the crate-wide env lock for this scope.
+        unsafe { std::env::set_var(name, value) }
+    }
+
     /// Remove a snapshotted variable under the held lock.
     ///
     /// Mirrors [`set`](Self::set): the debug assertion rejects names the

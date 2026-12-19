@@ -1029,6 +1029,25 @@ fn test_a_tab_inside_a_sensitive_query_name_does_not_evade_the_scrub() {
         pair("key\ts", "abc"),
         "a name that is no sensitive name once the tab is gone is kept: only the sensitive set is scrubbed"
     );
+    let mut recorded = interaction(
+        "https://x/v1/y",
+        Some(vec![
+            pair("access_\ttoken", "ya29.real-secret-012345"),
+            pair("keep", "1"),
+        ]),
+        None,
+        "{}",
+        200,
+        None,
+        "ok",
+    );
+    scrub(std::slice::from_mut(&mut recorded));
+    let queries = recorded.when.query_param.expect("the query pairs are kept");
+    assert_eq!(
+        queries,
+        vec![pair("access_\ttoken", CASSETTE_KEY), pair("keep", "1")],
+        "the whole-file pass scrubs the same names, so a cassette recorded before the rule is cleaned the same way"
+    );
 }
 
 #[test]

@@ -1566,6 +1566,277 @@ async fn test_a_session_whose_every_exchange_was_refused_retires_the_earlier_cas
     );
 }
 
+#[tokio::test]
+async fn test_a_fragment_never_reaches_the_cassette_or_the_miss_message() {
+    // A fragment is the client's own and never reaches the provider, so it
+    // is neither in a recorded path nor in a miss message — a fragment may
+    // hold what a host would rather not commit, and it was never sent.
+    let directory = scratch();
+    let path = directory.path().join("openai").join("fragment.yaml");
+    let headers = [
+        ("authorization", "Bearer anything"),
+        ("content-type", "application/json"),
+    ];
+    let recorder = Arc::new(Recorder::new("openai"));
+    let recording = RecordingTransport::new(sse_carrier(sse_chunks()), Arc::clone(&recorder));
+    let mut recorded = recording
+        .send(post(
+            "https://api.openai.com/v1/chat/completions?alt=sse&key=AIzaRealKey0123456789#private-fragment",
+            &headers,
+            "{}",
+        ))
+        .await
+        .expect("the inner carrier answers");
+    read_body(&mut recorded).await;
+    recorder.write(&path).expect("a clean cassette writes");
+    let file = std::fs::read_to_string(&path).expect("the cassette reads");
+    assert!(
+        file.contains("path: /v1/chat/completions") && !file.contains("private-fragment"),
+        "the recorded path is the path alone: {file}"
+    );
+
+    let replay = ReplayTransport::from_path(&path).expect("the cassette reads back");
+    let miss = expect_miss(
+        replay
+            .send(post(
+                "https://replay.invalid/v1/chat/completions?alt=sse&key=other#private-fragment",
+                &headers,
+                "{}",
+            ))
+            .await,
+        "another key is no route",
+    );
+    let text = miss.to_string();
+    assert!(
+        text.contains("POST /v1/chat/completions?") && !text.contains("private-fragment"),
+        "and the miss message names the path, never the fragment: {text}"
+    );
+}
+
+/// A carrier that fails a send outright, before any response head exists —
+/// the shape of a connection that never answered.
+#[derive(Debug)]
+struct RefusingCarrier;
+
+impl HttpTransport for RefusingCarrier {
+    fn send(
+        &self,
+        _request: TransportRequest,
+    ) -> BoxSendFuture<Result<TransportResponse, ApiError>> {
+        Box::pin(async { Err(ApiError::http("the carrier failed before the headers")) })
+    }
+
+    fn name(&self) -> &'static str {
+        "refusing"
+    }
+}
+
+#[tokio::test]
+async fn test_a_carrier_failure_before_the_headers_leaves_the_capture_incomplete() {
+    // The reader sees a carrier's error returned before the headers and moves
+    // on; the publisher could not tell that history from a clean one. The
+    // error does not establish that the provider never saw the request — a
+    // timed-out send returns the same way — so the exchange counts as lost,
+    // the capture as incomplete, and nothing is published as the whole.
+    let directory = scratch();
+    let path = directory.path().join("openai").join("no_head.yaml");
+    let recorder = Arc::new(Recorder::new("openai"));
+    let recording = RecordingTransport::new(Arc::new(RefusingCarrier), Arc::clone(&recorder));
+    let error = match recording.send(chat_request("{}")).await {
+        Err(error) => error,
+        Ok(_) => panic!("the carrier fails before the headers, so no response comes"),
+    };
+    assert!(
+        error.to_string().contains("before the headers"),
+        "the reader still hears the carrier's own error: {error}"
+    );
+    assert_eq!(
+        recorder.refusals(),
+        1,
+        "and the publisher learns the capture lost an exchange"
+    );
+    assert!(
+        matches!(
+            recorder.write(&path),
+            Err(loopctl::cassette::CassetteError::IncompleteCapture { refused: 1 })
+        ),
+        "so nothing is published as the whole session"
+    );
+}
+
+#[tokio::test]
+async fn test_a_cancelled_send_is_not_a_lost_exchange() {
+    // A send the host cancels — the future dropped before any response — was
+    // never the carrier's failure. Its slot is released in silence: nothing
+    // was lost from a capture the host chose to end, and the count stays at
+    // zero so the completed exchanges still publish.
+    let directory = scratch();
+    let path = directory
+        .path()
+        .join("openai")
+        .join("cancelled_silently.yaml");
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let recorder = Arc::new(Recorder::new("openai"));
+    let recording = RecordingTransport::new(
+        Arc::new(GatedCarrier {
+            gate: Arc::clone(&gate),
+        }),
+        Arc::clone(&recorder),
+    );
+    let mut pending = recording.send(chat_request("{}"));
+    assert!(futures::poll!(&mut pending).is_pending());
+    drop(pending);
+    assert_eq!(
+        recorder.refusals(),
+        0,
+        "a cancelled send is a silent release, not a lost exchange"
+    );
+    assert!(
+        recorder.write(&path).is_ok(),
+        "and a capture that lost nothing still publishes"
+    );
+}
+
+/// A carrier whose body yields two errors in a row, the way a connection
+/// keeps failing once it has failed.
+#[derive(Debug)]
+struct TwiceFailingCarrier;
+
+impl HttpTransport for TwiceFailingCarrier {
+    fn send(
+        &self,
+        _request: TransportRequest,
+    ) -> BoxSendFuture<Result<TransportResponse, ApiError>> {
+        let items = vec![
+            Err::<Chunk, ApiError>(ApiError::http("the carrier failed mid-body")),
+            Err::<Chunk, ApiError>(ApiError::http("and again")),
+        ];
+        let body: BodyStream = Box::pin(futures::stream::iter(items));
+        Box::pin(async move {
+            Ok(TransportResponse {
+                status: 200,
+                headers: vec![Header::new("content-type", "text/event-stream")],
+                body,
+            })
+        })
+    }
+
+    fn name(&self) -> &'static str {
+        "twice-failing"
+    }
+}
+
+#[tokio::test]
+async fn test_a_body_that_fails_more_than_once_counts_as_one_lost_exchange() {
+    // A carrier may yield error after error in one body, and the reader may
+    // read them all. Each is forwarded unchanged; the exchange is one, and
+    // the capture lost it once, so the refusal count names one lost exchange
+    // and not the number of times the carrier said so.
+    let recorder = Arc::new(Recorder::new("openai"));
+    let recording = RecordingTransport::new(Arc::new(TwiceFailingCarrier), Arc::clone(&recorder));
+    let mut response = recording
+        .send(chat_request("{}"))
+        .await
+        .expect("the carrier answers its head");
+    let mut failures = 0;
+    while let Some(item) = response.body.next().await {
+        if item.is_err() {
+            failures += 1;
+        }
+    }
+    drop(response);
+    assert_eq!(failures, 2, "every carrier error still reaches the reader");
+    assert_eq!(
+        recorder.refusals(),
+        1,
+        "and the exchange is counted lost once"
+    );
+}
+
+#[tokio::test]
+async fn test_a_backup_published_through_the_handle_does_not_shield_the_stale_automatic_cassette() {
+    // A host may keep a backup of the clean exchanges so far by writing
+    // through the handle to another path. That publication says nothing
+    // about the automatic destination: when the drop-time write there fails
+    // on a later exchange, the stale cassette at that path is still retired,
+    // and the notice must not call it this session's own.
+    let directory = scratch();
+    let automatic = directory.path().join("openai").join("auto.yaml");
+    let backup = directory.path().join("openai").join("backup.yaml");
+    let earlier = Recorder::new("openai");
+    earlier
+        .record(
+            &chat_request("{}"),
+            200,
+            &[Header::new("content-type", "text/event-stream")],
+            b"the earlier run",
+        )
+        .expect("a text exchange records");
+    earlier
+        .write(&automatic)
+        .expect("the earlier cassette sits at the automatic destination");
+    let inner: Arc<dyn HttpTransport> = ScriptedTransport::shared(vec![
+        Scripted::status(
+            200,
+            vec![Header::new("content-type", "text/event-stream")],
+            "clean",
+        ),
+        Scripted::status(
+            200,
+            vec![Header::new("content-type", "text/event-stream")],
+            "the server echoed: Authorization: Bearer sk-abcdefghijklmnopqrstuvwxyz0123",
+        ),
+    ]);
+    let recording = RecordingTransport::to_file(Arc::clone(&inner), &automatic);
+    let mut first = recording
+        .send(chat_request("{}"))
+        .await
+        .expect("the inner carrier answers");
+    read_body(&mut first).await;
+    drop(first);
+    recording
+        .recorder()
+        .write(&backup)
+        .expect("the host keeps a backup of the clean exchange through the handle");
+
+    let mut second = recording
+        .send(chat_request("{}"))
+        .await
+        .expect("the inner carrier answers again");
+    read_body(&mut second).await;
+    drop(second);
+    drop(recording);
+    assert!(
+        !automatic.exists(),
+        "the stale cassette at the automatic destination is retired: the \\
+         backup shielded nothing"
+    );
+    assert_eq!(
+        loopctl::cassette::CassetteFile::read(&backup)
+            .expect("the backup reads")
+            .interactions
+            .len(),
+        1,
+        "and the backup the host published is exactly what it wrote"
+    );
+}
+
+#[tokio::test]
+async fn test_a_relative_destination_is_bound_when_the_session_is_configured() {
+    // The guide records to a relative path. It is resolved against the
+    // working directory when the transport is built, not at teardown, so a
+    // host that changes directory before its last release still publishes —
+    // or, on a failure, retires — exactly where it meant to.
+    let recording = RecordingTransport::to_file(sse_carrier(sse_chunks()), "openai/relative.yaml");
+    let bound =
+        std::path::absolute("openai/relative.yaml").expect("the working directory is known");
+    assert_eq!(
+        recording.to_string(),
+        format!("cassette-record({})", bound.display()),
+        "the destination is the absolute path from the moment the session is configured"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn test_from_env_with_an_undecodable_switch_value_replays_like_a_typo() {

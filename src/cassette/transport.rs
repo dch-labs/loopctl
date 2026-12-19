@@ -176,14 +176,19 @@ impl RecordingTransport {
     /// The provider is read the way [`CassetteFile::read`] reads it — the
     /// directory the file sits in — so a recording and its replay agree on
     /// the wire's contract headers.
+    /// A relative `path` is resolved against the working directory here, when
+    /// the session is configured, and not at teardown: a host that changes
+    /// directory before the last release still publishes, or retires, exactly
+    /// where it meant to.
     /// A body still unread at that point is recorded as read up to its last
     /// chunk. A write the drop cannot complete — a refusal, a failure, or a
     /// capture the recorder refused or lost an exchange of, a carrier failing
-    /// mid-body included — is announced on stderr, the one channel a drop has,
-    /// and the cassette that was already at `path` is removed when there is
-    /// one and it can be, never one the session published through
-    /// [`recorder`](Self::recorder); the notice says which, so a stale one is
-    /// never silently replayed as this run's.
+    /// before its headers or mid-body included — is announced on stderr, the
+    /// one channel a drop has, and the cassette that was already at `path` is
+    /// removed when there is one and it can be, never one the session
+    /// published to that path through [`recorder`](Self::recorder); the
+    /// notice says which, so a stale one is never silently replayed as this
+    /// run's.
     /// Nothing is written when nothing was recorded and nothing was refused,
     /// so a session that never reached the provider leaves no empty cassette
     /// — and whatever was at `path` stays.
@@ -200,11 +205,12 @@ impl RecordingTransport {
     #[must_use]
     pub fn to_file(inner: Arc<dyn HttpTransport>, path: impl AsRef<Path>) -> Self {
         let path = path.as_ref();
+        let bound = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         Self {
             inner,
             flush: Arc::new(Flush::new(
                 Arc::new(Recorder::new(directory_provider(path))),
-                Some(path.to_path_buf()),
+                Some(bound),
             )),
         }
     }
@@ -241,7 +247,10 @@ impl HttpTransport for RecordingTransport {
                 body,
             } = match inner.send(request).await {
                 Ok(response) => response,
-                Err(error) => return Err(error),
+                Err(error) => {
+                    slot.0.recorder.refuse_exchange();
+                    return Err(error);
+                }
             };
             let response_headers = keep_response_header_pairs(&headers);
             let body = Box::pin(TeeBody {
@@ -351,8 +360,10 @@ impl Flush {
 
     /// A send issued or a body handed out: the write waits for its end, and
     /// an exchange that arrives after a write puts the cassette back in the
-    /// pipeline. The slot handed back releases the count when it drops, so a
-    /// send cancelled before its response arrives releases it too.
+    /// pipeline.
+    ///
+    /// The slot handed back releases the count when it drops, so a send
+    /// cancelled before its response arrives releases it too.
     fn body_opened(self: &Arc<Self>) -> SendSlot {
         let mut state = recover_guard(self.state.lock());
         state.bodies = state.bodies.saturating_add(1);
@@ -448,9 +459,11 @@ enum Earlier {
     Kept(std::io::Error),
     /// Nothing was removed: the cassette there is this session's own.
     ///
-    /// A host published through the handle before the drop-time write, and
-    /// that write then failed. The file at the path is the one the host was
-    /// told was written, not a stale one, so it is left in place.
+    /// A host published to this very path through the handle before the
+    /// drop-time write, and that write then failed. The file at the path is
+    /// the one the host was told was written, not a stale one, so it is left
+    /// in place; a cassette the host published to some other path says
+    /// nothing about this one.
     Published,
 }
 
@@ -628,9 +641,11 @@ impl Stream for TeeBody {
                 Poll::Ready(Some(Ok(chunk)))
             }
             Poll::Ready(Some(Err(error))) => {
-                this.recorded = true;
-                this.slot.0.recorder.refuse_exchange();
-                announce(format_args!("{MID_BODY_FAILURE_NOTICE}"));
+                if !this.recorded {
+                    this.recorded = true;
+                    this.slot.0.recorder.refuse_exchange();
+                    announce(format_args!("{MID_BODY_FAILURE_NOTICE}"));
+                }
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Ready(None) => {

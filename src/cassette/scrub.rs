@@ -203,9 +203,17 @@ fn pair_of(header: &Header) -> Pair {
 /// an encoded byte is left alone, since `%5C` is a backslash to the provider
 /// and not a separator. Other schemes keep their path verbatim after `//`,
 /// which is the only spelling that gives them an authority.
+/// A fragment is not part of the request: everything from the first `#` is
+/// dropped before the path is read, so `https://host/v1#local` routes on
+/// `/v1` and the fragment reaches neither a recorded path nor a miss message,
+/// while `%23` — an encoded `#`, the provider's byte — stays where it is.
 #[must_use]
 pub fn path_of(url: &str) -> Cow<'_, str> {
-    let without_query = url.split('?').next().unwrap_or(url);
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
     let Some((scheme, rest)) = without_query.split_once(':') else {
         return Cow::Borrowed(without_query);
     };
@@ -268,9 +276,15 @@ fn is_scheme(scheme: &str) -> bool {
 /// Splitting on `&` and the first `=` of each pair, with no decoding: the
 /// cassette records what the client sent, and replay compares the same
 /// spelling. A pair without `=` keeps an empty value.
+/// A fragment is not part of the request: everything from the first `#` is
+/// dropped first, so `#f?x=1` is a fragment and records no pair, while `%23`
+/// stays encoded as the provider's byte.
 #[must_use]
 pub fn query_pairs(url: &str) -> Vec<(String, String)> {
-    url.split_once('?')
+    url.split('#')
+        .next()
+        .unwrap_or(url)
+        .split_once('?')
         .map_or_else(Default::default, |(_, query)| {
             query
                 .split('&')

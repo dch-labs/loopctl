@@ -1192,6 +1192,79 @@ fn test_a_recorded_empty_request_body_is_matched_byte_for_byte_while_an_omitted_
     );
 }
 
+#[test]
+fn test_a_version_1_cassette_recorded_with_an_absolute_path_replays_its_requests() {
+    // The previous recorder spelled `when.path` as the whole request URL and
+    // looked requests up by that same string. A cassette it wrote is still
+    // version 1, so it must replay the requests it did when it was made: the
+    // index keys a recorded path by what it routes on, whatever its spelling.
+    // The text is the fixture as that recorder wrote it, not a cassette this
+    // code produced.
+    let recorded = "- when:\n    method: POST\n    path: https://example.test/v1\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: ok\n";
+    let index = ReplayIndex::new(
+        CassetteFile::parse(recorded, "openai").expect("the version-1 text parses"),
+    );
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    let found = index
+        .find(&post("https://other.example/v1", &headers, "{}"))
+        .expect("a recorded absolute URL routes on its path, on any host");
+    assert_eq!(
+        found.then.body.as_deref(),
+        Some("ok"),
+        "and the exchange it recorded is the one served"
+    );
+    assert_eq!(
+        index.find(&post("https://other.example/v1/other", &headers, "{}")),
+        Err(Miss::NoRoute),
+        "while the path it routes on is still matched exactly"
+    );
+
+    let wildcard = "- when:\n    method: POST\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: anywhere\n";
+    let index =
+        ReplayIndex::new(CassetteFile::parse(wildcard, "openai").expect("the wildcard parses"));
+    let found = index
+        .find(&post("https://other.example/anywhere", &headers, "{}"))
+        .expect("an absent recorded path stays the wildcard it was");
+    assert_eq!(found.then.body.as_deref(), Some("anywhere"));
+}
+
+#[test]
+fn test_a_fragment_is_not_part_of_the_recorded_request() {
+    use loopctl::cassette::scrub::{path_of, query_pairs};
+    // A URL's fragment never leaves the client: a carrier drops it, and a
+    // cassette must not record what the provider never saw. Everything from
+    // the first `#` goes before the path and the query are read — a `?` inside
+    // the fragment included, which is not a query — while an encoded `#` is
+    // the provider's own byte and stays.
+    assert_eq!(
+        path_of("https://example.test/v1#local"),
+        "/v1",
+        "the fragment stays out of the path"
+    );
+    assert_eq!(
+        path_of("https://example.test/v1#f?x=1"),
+        "/v1",
+        "even a fragment carrying a question mark"
+    );
+    assert_eq!(
+        path_of("https://example.test/v1%23x"),
+        "/v1%23x",
+        "an encoded # is a byte of the path"
+    );
+    assert!(
+        query_pairs("https://example.test/v1#f?x=1").is_empty(),
+        "a question mark inside a fragment is not a query"
+    );
+    assert_eq!(
+        query_pairs("https://example.test/v1?x=1#frag"),
+        vec![("x".to_string(), "1".to_string())],
+        "the query before a fragment is still read"
+    );
+}
+
 /// A bare-sequence rendering of `interactions`, for building an index
 /// without touching the disk.
 ///

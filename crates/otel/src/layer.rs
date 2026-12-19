@@ -391,6 +391,17 @@ pub struct OtelTracingLayer {
     /// layer (which holds `None`) or a pipeline whose meter lost the
     /// set-once race cannot mark another pipeline's exports dead.
     installed_meter: Option<Arc<crate::metrics::MeterHandle>>,
+
+    /// The result of the first [`shutdown`](Self::shutdown), for every later
+    /// caller.
+    ///
+    /// Shared by all the clones of a layer, since the providers are, and
+    /// written once: the first teardown flushes and stops the providers and
+    /// keeps its result, and every later call hands that result back without
+    /// touching the providers again. The SDK answers a second shutdown with
+    /// `AlreadyShutdown`, which would read as a teardown that failed when it
+    /// had succeeded.
+    teardown: Arc<std::sync::Mutex<Option<Result<(), crate::OtelInstallError>>>>,
 }
 
 use tracing_subscriber::Registry;
@@ -429,6 +440,7 @@ impl OtelTracingLayer {
             tracer_provider,
             meter_provider,
             installed_meter: None,
+            teardown: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -475,16 +487,46 @@ impl OtelTracingLayer {
     /// install (and in the flush hook itself), so a consuming shutdown
     /// fails `Arc::try_unwrap` on every exit and the meter provider never
     /// gets its final flush — a run shorter than the export interval then
-    /// ships no metrics at all. The SDK's `shutdown(&self)` is idempotent,
-    /// so a by-reference teardown is safe to call from any surviving
-    /// clone, and late callers find the providers already shut.
+    /// ships no metrics at all.
+    /// Teardown runs once per layer, however many clones call it: the first
+    /// call flushes and stops the providers and keeps its result, and every
+    /// later call — from any surviving clone — answers with that same result
+    /// rather than going to the providers again, since the SDK answers a
+    /// second shutdown with `AlreadyShutdown`, which is not the failure of a
+    /// teardown that succeeded. A genuine error from the first call is kept
+    /// as faithfully as its success.
+    ///
+    /// # Errors
+    ///
+    /// [`OtelInstallError::Flush`](crate::OtelInstallError::Flush) when a
+    /// provider's flush or shutdown fails; the providers are shut down
+    /// either way, and the first call's result is what every later caller
+    /// hears.
+    pub fn shutdown(&self) -> Result<(), crate::OtelInstallError> {
+        let mut kept = self
+            .teardown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(result) = kept.as_ref() {
+            return result.clone();
+        }
+        let result = self.shut_down_providers();
+        *kept = Some(result.clone());
+        result
+    }
+
+    /// Flush and stop the providers, once — the body of the first
+    /// [`shutdown`](Self::shutdown).
+    ///
+    /// The tracer first and the meter after it, so the meter's final flush
+    /// lands after the spans it belongs to.
     ///
     /// # Errors
     ///
     /// [`OtelInstallError::Flush`](crate::OtelInstallError::Flush) when a
     /// provider's flush or shutdown fails; the providers are shut down
     /// either way.
-    pub fn shutdown(&self) -> Result<(), crate::OtelInstallError> {
+    fn shut_down_providers(&self) -> Result<(), crate::OtelInstallError> {
         let mut first = Ok(());
         if let Some(handle) = &self.installed_meter {
             handle.mark_shut_down();
@@ -888,7 +930,9 @@ mod tests {
         // does not even compile from here, and a `try_unwrap` would fail on
         // every clone — the meter's final flush must depend on neither.
         let exporter = InMemoryMetricExporter::default();
-        let reader = PeriodicReader::builder(exporter.clone()).build();
+        let reader = PeriodicReader::builder(exporter.clone())
+            .with_interval(std::time::Duration::from_secs(3600))
+            .build();
         let meter_provider = SdkMeterProvider::builder().with_reader(reader).build();
         meter_provider
             .meter("probe")
@@ -900,8 +944,9 @@ mod tests {
                 .get_finished_metrics()
                 .expect("the exporter reads")
                 .is_empty(),
-            "nothing reaches the exporter before the shutdown: the reader \
-             has no interval of its own here"
+            "nothing reaches the exporter before the shutdown: the reader's \
+             interval is set here, so no environment export interval can fire it \
+             first"
         );
 
         let tracer_provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
@@ -927,8 +972,8 @@ mod tests {
                 _ => None,
             })
             .collect();
-        // The SDK's shutdown collects once more after the explicit flush,
-        // so cumulative data may arrive twice; what must hold is that it
+        // A shutdown may collect once more after the explicit flush, so
+        // cumulative data may arrive twice; what must hold is that it
         // arrived at all, and that it is the recorded counter.
         assert!(
             !sums.is_empty()
@@ -937,6 +982,38 @@ mod tests {
                     .all(|(name, value)| name == "probe.calls" && *value == 7),
             "the shutdown's flush carried the counter the pipeline recorded, \
              so a run shorter than the export interval still ships its metrics: {sums:?}"
+        );
+    }
+
+    #[test]
+    fn a_second_shutdown_from_a_surviving_clone_answers_with_the_first_result() {
+        use opentelemetry_sdk::metrics::{
+            InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
+        };
+
+        // Teardown runs once per layer. A second call — the flush hook after
+        // the reload slot, or two guards over one install — must not reach
+        // the providers again: the SDK would answer `AlreadyShutdown`, which
+        // reads as a failed teardown of one that succeeded.
+        let tracer_provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+        let reader = PeriodicReader::builder(InMemoryMetricExporter::default())
+            .with_interval(std::time::Duration::from_secs(3600))
+            .build();
+        let meter_provider = SdkMeterProvider::builder().with_reader(reader).build();
+        let layer = std::sync::Arc::new(OtelTracingLayer::new(
+            crate::compose_layer_inner(&tracer_provider),
+            tracer_provider,
+            Some(meter_provider),
+        ));
+        let other = std::sync::Arc::clone(&layer);
+        layer.shutdown().expect("the first teardown succeeds");
+        assert!(
+            other.shutdown().is_ok(),
+            "a later caller hears the first result, not the SDK's answer to a second shutdown"
+        );
+        assert!(
+            layer.shutdown().is_ok(),
+            "and so does the clone that shut it down"
         );
     }
 

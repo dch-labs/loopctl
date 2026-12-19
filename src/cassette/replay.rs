@@ -202,13 +202,19 @@ impl ReplayIndex {
     /// The file is consumed; [`interactions`](Self::interactions) hands its
     /// exchanges back by reference.
     /// Building the index never reads the disk — the file was already parsed.
+    /// A recorded path is indexed by what it routes on: a path spelled as an
+    /// absolute URL — the previous recorder's spelling, which a version-1
+    /// cassette made with it still carries — is keyed by its path alone, so
+    /// such a cassette replays the requests it did when it was made, while a
+    /// path-only key and an absent path, the wildcard, are indexed as they
+    /// are.
     #[must_use]
     pub fn new(file: CassetteFile) -> Self {
         let mut routes: BTreeMap<Route, Vec<usize>> = BTreeMap::new();
         for (position, interaction) in file.interactions.iter().enumerate() {
             let route = Route::of(
                 interaction.when.method.as_deref().unwrap_or_default(),
-                interaction.when.path.as_deref().unwrap_or_default(),
+                &path_of(interaction.when.path.as_deref().unwrap_or_default()),
             );
             routes.entry(route).or_default().push(position);
         }

@@ -367,7 +367,7 @@ fn http_endpoint(base: &str, signal_path: &str) -> String {
 /// Construction is once-per-process territory — `OTel` globals and the
 /// global subscriber are both set-once — so every variant surfaces at
 /// [`install`] or [`otel_layer`], never mid-run.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum OtelInstallError {
     /// A global tracer provider or default subscriber is already installed.
     ///

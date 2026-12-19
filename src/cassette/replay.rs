@@ -3,13 +3,18 @@
 //!
 //! [`ReplayIndex`] holds a parsed cassette and answers one question —
 //! which recorded exchange does this [`TransportRequest`] replay against?
-//! — with the harness's matching rules, in memory: the method and path route,
+//! — by the cassette's matching rules, in memory: the method and path route,
 //! every recorded query pair must be present with its recorded value (order
 //! and extra pairs aside), every recorded header on the allowlist must match
 //! by value, the provider's contract headers must be present (never their
 //! values — credentials are never recorded), and the body must match byte
 //! for byte. A miss names itself through [`Miss`], so a drifted request is
 //! refused by name rather than served the wrong response.
+//!
+//! One recorded header reads looser than it spells: an `accept` of `*/*` is
+//! satisfied by a request that sends no `accept` at all, as HTTP defines
+//! it — a carrier that injects the wildcard for every request recorded it,
+//! and a carrier that injects nothing is not drift.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -42,28 +47,65 @@ pub fn contract_headers(provider: &str) -> &'static [&'static str] {
 ///
 /// Each miss names what the request lacked, so a drifted client is told which
 /// rule it broke rather than being served the wrong response.
+/// A transport spells it into the exchange's configuration error; the index's
+/// caller matches on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Miss {
-    /// No recorded interaction shares the request's method and path, or
-    /// carries every query pair the request spells.
+    /// No recorded interaction shares the request's method and path.
+    ///
+    /// Or none carries every query pair the request spells with its recorded
+    /// value.
+    /// The cassette never saw this request, or saw it with different query
+    /// bytes.
     NoRoute,
     /// The route matched but the request lacks this contract header.
     ///
     /// The first absent one in the provider's order, by name.
+    /// Only presence is checked; the value is the credential's business.
     HeaderMissing(String),
-    /// The route and headers matched, but no candidate carries the request's
-    /// body bytes; `candidates` is how many interactions looked like the
-    /// request up to that point.
+    /// The route and recorded headers matched, but no candidate carries the
+    /// request's body bytes.
+    ///
+    /// `candidates` is how many interactions had the request's headers and
+    /// differed only in the body, so a reader can tell a lone drift from a
+    /// route many recordings share. An interaction whose recorded headers
+    /// differ is reported as a header miss instead, since that is the rule
+    /// it broke.
     BodyMismatch {
         /// The interactions that shared the route, query, and headers.
         ///
-        /// How many looked like the request up to its body, so a reader can tell a
-        /// lone drift from a route many recordings share.
+        /// How many interactions had the request's headers and differed only
+        /// in the body, so a reader can tell a lone drift from a route many
+        /// recordings share. An interaction whose recorded headers differ is
+        /// not counted: it never got as far as its body.
         candidates: usize,
     },
-    /// A candidate carries a base64 body, which this engine refuses to
-    /// replay rather than matching nothing and serving nothing.
+    /// A recorded header on the allowlist differs from the request's, and no
+    /// candidate on the route matched the request's headers.
+    ///
+    /// The first recorded header that differs, by name. Only the recorded
+    /// allowlist is compared by value — contract headers are judged by
+    /// presence ([`HeaderMissing`](Self::HeaderMissing)) — so a name here is
+    /// one the recording kept, `content-type` or `accept`.
+    HeaderMismatch {
+        /// The recorded header whose value the request spelled differently.
+        ///
+        /// The first such header of the first candidate on the route, in the
+        /// recording's own spelling. One name is reported even when several
+        /// candidates and several headers differ: the first is the one to fix.
+        name: String,
+    },
+    /// A candidate carries a base64 body, which this engine refuses to replay
+    /// — and it was the whole route.
+    ///
+    /// A candidate that carries one is skipped, so a text exchange recorded
+    /// on the same route still replays past it; the miss is named only when
+    /// every candidate on the route carried one and nothing could be served.
+    /// Matching nothing and serving nothing would lose the drift guard
+    /// silently, so the index refuses the fixture by name.
+    /// A cassette never gains a binary body through this engine, since the
+    /// recorder refuses one on the way in.
     BinaryBody,
 }
 
@@ -78,6 +120,12 @@ impl fmt::Display for Miss {
                 f,
                 "the request body matches none of the {candidates} recorded interaction(s) on its route"
             ),
+            Self::HeaderMismatch { name } => {
+                write!(
+                    f,
+                    "the request's {name:?} header differs from the recording"
+                )
+            }
             Self::BinaryBody => write!(
                 f,
                 "a recorded interaction on this route carries a binary body, which is not replayed"
@@ -91,6 +139,8 @@ impl std::error::Error for Miss {}
 /// The method spelled as a cassette records and matches it.
 ///
 /// Upper-case, as the recorder writes it and as the index routes on it.
+/// The seam's enum has two spellings and no `Display`, so the table lives here
+/// once.
 pub(crate) fn method_name(method: Method) -> &'static str {
     match method {
         Method::Get => "GET",
@@ -98,8 +148,11 @@ pub(crate) fn method_name(method: Method) -> &'static str {
     }
 }
 
-/// One route: the recorded method and path, upper-cased for the method; an
-/// absent recorded field routes on anything.
+/// One route: the recorded method and path, upper-cased for the method.
+///
+/// An absent recorded field routes on anything, which is why a lookup
+/// consults four keys: the exact pair, either wildcard, and both. The method
+/// is folded to upper-case on both sides, so `post` and `POST` are one route.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Route {
     method: String,
@@ -119,22 +172,27 @@ impl Route {
 ///
 /// Built once from a [`CassetteFile`]; [`find`](Self::find) answers each
 /// request from the index without touching the file again.
+/// Routes are grouped so a request compares only against the interactions that
+/// could match it.
 #[derive(Debug)]
 pub struct ReplayIndex {
     /// The provider the cassette names, which selects the contract headers.
     ///
-    /// Kept from the file for [`provider`](Self::provider) and the header check in
-    /// [`find`](Self::find).
+    /// Kept from the file for [`provider`](Self::provider) and the header check
+    /// in [`find`](Self::find).
+    /// An unknown provider asserts nothing beyond the recorded bytes.
     provider: String,
     /// The interactions in file order.
     ///
-    /// The first matching interaction wins a replay, as the harness's first
-    /// registered mock does.
+    /// The first matching interaction in file order wins a replay.
+    /// Positions in the route table index into this vector.
     interactions: Vec<Interaction>,
     /// Each route to the interactions that share it, in file order.
     ///
-    /// A route is the recorded method and path; an absent recorded field routes on
-    /// anything, which is why a lookup consults four keys.
+    /// A route is the recorded method and path; an absent recorded field routes
+    /// on anything, which is why a lookup consults four keys.
+    /// Positions are in file order within each route, so the file's own order
+    /// decides a replay.
     routes: BTreeMap<Route, Vec<usize>>,
 }
 
@@ -143,6 +201,7 @@ impl ReplayIndex {
     ///
     /// The file is consumed; [`interactions`](Self::interactions) hands its
     /// exchanges back by reference.
+    /// Building the index never reads the disk — the file was already parsed.
     #[must_use]
     pub fn new(file: CassetteFile) -> Self {
         let mut routes: BTreeMap<Route, Vec<usize>> = BTreeMap::new();
@@ -164,6 +223,8 @@ impl ReplayIndex {
     ///
     /// As read: the directory a fixture lies in, or the value a written file
     /// carries.
+    /// It is reported with a miss, so a host can tell which cassette a drifted
+    /// request was held to.
     #[must_use]
     pub fn provider(&self) -> &str {
         &self.provider
@@ -172,14 +233,20 @@ impl ReplayIndex {
     /// The interactions in file order.
     ///
     /// Read-only, for a caller that reports what a cassette holds.
+    /// A hit from [`find`](Self::find) is one of these.
     #[must_use]
     pub fn interactions(&self) -> &[Interaction] {
         &self.interactions
     }
 
-    /// The positions on the request's route: the recorded method and path,
-    /// or a recording that left either open, and every recorded query pair
-    /// present in the request with its recorded value.
+    /// The positions on the request's route: the recorded method and path, or a
+    /// recording that left either open, and every recorded query pair present
+    /// in the request with its recorded value.
+    ///
+    /// Returned in file order, so the first match is the file's first, and
+    /// deduplicated, since the four lookups can hand back one position twice.
+    /// Only the query filter narrows them here; headers and body are judged
+    /// per candidate in [`find`](Self::find).
     fn candidates(&self, method: &str, path: &str, query: &[(String, String)]) -> Vec<usize> {
         let exact = self.routes.get(&Route::of(method, path));
         let any_method = self.routes.get(&Route::of("", path));
@@ -211,42 +278,62 @@ impl ReplayIndex {
     /// its value; every recorded header on the allowlist must match by value;
     /// the provider's contract headers must be present; and the body must
     /// match byte for byte. The first interaction in file order that matches
-    /// wins, as the harness's first registered mock does.
+    /// wins. A candidate carrying a base64 body on either side is skipped
+    /// rather than matched, so a text exchange on the same route still
+    /// replays; it is named only when the whole route was binary.
     ///
     /// # Errors
     ///
     /// [`Miss::NoRoute`] when nothing shares the route; [`Miss::BinaryBody`]
-    /// when a candidate carries a base64 body; [`Miss::HeaderMissing`] when
-    /// a contract header is absent; [`Miss::BodyMismatch`] when the recorded
-    /// headers match but the body does not.
+    /// when every candidate on the route carries a base64 body;
+    /// [`Miss::HeaderMissing`] when a contract header is absent;
+    /// [`Miss::HeaderMismatch`] when a recorded allowlist header differs;
+    /// [`Miss::BodyMismatch`] when the recorded headers match but the body
+    /// does not.
     pub fn find(&self, request: &TransportRequest) -> Result<&Interaction, Miss> {
         let method = method_name(request.method);
         let path = path_of(&request.url);
         let query = query_pairs(&request.url);
-        let candidates = self.candidates(method, path, &query);
+        let candidates = self.candidates(method, &path, &query);
         if candidates.is_empty() {
             return Err(Miss::NoRoute);
-        }
-        if candidates.iter().any(|position| {
-            self.interactions
-                .get(*position)
-                .is_some_and(|interaction| interaction.when.body_base64.is_some())
-        }) {
-            return Err(Miss::BinaryBody);
         }
         for name in contract_headers(&self.provider) {
             if request.header(name).is_none() {
                 return Err(Miss::HeaderMissing((*name).to_string()));
             }
         }
-        let matched = candidates.iter().find_map(|position| {
-            self.interactions.get(*position).filter(|interaction| {
-                recorded_headers_match(&interaction.when, request)
-                    && recorded_body_matches(interaction, &request.body)
-            })
-        });
-        matched.ok_or(Miss::BodyMismatch {
-            candidates: candidates.len(),
+        let mut body_blocked = 0_usize;
+        let mut header_missed: Option<String> = None;
+        let mut binary_skipped = 0_usize;
+        let mut considered = 0_usize;
+        for position in &candidates {
+            let Some(interaction) = self.interactions.get(*position) else {
+                continue;
+            };
+            if interaction.when.body_base64.is_some() || interaction.then.body_base64.is_some() {
+                binary_skipped = binary_skipped.saturating_add(1);
+                continue;
+            }
+            considered = considered.saturating_add(1);
+            match first_header_mismatch(&interaction.when, request) {
+                Some(name) => header_missed = header_missed.or(Some(name)),
+                None if recorded_body_matches(interaction, &request.body) => {
+                    return Ok(interaction);
+                }
+                None => body_blocked = body_blocked.saturating_add(1),
+            }
+        }
+        if body_blocked > 0 {
+            return Err(Miss::BodyMismatch {
+                candidates: body_blocked,
+            });
+        }
+        if considered == 0 && binary_skipped > 0 {
+            return Err(Miss::BinaryBody);
+        }
+        Err(Miss::HeaderMismatch {
+            name: header_missed.unwrap_or_default(),
         })
     }
 
@@ -255,7 +342,9 @@ impl ReplayIndex {
     /// Status defaults to `200` where the recording left it open, the
     /// allowlisted headers ride as recorded, and a text body is served
     /// verbatim; a base64 body is never reached, since [`find`](Self::find)
-    /// refuses the interaction that carries it.
+    /// skips the interaction that carries it.
+    /// Everything the client sees is what the scrub let into the file — nothing
+    /// is reconstructed or reclassified.
     #[must_use]
     pub fn serve(interaction: &Interaction) -> TransportResponse {
         let headers: Vec<Header> = interaction
@@ -277,7 +366,8 @@ impl ReplayIndex {
 /// Whether every recorded query pair is present in `query` with its value.
 ///
 /// A recording without query pairs constrains nothing, and pairs the request
-/// sends beyond the recording are ignored — the harness's own rule.
+/// sends beyond the recording are ignored — the rule every replay here keeps.
+/// Order is never compared, so a reordered query still hits.
 fn recorded_query_covered(when: &WhenSpec, query: &[(String, String)]) -> bool {
     when.query_param.iter().flatten().all(|pair| {
         query
@@ -286,17 +376,31 @@ fn recorded_query_covered(when: &WhenSpec, query: &[(String, String)]) -> bool {
     })
 }
 
-/// Whether every recorded header on the allowlist matches the request by
-/// value; a recording without headers constrains nothing.
-fn recorded_headers_match(when: &WhenSpec, request: &TransportRequest) -> bool {
-    when.header
-        .iter()
-        .flatten()
-        .all(|pair| request.header(&pair.name) == Some(pair.value.as_str()))
+/// The first recorded header on the allowlist the request spells differently,
+/// by name, or `None` when every one of them matches.
+///
+/// A recording without headers constrains nothing.
+/// A recorded `accept: */*` also matches a request without an `accept` header:
+/// the wildcard is what an absent `accept` means, so a carrier that injects
+/// `*/*` on every request — as the reqwest carrier does — records a header a
+/// carrier that injects nothing is not drifting from.
+/// Any other recorded header must match by value; a mismatch is its own miss,
+/// [`Miss::HeaderMismatch`], since a reader told to look at the body would
+/// look in the wrong place.
+fn first_header_mismatch(when: &WhenSpec, request: &TransportRequest) -> Option<String> {
+    when.header.iter().flatten().find_map(|pair| {
+        let sent = request.header(&pair.name);
+        let matches = sent == Some(pair.value.as_str())
+            || (pair.name.eq_ignore_ascii_case("accept") && pair.value == "*/*" && sent.is_none());
+        (!matches).then(|| pair.name.clone())
+    })
 }
 
-/// Whether the request body is the recorded body, byte for byte; a
-/// recording without a body constrains nothing.
+/// Whether the request body is the recorded body, byte for byte.
+///
+/// A recording without a body constrains nothing.
+/// Bytes are compared as sent, with no normalisation, so whitespace is drift
+/// too.
 fn recorded_body_matches(interaction: &Interaction, body: &[u8]) -> bool {
     interaction
         .when

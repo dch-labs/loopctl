@@ -34,6 +34,9 @@ fn root() -> PathBuf {
 }
 
 /// Every committed cassette under `tests/cassettes/<provider>/<scenario>.yaml`.
+///
+/// Read straight off the disk, so a fixture added or renamed is seen here
+/// without any list to maintain.
 fn committed_cassettes() -> Vec<PathBuf> {
     let mut files = Vec::new();
     let corpus = root().join("tests/cassettes");
@@ -60,6 +63,9 @@ fn pair(name: &str, value: &str) -> Pair {
 }
 
 /// A POST of `body` to `url`, carrying `headers`.
+///
+/// Built field by field rather than through a constructor, so the test says
+/// exactly what goes on the wire.
 fn post(url: &str, headers: &[(&str, &str)], body: &str) -> TransportRequest {
     TransportRequest {
         method: Method::Post,
@@ -76,6 +82,9 @@ fn post(url: &str, headers: &[(&str, &str)], body: &str) -> TransportRequest {
 /// One recorded exchange: `POST` to `url` with `query`, allowlisted
 /// `headers`, and `request_body`, answered with `status`, `response_headers`,
 /// and `response_body`.
+///
+/// The path is read from the URL the way the recorder reads it, so a cassette
+/// built here routes exactly as one written to disk would.
 fn interaction(
     url: &str,
     query: Option<Vec<Pair>>,
@@ -274,6 +283,87 @@ fn test_find_matches_body_bytes_and_query_order_insensitively() {
         Err(Miss::NoRoute),
         "a recorded query pair the request spells differently is no route"
     );
+
+    let with_extra = post(
+        "https://x/v1/messages?key=cassette-key&alt=sse&extra=1",
+        &[
+            ("content-type", "application/json"),
+            ("x-api-key", "k"),
+            ("anthropic-version", "v"),
+        ],
+        r#"{"model":"m","messages":[]}"#,
+    );
+    let found = index.find(&with_extra);
+    assert!(
+        found.is_ok(),
+        "a query pair the request adds beyond the recording is not a drift: a new option alone does not miss, so a pin that cares about it asserts on the request itself: {found:?}"
+    );
+}
+
+#[test]
+fn test_path_of_routes_on_the_path_alone() {
+    use loopctl::cassette::scrub::path_of;
+    assert_eq!(
+        path_of("https://api.openai.com/v1/chat/completions?key=x"),
+        "/v1/chat/completions",
+        "the host is where the recording was made, never where it replays"
+    );
+    assert_eq!(
+        path_of("http://cassette.local/v1/chat/completions"),
+        "/v1/chat/completions"
+    );
+    assert_eq!(
+        path_of("https://host"),
+        "/",
+        "a URL whose authority ends the string routes on the root"
+    );
+    assert_eq!(
+        path_of("/v1/messages?alt=sse"),
+        "/v1/messages",
+        "a URL spelled without a scheme is a path already"
+    );
+}
+
+#[test]
+fn test_a_recorded_wildcard_accept_is_satisfied_by_no_accept_header() {
+    let index = ReplayIndex::new(CassetteFile {
+        version: FORMAT_VERSION,
+        provider: "openai".to_string(),
+        interactions: vec![interaction(
+            "https://x/v1/chat/completions",
+            None,
+            Some(vec![
+                pair("content-type", "application/json"),
+                pair("accept", "*/*"),
+            ]),
+            "{}",
+            200,
+            None,
+            "ok",
+        )],
+    });
+    let mut without = post(
+        "https://x/v1/chat/completions",
+        &[
+            ("authorization", "any"),
+            ("content-type", "application/json"),
+        ],
+        "{}",
+    );
+    assert!(
+        index.find(&without).is_ok(),
+        "a carrier that injects no accept header is not drifting from a recorded */*"
+    );
+    without
+        .headers
+        .push(Header::new("accept", "application/json"));
+    assert_eq!(
+        index.find(&without),
+        Err(Miss::HeaderMismatch {
+            name: "accept".to_string()
+        }),
+        "an explicit, narrower accept is a different request, named for the header"
+    );
 }
 
 #[test]
@@ -342,8 +432,10 @@ fn test_find_requires_recorded_contract_headers_by_presence() {
     );
     assert_eq!(
         index.find(&wrong_allowlisted),
-        Err(Miss::BodyMismatch { candidates: 1 }),
-        "a recorded allowlist header built differently misses like a body drift"
+        Err(Miss::HeaderMismatch {
+            name: "content-type".to_string()
+        }),
+        "a recorded allowlist header built differently is its own miss, named for the header"
     );
 }
 
@@ -451,6 +543,9 @@ fn test_scrub_replaces_credentials_and_drops_other_headers() {
 /// The harness's scanner as it stood before the move, verbatim — the parity
 /// oracle for [`scan_for_secrets`] over the committed corpus and a set of
 /// dirty texts the corpus cannot contain.
+///
+/// It indexes and slices as the harness was allowed to; this file allows the
+/// same lints so the two bodies stay line-for-line comparable.
 fn pre_move_scan_for_secrets(text: &str) -> Vec<String> {
     const FORBIDDEN_HEADERS: [&str; 4] = ["authorization", "x-api-key", "api-key", "cookie"];
     let mut violations = Vec::new();
@@ -684,14 +779,424 @@ fn test_recorder_writes_what_replay_reads() {
     binary_cassette.interactions[0].when.body_base64 = Some("AAEC".to_string());
     let binary_index = ReplayIndex::new(binary_cassette);
     assert_eq!(
-        binary_index.find(&post("https://x/v1/binary", &[], "{}")),
+        binary_index.find(&post(
+            "https://x/v1/binary",
+            &[("authorization", "any")],
+            "{}"
+        )),
         Err(Miss::BinaryBody),
         "a base64 body is refused at replay, never matched as nothing"
     );
 }
 
+#[test]
+fn test_body_mismatch_counts_only_the_candidates_whose_headers_matched() {
+    let json = Some(vec![pair("content-type", "application/json")]);
+    let plain = Some(vec![pair("content-type", "text/plain")]);
+    let index = ReplayIndex::new(CassetteFile {
+        version: FORMAT_VERSION,
+        provider: "anthropic".to_string(),
+        interactions: vec![
+            interaction(
+                "https://x/v1/messages",
+                None,
+                plain,
+                r#"{"model":"a"}"#,
+                200,
+                None,
+                "first",
+            ),
+            interaction(
+                "https://x/v1/messages",
+                None,
+                json.clone(),
+                r#"{"model":"b"}"#,
+                200,
+                None,
+                "second",
+            ),
+            interaction(
+                "https://x/v1/messages",
+                None,
+                json,
+                r#"{"model":"c"}"#,
+                200,
+                None,
+                "third",
+            ),
+        ],
+    });
+    let request = post(
+        "https://x/v1/messages",
+        &[
+            ("x-api-key", "any"),
+            ("anthropic-version", "v"),
+            ("content-type", "application/json"),
+        ],
+        r#"{"model":"none"}"#,
+    );
+    assert_eq!(
+        index.find(&request),
+        Err(Miss::BodyMismatch { candidates: 2 }),
+        "two candidates had the request's headers and differed only in the body; the one whose recorded content-type differed never got as far as its body"
+    );
+}
+
+#[test]
+fn test_a_binary_response_body_is_refused_like_a_binary_request() {
+    let mut cassette = CassetteFile::parse(
+        &index_interactions_yaml(&[interaction(
+            "https://x/v1/binary",
+            None,
+            None,
+            "{}",
+            200,
+            None,
+            "ok",
+        )]),
+        "openai",
+    )
+    .expect("it parses");
+    cassette.interactions[0].when.body_base64 = None;
+    cassette.interactions[0].then.body = None;
+    cassette.interactions[0].then.body_base64 = Some("AAEC".to_string());
+    let index = ReplayIndex::new(cassette);
+    assert_eq!(
+        index.find(&post(
+            "https://x/v1/binary",
+            &[("authorization", "any")],
+            "{}"
+        )),
+        Err(Miss::BinaryBody),
+        "a binary response body is refused by name, never served as an ordinary response with its body missing"
+    );
+}
+
+#[test]
+fn test_a_percent_encoded_sensitive_query_name_is_scrubbed_but_spelled_as_sent() {
+    let pairs = scrubbed_query("https://x/v1/y?%61ccess_token=ya29.real-secret-012345&keep=1");
+    assert_eq!(
+        pairs[0].name, "%61ccess_token",
+        "the recorded pair keeps the spelling the client sent"
+    );
+    assert_eq!(
+        pairs[0].value, CASSETTE_KEY,
+        "and the value is scrubbed all the same"
+    );
+    assert_eq!(pairs[1], pair("keep", "1"), "a neighbour is untouched");
+    let escaped = scrubbed_query("https://x/v1/y?access%5Ftoken=ya29.real-secret-012345");
+    assert_eq!(
+        escaped[0].value, CASSETTE_KEY,
+        "an escaped underscore decodes the same way"
+    );
+    let malformed = scrubbed_query("https://x/v1/y?token%zz=abc&token%=abc");
+    assert_eq!(
+        malformed[0],
+        pair("token%zz", "abc"),
+        "a name the client could not have meant as an escape is compared as spelled"
+    );
+    assert_eq!(malformed[1], pair("token%", "abc"));
+}
+
+#[test]
+fn test_the_scanner_keeps_what_it_does_not_recognize() {
+    // The README's warning rests on this: a secret inside a body, or a token
+    // of a shape the scanner does not know, is kept — the policy drops
+    // credential headers and scrubs sensitive query names, and the scanner
+    // refuses only the shapes it can name, so a cassette's bodies are
+    // reviewed by whoever recorded it before it is shared.
+    let body_secret = r#"{"messages":[{"role":"user","content":"my password is hunter2 and the combination is 1234"}]}"#;
+    assert!(
+        scan_for_secrets(body_secret).is_empty(),
+        "a secret in a body is not the scanner's to know"
+    );
+    let unknown_token = "Authorization: Token dGhpc19pc19ub3RfYV9rbm93bl9zaGFwZQ==";
+    assert!(
+        scan_for_secrets(unknown_token).is_empty(),
+        "nor is a token of a shape it does not know — `Token`, not `Bearer`"
+    );
+    assert!(
+        !scan_for_secrets("Authorization: Bearer dGhpc19pc19ub3RfYV9rbm93bl9zaGFwZQ==").is_empty(),
+        "a bearer token is"
+    );
+}
+
+#[test]
+fn test_a_header_marked_sensitive_is_dropped_whatever_its_name() {
+    let mut request = post(
+        "https://x/v1/messages",
+        &[("content-type", "application/json"), ("accept", "*/*")],
+        "{}",
+    );
+    request.headers[0].sensitive = true;
+    let kept = keep_request_headers(&request.headers);
+    assert_eq!(
+        kept,
+        vec![pair("accept", "*/*")],
+        "an allowlisted request header the host marked sensitive is dropped, mark and value"
+    );
+    let mut response = TransportResponse::from_bytes(
+        200,
+        vec![
+            Header::new("content-type", "text/event-stream"),
+            Header::new("retry-after", "7"),
+        ],
+        Vec::new(),
+    );
+    response.headers[1].sensitive = true;
+    assert_eq!(
+        keep_response_headers(&response),
+        vec![pair("content-type", "text/event-stream")],
+        "and so is an allowlisted response header: the mark outranks the name on both sides"
+    );
+}
+
+#[test]
+fn test_a_binary_candidate_is_skipped_so_a_text_exchange_on_the_same_route_replays() {
+    let mut binary = interaction("https://x/v1/messages", None, None, "{}", 200, None, "ok");
+    binary.then.body = None;
+    binary.then.body_base64 = Some("AAEC".to_string());
+    let text = interaction(
+        "https://x/v1/messages",
+        None,
+        Some(vec![pair("content-type", "application/json")]),
+        "{\"model\":\"m\"}",
+        200,
+        None,
+        "served",
+    );
+    let index = ReplayIndex::new(CassetteFile {
+        version: FORMAT_VERSION,
+        provider: "anthropic".to_string(),
+        interactions: vec![binary, text],
+    });
+    let request = post(
+        "https://x/v1/messages",
+        &[
+            ("x-api-key", "any"),
+            ("anthropic-version", "v"),
+            ("content-type", "application/json"),
+        ],
+        "{\"model\":\"m\"}",
+    );
+    let found = index
+        .find(&request)
+        .expect("the binary candidate is skipped, and the text one behind it replays");
+    assert_eq!(found.then.body.as_deref(), Some("served"));
+
+    let mut only_binary = interaction("https://x/v1/only", None, None, "{}", 200, None, "ok");
+    only_binary.when.body_base64 = Some("AAEC".to_string());
+    let index = ReplayIndex::new(CassetteFile {
+        version: FORMAT_VERSION,
+        provider: "anthropic".to_string(),
+        interactions: vec![only_binary],
+    });
+    assert_eq!(
+        index.find(&post(
+            "https://x/v1/only",
+            &[("x-api-key", "any"), ("anthropic-version", "v")],
+            "{}"
+        )),
+        Err(Miss::BinaryBody),
+        "a route that was binary all along is still refused by name"
+    );
+}
+
+#[test]
+fn test_a_name_escaped_more_than_once_is_the_documented_limit() {
+    let pairs = scrubbed_query("https://x/v1/y?%2561pi_key=ya29.real-secret-012345");
+    assert_eq!(
+        pairs[0],
+        pair("%2561pi_key", "ya29.real-secret-012345"),
+        "the scrubber decodes once, as a URL parser does; a twice-escaped name is not recognised, and its value is kept for a person to review"
+    );
+}
+
+#[test]
+fn test_a_tab_inside_a_sensitive_query_name_does_not_evade_the_scrub() {
+    // A URL parser strips tab, line feed, and carriage return from a URL
+    // before sending it, so `access_` + tab + `token` reaches the provider as
+    // `access_token`; the scrubber has to read the name the same way or the
+    // credential is recorded under a name that only looks different.
+    for ignored in ["\t", "\n", "\r"] {
+        let pairs = scrubbed_query(&format!(
+            "https://x/v1/y?access_{ignored}token=ya29.real-secret-012345&keep=1"
+        ));
+        assert_eq!(
+            pairs[0].value, CASSETTE_KEY,
+            "a {ignored:?} inside the name is ignored, as the carrier ignores it"
+        );
+        assert_eq!(
+            pairs[0].name,
+            format!("access_{ignored}token"),
+            "and the recorded pair keeps the spelling as sent"
+        );
+        assert_eq!(pairs[1], pair("keep", "1"), "a neighbour is untouched");
+    }
+    let escaped = scrubbed_query("https://x/v1/y?access_%0Atoken=ya29.real-secret-012345");
+    assert_eq!(
+        escaped[0].value, CASSETTE_KEY,
+        "a line feed spelled as an escape decodes to the same name"
+    );
+    let inside_escape = scrubbed_query("https://x/v1/y?%6\t1pi_key=ya29.real-secret-012345&keep=1");
+    assert_eq!(
+        inside_escape[0].value, CASSETTE_KEY,
+        "a tab inside a percent escape is removed before the decoding, as the parser removes it before it decodes: the provider sees api_key"
+    );
+    assert_eq!(
+        inside_escape[0].name, "%6\t1pi_key",
+        "and the recorded pair keeps the spelling as sent"
+    );
+    assert_eq!(inside_escape[1], pair("keep", "1"));
+    let twice = scrubbed_query("https://x/v1/y?%25\t61pi_key=ya29.real-secret-012345");
+    assert_eq!(
+        twice[0].value, "ya29.real-secret-012345",
+        "a name escaped more than once is still the documented limit, tab or no tab"
+    );
+    let neighbour = scrubbed_query("https://x/v1/y?key\ts=abc&keep=1");
+    assert_eq!(
+        neighbour[0],
+        pair("key\ts", "abc"),
+        "a name that is no sensitive name once the tab is gone is kept: only the sensitive set is scrubbed"
+    );
+    let mut recorded = interaction(
+        "https://x/v1/y",
+        Some(vec![
+            pair("access_\ttoken", "ya29.real-secret-012345"),
+            pair("%6\t1pi_key", "ya29.real-secret-012345"),
+            pair("keep", "1"),
+        ]),
+        None,
+        "{}",
+        200,
+        None,
+        "ok",
+    );
+    scrub(std::slice::from_mut(&mut recorded));
+    let queries = recorded.when.query_param.expect("the query pairs are kept");
+    assert_eq!(
+        queries,
+        vec![
+            pair("access_\ttoken", CASSETTE_KEY),
+            pair("%6\t1pi_key", CASSETTE_KEY),
+            pair("keep", "1")
+        ],
+        "the whole-file pass scrubs the same names, so a cassette recorded before the rule is cleaned the same way"
+    );
+}
+
+#[test]
+fn test_path_of_skips_the_slashes_after_the_scheme_so_userinfo_stays_out_of_the_path() {
+    use loopctl::cassette::scrub::path_of;
+    // A URL parser skips every slash between the scheme and the authority, so
+    // `https:////user:pw@host/v1` is a request to `host` carrying the userinfo
+    // `user:pw`, routed on `/v1`. Read any other way, the userinfo lands in a
+    // recorded path and in a miss message.
+    assert_eq!(
+        path_of("https:////user:opaque-value@host/v1/chat/completions?x=1"),
+        "/v1/chat/completions",
+        "the authority is found behind every slash, and the userinfo stays in it"
+    );
+    assert_eq!(
+        path_of("https://user:opaque-value@host/v1"),
+        "/v1",
+        "the canonical spelling is unchanged"
+    );
+    assert_eq!(
+        path_of("https:\\\\user:opaque-value@host\\v1"),
+        "/v1",
+        "a backslash is a slash to the parser, and is one here"
+    );
+    assert_eq!(
+        path_of("https:\\\\host\\v1\\chat"),
+        "/v1/chat",
+        "every backslash in the path is the slash the carrier routes on, not only the first"
+    );
+    assert_eq!(
+        path_of("https://host/v1%5Cchat"),
+        "/v1%5Cchat",
+        "an encoded backslash is a byte to the provider, and stays encoded"
+    );
+    assert_eq!(
+        path_of("foo://host/a\\b"),
+        "/a\\b",
+        "a scheme a parser reads literally keeps its backslashes"
+    );
+    assert_eq!(
+        path_of("foo:bar"),
+        "foo:bar",
+        "and has no authority without `//`, so its text is a path of its own"
+    );
+    assert_eq!(
+        path_of("https:///v1/messages"),
+        "/messages",
+        "three slashes make `v1` the host, as the parser reads it"
+    );
+    assert_eq!(
+        path_of("v1/messages:latest"),
+        "v1/messages:latest",
+        "a path with a colon in it is not a scheme and a rest"
+    );
+}
+
+#[test]
+fn test_a_recorded_empty_request_body_is_matched_byte_for_byte_while_an_omitted_one_matches_any() {
+    // A recording that saw no request bytes used to leave the body out, and an
+    // omitted body matches any request — the looseness a hand-written fixture
+    // may want and a recording must never assume. A recording spells the empty
+    // body out; a fixture that leaves it out keeps its meaning.
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    let recorder = Recorder::new("openai");
+    recorder
+        .record(
+            &post("https://x/v1/messages", &headers, ""),
+            200,
+            &[Header::new("content-type", "text/event-stream")],
+            b"ok",
+        )
+        .expect("an empty request body records");
+    let file = recorder.finish();
+    assert_eq!(
+        file.interactions[0].when.body.as_deref(),
+        Some(""),
+        "spelled out as the empty string, not left out"
+    );
+    let index = ReplayIndex::new(file);
+    assert!(
+        index
+            .find(&post("https://x/v1/messages", &headers, ""))
+            .is_ok(),
+        "the empty request replays"
+    );
+    assert_eq!(
+        index.find(&post("https://x/v1/messages", &headers, "{}")),
+        Err(Miss::BodyMismatch { candidates: 1 }),
+        "a body where none was recorded is a drift, not a match"
+    );
+
+    let mut handwritten = interaction("https://x/v1/other", None, None, "", 200, None, "ok");
+    handwritten.when.body = None;
+    let index = ReplayIndex::new(CassetteFile {
+        version: FORMAT_VERSION,
+        provider: "openai".to_string(),
+        interactions: vec![handwritten],
+    });
+    assert!(
+        index
+            .find(&post("https://x/v1/other", &headers, "{}"))
+            .is_ok(),
+        "a fixture that leaves the body out still matches any body: the looseness is the author's to choose"
+    );
+}
+
 /// A bare-sequence rendering of `interactions`, for building an index
 /// without touching the disk.
+///
+/// The committed fixtures' own framing, so what is parsed here is what a
+/// fixture would be.
 fn index_interactions_yaml(interactions: &[Interaction]) -> String {
     serde_yaml::to_string(interactions).expect("interactions serialize")
 }

@@ -470,12 +470,21 @@ impl OtelTracingLayer {
     /// Flush and shut the underlying providers down (graceful teardown for
     /// hosts that composed the layer themselves).
     ///
+    /// Takes `&self`, not `self`: hosts arm the layer through a
+    /// `reload::Layer` slot and keep a second `Arc` clone alive in the
+    /// install (and in the flush hook itself), so a consuming shutdown
+    /// fails `Arc::try_unwrap` on every exit and the meter provider never
+    /// gets its final flush — a run shorter than the export interval then
+    /// ships no metrics at all. The SDK's `shutdown(&self)` is idempotent,
+    /// so a by-reference teardown is safe to call from any surviving
+    /// clone, and late callers find the providers already shut.
+    ///
     /// # Errors
     ///
     /// [`OtelInstallError::Flush`](crate::OtelInstallError::Flush) when a
     /// provider's flush or shutdown fails; the providers are shut down
     /// either way.
-    pub fn shutdown(self) -> Result<(), crate::OtelInstallError> {
+    pub fn shutdown(&self) -> Result<(), crate::OtelInstallError> {
         let mut first = Ok(());
         if let Some(handle) = &self.installed_meter {
             handle.mark_shut_down();
@@ -862,6 +871,72 @@ mod tests {
             !crate::metrics::record_registry(&owner, 0xA3, &snapshot),
             "the owning pipeline's shutdown ends the exports its handle \
              fronts"
+        );
+    }
+
+    #[test]
+    fn test_shutdown_from_a_non_owning_layer_still_flushes_the_meter() {
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+        use opentelemetry_sdk::metrics::{
+            InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
+        };
+
+        // The host's shape on an ordinary exit: the layer sits behind an
+        // `Arc` that the reload slot, the install, and the flush hook each
+        // hold a clone of, so nobody owns it outright. A consuming shutdown
+        // does not even compile from here, and a `try_unwrap` would fail on
+        // every clone — the meter's final flush must depend on neither.
+        let exporter = InMemoryMetricExporter::default();
+        let reader = PeriodicReader::builder(exporter.clone()).build();
+        let meter_provider = SdkMeterProvider::builder().with_reader(reader).build();
+        meter_provider
+            .meter("probe")
+            .u64_counter("probe.calls")
+            .build()
+            .add(7, &[]);
+        assert!(
+            exporter
+                .get_finished_metrics()
+                .expect("the exporter reads")
+                .is_empty(),
+            "nothing reaches the exporter before the shutdown: the reader \
+             has no interval of its own here"
+        );
+
+        let tracer_provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+        let layer = std::sync::Arc::new(OtelTracingLayer::new(
+            crate::compose_layer_inner(&tracer_provider),
+            tracer_provider,
+            Some(meter_provider),
+        ));
+        let reload_slot = std::sync::Arc::clone(&layer);
+        reload_slot
+            .shutdown()
+            .expect("a non-owning handle shuts the pipeline down");
+
+        let collected = exporter.get_finished_metrics().expect("the exporter reads");
+        let sums: Vec<(String, u64)> = collected
+            .iter()
+            .flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics)
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            .filter_map(|metric| match metric.data() {
+                AggregatedMetrics::U64(MetricData::Sum(sum)) => {
+                    Some((metric.name().to_string(), sum.data_points().next()?.value()))
+                }
+                _ => None,
+            })
+            .collect();
+        // The SDK's shutdown collects once more after the explicit flush,
+        // so cumulative data may arrive twice; what must hold is that it
+        // arrived at all, and that it is the recorded counter.
+        assert!(
+            !sums.is_empty()
+                && sums
+                    .iter()
+                    .all(|(name, value)| name == "probe.calls" && *value == 7),
+            "the shutdown's flush carried the counter the pipeline recorded, \
+             so a run shorter than the export interval still ships its metrics: {sums:?}"
         );
     }
 

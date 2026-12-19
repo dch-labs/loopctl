@@ -1,15 +1,17 @@
 //! The scrub policy: what a cassette keeps, and what it must never hold.
 //!
 //! Redact real data, never invent data. Credentials never enter a file —
-//! a request header that carries one is dropped, never recorded under a
+//! a request header that carries one is dropped, by its name or by the
+//! host's own [`sensitive`](Header::sensitive) mark, never recorded under a
 //! placeholder name, and a sensitive query value becomes
 //! [`CASSETTE_KEY`], the dummy replay clients are configured with, so the
 //! scrubbed bytes are the bytes replay sends. Response headers are kept to
-//! an allowlist, since everything else a provider sends is noise at best and
-//! a leak at worst. Provider-generated ids become deterministic placeholders
-//! across the whole file, so a re-recorded cassette answers the same
-//! interactions without a hand-edit pass. [`scan_for_secrets`] then reads a
-//! finished file for anything that must never be committed, and the
+//! an allowlist and never carry a sensitive mark's value either, since
+//! everything else a provider sends is noise at best and a leak at worst.
+//! Provider-generated ids become deterministic placeholders across the whole
+//! file, so a re-recorded cassette answers the same interactions without a
+//! hand-edit pass. [`scan_for_secrets`] then reads a finished file for
+//! anything that must never be committed, and the
 //! recorder refuses to write a file it flags.
 //!
 //! Two layers share one policy: [`scrub`] runs over recorded
@@ -17,6 +19,8 @@
 //! read a live [`TransportRequest`](crate::transport::TransportRequest) or
 //! [`TransportResponse`] the way a recording would — without touching it,
 //! since a recording transport forwards the exchange as it came.
+
+use std::borrow::Cow;
 
 use crate::transport::{Header, TransportResponse};
 
@@ -32,16 +36,20 @@ pub const CASSETTE_KEY: &str = "cassette-key";
 
 /// Request header names that must never appear in a cassette.
 ///
-/// These carry credentials verbatim, so a recording never keeps them and
-/// the scrubber removes any that slip through — the safety scan then flags
-/// the file if one somehow survived both.
+/// These carry credentials verbatim, so a recording never keeps them and the
+/// scrubber removes any that slip through — the safety scan then flags the file
+/// if one somehow survived both.
+/// The AWS signature headers (`x-amz-*`) are dropped by the same rule, since
+/// they carry session credentials.
 pub const FORBIDDEN_HEADERS: [&str; 4] = ["authorization", "x-api-key", "api-key", "cookie"];
 
 /// Request header names a cassette keeps and replay matches by value.
 ///
-/// The recording rule captured exactly these; everything else a client
-/// sends is ignored on replay, and anything recorded here that a client
-/// builds differently misses.
+/// The recording rule captured exactly these; everything else a client sends is
+/// ignored on replay, and anything recorded here that a client builds
+/// differently misses.
+/// The list is deliberately two names long: each is load-bearing for the wire,
+/// and every other header is a credential or noise.
 pub const REQUEST_HEADER_ALLOWLIST: [&str; 2] = ["content-type", "accept"];
 
 /// Response headers preserved in a cassette.
@@ -54,22 +62,36 @@ pub const RESPONSE_HEADER_ALLOWLIST: [&str; 2] = ["content-type", "retry-after"]
 
 /// Query parameter names whose values are scrubbed to [`CASSETTE_KEY`].
 ///
-/// Gemini-style APIs put the credential in the query string, so unlike
-/// headers these are recorded (replay matches them) — the value is
-/// rewritten to the fixed dummy, which replay clients also use.
-pub const SENSITIVE_QUERY_PARAMS: [&str; 3] = ["key", "api_key", "token"];
+/// Gemini-style APIs put the credential in the query string, so unlike headers
+/// these are recorded (replay matches them) — the value is rewritten to the
+/// fixed dummy, which replay clients also use.
+/// A client configured with [`CASSETTE_KEY`] sends the recorded bytes, which
+/// is what makes a query credential matchable at all.
+/// The names are the wire tap's, so a credential is the same set of names to
+/// the scrubber, the miss message, and the tap. A name is matched after one
+/// round of percent-decoding, with tab, line feed, and carriage return
+/// ignored as a URL parser ignores them; one escaped more than once is not
+/// matched, and its value is kept for a person to review.
+pub const SENSITIVE_QUERY_PARAMS: [&str; 6] =
+    ["key", "api_key", "apikey", "token", "access_token", "sig"];
 
 /// Prefixes of provider-generated ids replaced with deterministic
 /// placeholders during recording.
 ///
-/// Message, call, and completion ids differ between two recordings of the
-/// same exchange, so replay matching would drift on every re-take;
-/// substituting a stable placeholder per prefix keeps a re-recorded
-/// cassette answering the same interactions without a hand-edit pass.
+/// Message, call, and completion ids differ between two recordings of the same
+/// exchange, so replay matching would drift on every re-take; substituting a
+/// stable placeholder per prefix keeps a re-recorded cassette answering the
+/// same interactions without a hand-edit pass.
+/// Discovery and replacement share one token grammar (`is_id_byte`), so an
+/// id-shaped suffix inside a longer client word is never touched.
 pub const GENERATED_ID_PREFIXES: [&str; 5] = ["msg_", "call_", "cmpl-", "chatcmpl-", "resp_"];
 
-/// The request-header names a recording must drop: the forbidden set, plus
-/// every AWS signature header, which carries session credentials.
+/// The request-header names a recording must drop.
+///
+/// Every AWS signature header is dropped with the forbidden set, since it
+/// carries session credentials.
+/// Names are compared without regard to case, as a client may spell them either
+/// way.
 fn is_forbidden_header(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     FORBIDDEN_HEADERS.contains(&name.as_str()) || name.starts_with("x-amz-")
@@ -77,14 +99,84 @@ fn is_forbidden_header(name: &str) -> bool {
 
 /// Whether a query parameter's value is a credential.
 ///
-/// By name, against [`SENSITIVE_QUERY_PARAMS`], case-insensitively.
+/// By name, against [`SENSITIVE_QUERY_PARAMS`], case-insensitively, with the
+/// name read as the carrier's URL parser reads it: tab, line feed, and
+/// carriage return ignored, since a parser strips them from a URL before it
+/// is sent and `access_\ttoken` reaches the provider as `access_token`; and
+/// the name's percent-escapes decoded once for the comparison, since a client
+/// may spell `access%5Ftoken` or `%61pi_key` and the wire treats it as the
+/// same name.
+/// The bytes are removed before the decoding as well, since the parser removes
+/// them before it decodes: `%6\t1pi_key` is `api_key` to the provider.
+/// A name escaped more than once (`%2561pi_key`) is not recognised — the
+/// scrubber decodes once, as a URL parser does — and its value is kept, which
+/// is one of the reasons a cassette's query values are reviewed before it is
+/// shared. A match's value becomes [`CASSETTE_KEY`] on the way into a
+/// cassette, while the recorded pair keeps the name as it was spelled.
 fn is_sensitive_query(name: &str) -> bool {
-    SENSITIVE_QUERY_PARAMS.contains(&name.to_ascii_lowercase().as_str())
+    let spelled = without_ignored_bytes(name);
+    spells_sensitive_name(&spelled)
+        || percent_decoded(&spelled).is_some_and(|decoded| spells_sensitive_name(&decoded))
+}
+
+/// `name` with the bytes a URL parser removes from a URL before it reads
+/// anything: tab, line feed, and carriage return.
+///
+/// Removed ahead of both comparisons, raw and decoded, because the parser
+/// removes them ahead of both: `%6\t1pi_key` is `%61pi_key` on the wire and
+/// `api_key` once decoded. Only the comparison sees this spelling — the
+/// recorded pair keeps the name as the client sent it.
+fn without_ignored_bytes(name: &str) -> String {
+    name.chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect()
+}
+
+/// Whether `name` is one of [`SENSITIVE_QUERY_PARAMS`], case-insensitively
+/// and with tab, line feed, and carriage return ignored.
+///
+/// Read the same way on the decoded name, so an escape that decodes to one
+/// of those bytes (`%09`) is treated conservatively. A value under such a
+/// name is scrubbed, never kept on the ground that a provider would see the
+/// byte.
+fn spells_sensitive_name(name: &str) -> bool {
+    let spelled: String = name
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    SENSITIVE_QUERY_PARAMS.contains(&spelled.as_str())
+}
+
+/// `name` with its percent-escapes decoded, for comparison against the
+/// sensitive names alone.
+///
+/// An escape that is not two hex digits, or decoded bytes that are not UTF-8,
+/// answer `None`, and the caller compares the name as spelled: a name the
+/// client could not have meant as an escape is not one. The decoded text is
+/// never recorded or matched — only the sensitive-name comparison sees it.
+fn percent_decoded(name: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(name.len());
+    let mut bytes = name.as_bytes().iter().copied();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = bytes.next().and_then(|b| char::from(b).to_digit(16))?;
+            let low = bytes.next().and_then(|b| char::from(b).to_digit(16))?;
+            let value = high.checked_mul(16)?.checked_add(low)?;
+            out.push(u8::try_from(value).ok()?);
+        } else {
+            out.push(byte);
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// One header as the pair a cassette keeps.
 ///
-/// Name and value as sent; a header's sensitive mark never enters a file.
+/// Name and value as sent; a header's sensitive mark never enters a file,
+/// because a header that carries one never reaches this function — both keep
+/// passes drop it whole, mark and value.
+/// The pair is what the cassette's YAML spells as a `{name, value}` map.
 fn pair_of(header: &Header) -> Pair {
     Pair {
         name: header.name.clone(),
@@ -92,13 +184,83 @@ fn pair_of(header: &Header) -> Pair {
     }
 }
 
-/// The path a URL routes on: everything before its `?`.
+/// The path a URL routes on: what follows the authority, before the `?`.
 ///
-/// The query is matched pair by pair instead, so a reordered query still
-/// hits; a URL without one is all path.
+/// A cassette records and matches the path alone — the host is where the
+/// recording was made, never where it replays — so a request to another host
+/// for the same path hits. The query is matched pair by pair instead, so a
+/// reordered query still hits; a URL spelled without a scheme is taken to be
+/// a path already, and a URL whose authority ends the string routes on `/`.
+/// Every slash between the scheme and the authority is skipped, as a URL
+/// parser skips them, and the authority ends at the first slash after it —
+/// so `https:////user:pw@host/v1`, which a parser reads as a request to
+/// `host` carrying the userinfo `user:pw`, routes on `/v1`, and the userinfo
+/// never reaches a recorded path or a miss message.
+/// For the schemes a parser reads with backslashes as slashes (`http`,
+/// `https`, `ws`, `wss`, `ftp`) a backslash is a separator and becomes the
+/// slash the carrier routes on, so `https:\\host\v1\chat` records
+/// `/v1/chat` and a request spelled either way replays the other's cassette;
+/// an encoded byte is left alone, since `%5C` is a backslash to the provider
+/// and not a separator. Other schemes keep their path verbatim after `//`,
+/// which is the only spelling that gives them an authority.
 #[must_use]
-pub fn path_of(url: &str) -> &str {
-    url.split('?').next().unwrap_or(url)
+pub fn path_of(url: &str) -> Cow<'_, str> {
+    let without_query = url.split('?').next().unwrap_or(url);
+    let Some((scheme, rest)) = without_query.split_once(':') else {
+        return Cow::Borrowed(without_query);
+    };
+    let backslash_is_slash = is_special_scheme(scheme);
+    let Some(after_authority) = authority_rest(scheme, rest, backslash_is_slash) else {
+        return Cow::Borrowed(without_query);
+    };
+    let end = if backslash_is_slash {
+        after_authority.find(['/', '\\'])
+    } else {
+        after_authority.find('/')
+    };
+    let path = end.map_or("/", |at| after_authority.get(at..).unwrap_or("/"));
+    if !backslash_is_slash || !path.contains('\\') {
+        return Cow::Borrowed(path);
+    }
+    Cow::Owned(path.replace('\\', "/"))
+}
+
+/// What follows the scheme's separators — the authority and then the path —
+/// for a URL that has an authority, or `None` when it has none to read.
+///
+/// A special scheme's separators are any run of `/` and `\\`. Any other
+/// scheme has an authority only behind exactly `//`, and `scheme:path`
+/// without it is a path of its own, which the caller returns as it came.
+fn authority_rest<'a>(scheme: &str, rest: &'a str, backslash_is_slash: bool) -> Option<&'a str> {
+    if !is_scheme(scheme) {
+        return None;
+    }
+    if backslash_is_slash {
+        return (rest.starts_with('/') || rest.starts_with('\\'))
+            .then(|| rest.trim_start_matches(['/', '\\']));
+    }
+    rest.strip_prefix("//")
+}
+
+/// Whether `scheme` is one a URL parser reads with backslashes as slashes.
+///
+/// The five the WHATWG spec calls special, compared without regard to case.
+/// Only for these does [`path_of`](path_of) turn a backslash into the
+/// slash the carrier routes on; elsewhere a backslash is an ordinary byte.
+fn is_special_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "ws" | "wss" | "ftp"
+    )
+}
+
+/// Whether `scheme` can be a scheme at all: not empty, and letters, digits,
+/// `+`, `-` and `.` only.
+fn is_scheme(scheme: &str) -> bool {
+    !scheme.is_empty()
+        && scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
 }
 
 /// The query pairs of `url` as it spells them, in order, values untouched.
@@ -121,8 +283,12 @@ pub fn query_pairs(url: &str) -> Vec<(String, String)> {
         })
 }
 
-/// The query pairs of `url` as a cassette records them: sensitive values
-/// replaced by [`CASSETTE_KEY`], everything else verbatim.
+/// The query pairs of `url` as a cassette records them.
+///
+/// Sensitive values replaced by [`CASSETTE_KEY`], everything else verbatim and
+/// in URL order.
+/// A miss message spells these names and elides every value, so no query
+/// value reaches an error.
 #[must_use]
 pub fn scrubbed_query(url: &str) -> Vec<Pair> {
     query_pairs(url)
@@ -143,20 +309,29 @@ pub fn scrubbed_query(url: &str) -> Vec<Pair> {
 ///
 /// A credential-bearing header never enters the result whatever its name
 /// spells, so the file cannot carry one for the safety scan to find.
+/// A header on the allowlist whose name is forbidden — a leak in the recording
+/// rule — is dropped by the same pass, and so is one the host marked
+/// [`sensitive`](Header::sensitive): the mark is the host's own word that the
+/// value is a credential, and the cassette honours it over the name.
 #[must_use]
 pub fn keep_request_headers(headers: &[Header]) -> Vec<Pair> {
     headers
         .iter()
         .filter(|header| {
-            REQUEST_HEADER_ALLOWLIST.contains(&header.name.to_ascii_lowercase().as_str())
+            !header.sensitive
+                && REQUEST_HEADER_ALLOWLIST.contains(&header.name.to_ascii_lowercase().as_str())
                 && !is_forbidden_header(&header.name)
         })
         .map(pair_of)
         .collect()
 }
 
-/// The response-header pairs a cassette keeps from `response`: the response
-/// allowlist, nothing else.
+/// The response-header pairs a cassette keeps from `response`.
+///
+/// The response allowlist, nothing else; the response itself is read, never
+/// rewritten, since a recording transport forwards it.
+/// The header-list form is [`keep_response_header_pairs`], for a recorder that
+/// has not built the response yet.
 #[must_use]
 pub fn keep_response_headers(response: &TransportResponse) -> Vec<Pair> {
     keep_response_header_pairs(&response.headers)
@@ -165,21 +340,26 @@ pub fn keep_response_headers(response: &TransportResponse) -> Vec<Pair> {
 /// The response-header pairs a cassette keeps from `headers`: the response
 /// allowlist, nothing else.
 ///
-/// The header-list form, for a recorder that reads a response's body before
-/// it has a [`TransportResponse`] to hand over.
+/// The header-list form, for a recorder that reads a response's body before it
+/// has a [`TransportResponse`] to hand over.
+/// Names are compared without regard to case, so a provider's `Content-Type` is
+/// kept as readily as `content-type`, and a header the host marked
+/// [`sensitive`](Header::sensitive) is dropped whatever its name, as on the
+/// request side.
 #[must_use]
 pub fn keep_response_header_pairs(headers: &[Header]) -> Vec<Pair> {
     headers
         .iter()
         .filter(|header| {
-            RESPONSE_HEADER_ALLOWLIST.contains(&header.name.to_ascii_lowercase().as_str())
+            !header.sensitive
+                && RESPONSE_HEADER_ALLOWLIST.contains(&header.name.to_ascii_lowercase().as_str())
         })
         .map(pair_of)
         .collect()
 }
 
-/// Redact real data, never invent data: apply the scrub policy to a
-/// recorded exchange set.
+/// Redact real data, never invent data: apply the scrub policy to a recorded
+/// exchange set.
 ///
 /// Three passes, in order: response headers are filtered to the allowlist
 /// (request headers were never recorded beyond it); forbidden request-header
@@ -187,6 +367,10 @@ pub fn keep_response_header_pairs(headers: &[Header]) -> Vec<Pair> {
 /// provider-generated ids are renamed to deterministic placeholders
 /// **consistently across the whole file** — an id the engine copies from one
 /// response into a later request keeps matching after the rename.
+/// The order matters because the rename table is built from the response
+/// bodies after the allowlist pass, so a dropped header can never contribute
+/// an id. Each pass reads only what the earlier ones left, so a cassette
+/// scrubbed twice reads the same as once.
 pub fn scrub(interactions: &mut [Interaction]) {
     filter_response_headers(interactions);
     scrub_request_pairs(interactions);
@@ -229,18 +413,22 @@ pub fn scan_for_secrets(text: &str) -> Vec<String> {
     ] {
         let mut from = 0;
         while let Some(found) = text.get(from..).and_then(|rest| rest.find(needle)) {
-            let start = from.saturating_add(found).saturating_add(needle.len());
+            let needle_start = from.saturating_add(found);
+            let start = needle_start.saturating_add(needle.len());
+            let mid_token = text
+                .as_bytes()
+                .get(needle_start.wrapping_sub(1))
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-');
+            if mid_token {
+                from = start;
+                continue;
+            }
             let run: String = text.get(start..).map_or_else(Default::default, |rest| {
                 rest.chars()
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
                     .collect()
             });
-            let needle_start = from.saturating_add(found);
-            let mid_token = text
-                .as_bytes()
-                .get(needle_start.wrapping_sub(1))
-                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-');
-            if run.len() >= 16 && !mid_token {
+            if run.len() >= 16 {
                 violations.push(format!("{what} present ({needle}{run})"));
                 break;
             }
@@ -252,9 +440,10 @@ pub fn scan_for_secrets(text: &str) -> Vec<String> {
 
 /// Drop every response header outside the allowlist.
 ///
-/// `content-type` and `retry-after` are load-bearing for replay (the SSE
-/// parser keys off the first, the retry machinery parses the second); every
-/// other header a provider sends is noise at best and a leak at worst.
+/// `content-type` and `retry-after` are load-bearing for replay (the SSE parser
+/// keys off the first, the retry machinery parses the second); every other
+/// header a provider sends is noise at best and a leak at worst.
+/// A recording that left response headers out keeps them out.
 fn filter_response_headers(interactions: &mut [Interaction]) {
     for interaction in interactions {
         if let Some(headers) = interaction.then.header.take() {
@@ -272,9 +461,11 @@ fn filter_response_headers(interactions: &mut [Interaction]) {
 
 /// Remove forbidden request headers and rewrite sensitive query values.
 ///
-/// The recording rule only ever captured the request allowlist, so this
-/// pass is the belt to that braces: a forbidden name found here means the
-/// allowlist leaked, and the safety scan flags the file as well.
+/// The recording rule only ever captured the request allowlist, so this pass is
+/// the belt to that braces: a forbidden name found here means the allowlist
+/// leaked, and the safety scan flags the file as well.
+/// Sensitive query values are rewritten rather than dropped because replay
+/// matches them.
 fn scrub_request_pairs(interactions: &mut [Interaction]) {
     for interaction in interactions {
         if let Some(headers) = interaction.when.header.take() {
@@ -307,6 +498,8 @@ fn scrub_request_pairs(interactions: &mut [Interaction]) {
 /// (where the provider mints them) and mapped to `<prefix>cassette_<n>` —
 /// deterministic across recordings of the same scenario, unique within the
 /// file.
+/// Discovery happens before any rewrite, so the table is built from the
+/// original bytes.
 fn collect_id_renames(interactions: &[Interaction]) -> Vec<(String, String)> {
     let mut renames = Vec::new();
     for interaction in interactions {
@@ -359,13 +552,13 @@ fn apply_id_renames(interactions: &mut [Interaction], renames: &[(String, String
     }
 }
 
-/// The byte class an id is made of — the single definition shared by
-/// discovery and replacement, so the two can never disagree about what a
-/// token is.
+/// The byte class an id is made of — the single definition shared by discovery
+/// and replacement, so the two can never disagree about what a token is.
 ///
 /// ASCII word characters only: a preceding multi-byte character's
 /// continuation byte falls outside the class, which is exactly the boundary
-/// semantics the id grammar needs.
+/// semantics the id grammar needs. The class is a predicate on bytes, so no
+/// UTF-8 sequence ever looks like part of an id.
 fn is_id_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
 }

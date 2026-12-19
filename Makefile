@@ -45,6 +45,7 @@ check-features:
 	cargo check --features wire-tap,openai,vector_index --tests
 	cargo check --features wire-tap --tests
 	cargo check --no-default-features --features cassette --tests
+	cargo check --features cassette,openai,testing --tests
 	cargo check --no-default-features --features pdf --tests
 	cargo check --features providers --tests
 

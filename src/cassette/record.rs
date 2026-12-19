@@ -10,13 +10,18 @@
 //! whose text carries a secret and otherwise writes atomically, so a failed
 //! or refused write leaves no half file behind.
 
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::error::recover_guard;
 use crate::transport::{Header, TransportRequest};
 
-use super::format::{CassetteError, CassetteFile, FORMAT_VERSION, Interaction, ThenSpec, WhenSpec};
+use super::format::{
+    CassetteError, CassetteFile, FORMAT_VERSION, Interaction, Pair, ThenSpec, WhenSpec,
+};
 use super::replay::method_name;
 use super::scrub::{
     keep_request_headers, keep_response_header_pairs, path_of, scan_for_secrets, scrub,
@@ -27,19 +32,56 @@ use super::scrub::{
 ///
 /// Exchanges are recorded in the order they were served; the recorder never
 /// reads a credential and never writes until asked to.
+/// The transport-facing entry, `record_exchange`, takes the parts a
+/// recording transport kept, so a live exchange is never rewritten to be
+/// recorded.
 #[derive(Debug)]
 pub struct Recorder {
     /// The provider the exchanges are recorded against.
     ///
     /// Names the wire dialect, and selects the contract headers a replay of the
     /// finished cassette asserts by presence.
+    /// It is read from the directory the cassette will sit in, so a recording
+    /// and its replay agree.
     provider: String,
     /// The exchanges so far, in order.
     ///
-    /// Unscrubbed as recorded; [`finish`](Recorder::finish) scrubs the set into a
+    /// Unscrubbed as recorded; [`finish`](Recorder::finish) scrubs the set into
+    /// a
     /// file. Shared behind a mutex so a transport can record from the task that
     /// served the exchange.
     interactions: Mutex<Vec<Interaction>>,
+
+    /// Held by [`write`](Self::write) for its whole duration.
+    ///
+    /// One recorder can have two writers — a host publishing through the
+    /// handle while a `to_file` transport's drop publishes the same path — and
+    /// both stage into one sibling file. Under this lock they take turns, so
+    /// they never share the staging file and never commit out of order: the
+    /// snapshot is taken under the lock too, and the recorder only grows, so
+    /// the last writer to take it publishes the fullest cassette.
+    publishing: Mutex<()>,
+
+    /// The exchanges refused or lost so far, for the write to refuse an
+    /// incomplete capture.
+    ///
+    /// Counted as [`record_exchange`](Self::record_exchange) refuses them, a
+    /// binary body each, and as [`refuse_exchange`](Self::refuse_exchange)
+    /// counts one the carrier failed to finish; the live exchange those belong
+    /// to goes on, so only this count says the capture grew a hole. Read by
+    /// [`refusals`](Self::refusals) and by [`write`](Self::write), which
+    /// refuses to publish the rest as the whole session.
+    refused: AtomicUsize,
+
+    /// Whether a write through this recorder has published a cassette.
+    ///
+    /// Set by the write that succeeded, whichever caller it served — a host
+    /// through the handle, or a transport's drop. Read by
+    /// [`write_or_retire`](Self::write_or_retire), which retires the cassette
+    /// at the path after a failed drop-time write only while this is unset:
+    /// once the session has published, what is at the path is its own, not a
+    /// stale one's.
+    published: AtomicBool,
 }
 
 impl Recorder {
@@ -47,11 +89,15 @@ impl Recorder {
     ///
     /// Recording is the caller's act: nothing is read or written until
     /// [`record`](Self::record) and [`write`](Self::write) are called.
+    /// The provider is kept for the finished file's header.
     #[must_use]
     pub fn new(provider: impl Into<String>) -> Self {
         Self {
             provider: provider.into(),
             interactions: Mutex::new(Vec::new()),
+            publishing: Mutex::new(()),
+            refused: AtomicUsize::new(0),
+            published: AtomicBool::new(false),
         }
     }
 
@@ -78,24 +124,60 @@ impl Recorder {
         response_headers: &[Header],
         body: &[u8],
     ) -> Result<(), CassetteError> {
-        let request_body = text_or_binary(&request.body)?;
-        let response_body = text_or_binary(body)?;
         let query = scrubbed_query(&request.url);
         let headers = keep_request_headers(&request.headers);
         let response_headers = keep_response_header_pairs(response_headers);
-        let interaction = Interaction {
-            when: WhenSpec {
+        self.record_exchange(
+            WhenSpec {
                 method: Some(method_name(request.method).to_string()),
                 path: Some(path_of(&request.url).to_string()),
                 query_param: (!query.is_empty()).then_some(query),
                 header: (!headers.is_empty()).then_some(headers),
-                body: request_body,
+                body: None,
                 body_base64: None,
             },
+            &request.body,
+            status,
+            &response_headers,
+            body,
+        )
+    }
+
+    /// Record one exchange from its already-kept parts: the request's `when`
+    /// with its body still to read, and the response as read.
+    ///
+    /// The transport-facing entry, for a recording transport that scrubbed the
+    /// request head when it forwarded and holds the body as it was read back.
+    ///
+    /// # Errors
+    ///
+    /// [`CassetteError::BinaryBody`] when either body is not UTF-8 text;
+    /// nothing is recorded for the exchange in that case, and the refusal is
+    /// counted — a later [`write`](Self::write) refuses the capture as
+    /// incomplete rather than publish a cassette the exchange is missing
+    /// from.
+    pub(crate) fn record_exchange(
+        &self,
+        mut when: WhenSpec,
+        request_body: &[u8],
+        status: u16,
+        response_headers: &[Pair],
+        body: &[u8],
+    ) -> Result<(), CassetteError> {
+        let (request, response) = match (request_text(request_body), text_or_binary(body)) {
+            (Ok(request), Ok(response)) => (request, response),
+            (Err(error), _) | (_, Err(error)) => {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                return Err(error);
+            }
+        };
+        when.body = Some(request);
+        let interaction = Interaction {
+            when,
             then: ThenSpec {
                 status: Some(status),
-                header: (!response_headers.is_empty()).then_some(response_headers),
-                body: response_body,
+                header: (!response_headers.is_empty()).then_some(response_headers.to_vec()),
+                body: response,
                 body_base64: None,
             },
         };
@@ -103,9 +185,48 @@ impl Recorder {
         Ok(())
     }
 
+    /// The exchanges the recorder has refused so far.
+    ///
+    /// A binary body each, refused by name while the live exchange went on,
+    /// and an exchange the carrier failed to finish, which the live reader saw
+    /// as an error. A host that wants to know whether its capture is whole
+    /// compares this with zero before trusting the cassette; a nonzero count
+    /// makes [`write`](Self::write) refuse.
+    #[must_use]
+    pub fn refusals(&self) -> usize {
+        self.refused.load(Ordering::Relaxed)
+    }
+
+    /// Count an exchange the capture lost: one the carrier failed to finish.
+    ///
+    /// Nothing was recorded for it — the live reader got the error — and the
+    /// count is what tells a publisher, the drop-time write or a host through
+    /// [`write`](Self::write), that the capture is incomplete, exactly as a
+    /// binary refusal does, so the rest is never published as the whole.
+    pub(crate) fn refuse_exchange(&self) {
+        self.refused.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether nothing has been recorded.
+    ///
+    /// The drop-time writer consults it, so a session that never reached the
+    /// provider writes no empty cassette.
+    /// It answers before any scrub, so an exchange the recorder will later
+    /// refuse still counts as recorded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        recover_guard(self.interactions.lock()).is_empty()
+    }
+
     /// The cassette so far, scrubbed: credentials dropped or replaced,
     /// generated ids renamed to placeholders across the whole file, and the
-    /// provider's contract headers named for whoever replays it.
+    /// provider named for whoever replays it.
+    ///
+    /// Scrubbing happens here rather than per exchange because the id renames
+    /// must be consistent across the whole file; the recorder holds the raw
+    /// exchanges until then.
+    /// The recorder itself is left as it was, so a host can finish more than
+    /// once.
     #[must_use]
     pub fn finish(&self) -> CassetteFile {
         let mut interactions = recover_guard(self.interactions.lock()).clone();
@@ -123,16 +244,65 @@ impl Recorder {
     /// never be committed is refused with the findings and nothing is
     /// written. Otherwise the text lands in a sibling temporary file that is
     /// renamed over `path`, so a reader never sees a partial cassette and a
-    /// failed write leaves the previous file as it was.
+    /// failed write leaves the previous file as it was. The staging file is
+    /// created exclusively under a name of its own, so a write never touches
+    /// a file it did not create.
+    /// Writes through one recorder take turns, so a host's own write and a
+    /// transport's drop-time write to the same path never share the staging
+    /// file nor publish out of order: whichever takes the lock last carries
+    /// every exchange recorded before it.
+    /// A capture the recorder refused or lost an exchange of is not published
+    /// at all: the cassette would be missing it, and a reader could not tell.
     ///
     /// # Errors
     ///
-    /// [`CassetteError::Secrets`] when the scrubbed text still carries a
-    /// secret; [`CassetteError::Parse`] when it does not serialize;
-    /// [`CassetteError::Io`] when the directory, the temporary file, or the
-    /// rename fails.
+    /// [`CassetteError::IncompleteCapture`] when the recorder refused or lost
+    /// an exchange, whatever else was recorded; [`CassetteError::Secrets`] when
+    /// the scrubbed text still carries a secret; [`CassetteError::Parse`]
+    /// when it does not serialize; [`CassetteError::Io`] when the directory,
+    /// the temporary file, or the rename fails.
     pub fn write(&self, path: impl AsRef<Path>) -> Result<(), CassetteError> {
-        let path = path.as_ref();
+        let _turn = recover_guard(self.publishing.lock());
+        self.write_under_turn(path.as_ref())
+    }
+
+    /// [`write`](Self::write) for the drop-time publisher: the write, and —
+    /// when it is refused or fails — `retire` run under the same turn, and
+    /// only while this recorder has published nothing.
+    ///
+    /// The drop-time writer removes the cassette at the path so a stale one is
+    /// not replayed as this run's. Run outside the turn, that removal could
+    /// take a cassette a host had just published through the handle in the gap
+    /// after the failure; under the turn the two cannot interleave. And a
+    /// cassette this recorder published — the host's own, before the drop — is
+    /// not a stale one, so it is never retired: `retire` is not run once a
+    /// write through this recorder has succeeded. What it returned is handed
+    /// back for the caller to spell into its notice, and `None` when it did
+    /// not run.
+    pub(crate) fn write_or_retire<R>(
+        &self,
+        path: &Path,
+        retire: impl FnOnce() -> R,
+    ) -> (Result<(), CassetteError>, Option<R>) {
+        let _turn = recover_guard(self.publishing.lock());
+        let result = self.write_under_turn(path);
+        if result.is_err() && !self.published.load(Ordering::Acquire) {
+            return (result, Some(retire()));
+        }
+        (result, None)
+    }
+
+    /// The write itself, under a turn of the publishing lock the caller holds.
+    ///
+    /// # Errors
+    ///
+    /// As [`write`](Self::write): the capture incomplete, a secret in the
+    /// scrubbed text, a serialization failure, or an I/O failure.
+    fn write_under_turn(&self, path: &Path) -> Result<(), CassetteError> {
+        let refused = self.refused.load(Ordering::Relaxed);
+        if refused != 0 {
+            return Err(CassetteError::IncompleteCapture { refused });
+        }
         let yaml = self.finish().to_yaml()?;
         let violations = scan_for_secrets(&yaml);
         if !violations.is_empty() {
@@ -141,18 +311,207 @@ impl Recorder {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let temporary = temporary_sibling(path);
-        std::fs::write(&temporary, yaml)?;
-        if let Err(error) = std::fs::rename(&temporary, path) {
-            let _unused = std::fs::remove_file(&temporary);
-            return Err(error.into());
-        }
+        StagingFile::create(path)?.persist(path, yaml.as_bytes())?;
+        self.published.store(true, Ordering::Release);
         Ok(())
     }
 }
 
-/// `bytes` as the text a cassette keeps: `Some` for non-empty UTF-8, `None`
-/// for an empty body.
+/// The file [`Recorder::write`] stages a cassette in, created for one
+/// publication and never shared.
+///
+/// A hidden directory beside the target under a short name of its own — the
+/// process id and a counter, never the target's name, so no length limit on
+/// the target can make the staging name too long — created exclusively, and
+/// owner-only from the moment it exists where the platform has such a mode,
+/// with the staged file inside it and the handle to that file kept.
+/// Reservation,
+/// write, rename, and cleanup all act on entries only this writer can reach:
+/// the bytes go through the handle that reserved the file, the rename moves
+/// the file out of a directory nobody else names, and the cleanup removes the
+/// directory and nothing else, disarmed once the rename has taken the file.
+/// So a write never touches a file it did not create, two writers never share
+/// a staging entry, and a failed write leaves nothing behind. The rename that
+/// publishes it stays on one filesystem, so a reader never sees a partial
+/// cassette.
+#[derive(Debug)]
+struct StagingFile {
+    /// The staging directory, ours alone until the cleanup.
+    ///
+    /// Created exclusively beside the target by [`create`](Self::create). It
+    /// is removed by `drop` with whatever is inside it, unless the rename took
+    /// the file and [`persist`](Self::persist) removed the empty directory.
+    directory: PathBuf,
+
+    /// The staged file's path, inside the staging directory, until the rename
+    /// takes it.
+    ///
+    /// A name nobody else spells, in a directory nobody else names. The
+    /// rename that publishes it takes it from here.
+    path: PathBuf,
+
+    /// The handle the exclusive create returned, kept through the write.
+    ///
+    /// Owned from reservation to publication. What is written is the file
+    /// that was reserved, and nothing that arrived at its path since.
+    handle: std::fs::File,
+
+    /// Whether the rename has published the file, which disarms the cleanup.
+    ///
+    /// Set by [`persist`](Self::persist) once the rename succeeds. After
+    /// that there is nothing of this writer's left to remove.
+    published: bool,
+}
+
+impl StagingFile {
+    /// Create the staging file beside `target`, in a directory of its own.
+    ///
+    /// The directory's name carries the process id and a counter, and it is
+    /// created exclusively, so no two writers share one and an existing
+    /// entry is never opened: a name already taken is skipped, never reused.
+    /// Its mode is set at creation and never after, so no reader enters it by
+    /// the process's umask. The file inside is created exclusively in turn.
+    ///
+    /// # Errors
+    ///
+    /// [`CassetteError::Io`] when the directory or the file cannot be created,
+    /// or when every staging name tried is already taken.
+    fn create(target: &Path) -> Result<Self, CassetteError> {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let beside = target
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        for _ in 0..64 {
+            let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+            let directory =
+                beside.join(format!(".cassette-{}.{serial}.staging", std::process::id()));
+            match create_private_dir(&directory) {
+                Ok(()) => return Self::inside(directory),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(CassetteError::Io(std::io::Error::other(
+            "every staging name beside the cassette was already taken",
+        )))
+    }
+
+    /// The staged file, created exclusively inside `directory`.
+    ///
+    /// Named `staged`, which only this writer reaches: the directory around
+    /// it is this writer's alone.
+    ///
+    /// # Errors
+    ///
+    /// [`CassetteError::Io`] when the file cannot be created; the directory is
+    /// removed again.
+    fn inside(directory: PathBuf) -> Result<Self, CassetteError> {
+        let path = directory.join("staged");
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(handle) => Ok(Self {
+                directory,
+                path,
+                handle,
+                published: false,
+            }),
+            Err(error) => {
+                let _unused = std::fs::remove_dir(&directory);
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Write `bytes` through the reserved handle and rename the file over
+    /// `target`.
+    ///
+    /// The rename is the publication: a reader of `target` sees either the
+    /// previous file or the whole of the new one, never a part. The directory
+    /// the file left is empty and ours, and goes with it.
+    ///
+    /// # Errors
+    ///
+    /// [`CassetteError::Io`] when the write or the rename fails; the staging
+    /// directory is removed again, and `target` is as it was.
+    fn persist(mut self, target: &Path, bytes: &[u8]) -> Result<(), CassetteError> {
+        self.handle.write_all(bytes)?;
+        std::fs::rename(&self.path, target)?;
+        self.published = true;
+        let _unused = std::fs::remove_dir(&self.directory);
+        Ok(())
+    }
+}
+
+impl Drop for StagingFile {
+    /// Remove the staging directory, unless the rename has already taken the
+    /// file.
+    ///
+    /// Only an unpublished directory is this writer's to remove. A published
+    /// file has left it, and whatever is there since is not ours.
+    fn drop(&mut self) {
+        if !self.published {
+            let _unused = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+}
+
+/// Create `path` as a directory only the owner can enter, from the moment it
+/// exists.
+///
+/// The staged cassette is the session's text before anyone has reviewed it,
+/// so the directory around it is owner-only by construction rather than by
+/// the process's umask: the mode is set at creation, never after, so there is
+/// no window in which the entry is readable and empty. An entry already there
+/// is reported as it is by an exclusive create, for the caller to skip.
+///
+/// # Errors
+///
+/// [`std::io::Error`] when the directory cannot be created — an entry already
+/// there included, as [`ErrorKind::AlreadyExists`] — and nothing is created
+/// on any other failure.
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+/// Create `path` as a directory, on a platform with no owner-only mode to set.
+///
+/// # Errors
+///
+/// [`std::io::Error`] when the directory cannot be created, an entry already
+/// there included.
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(path)
+}
+
+/// The request body as the `when` side records it: its text, and an explicit
+/// empty string when there are no bytes at all.
+///
+/// A recording never omits the request body, because an omitted `body` is
+/// the format's spelling for "any body" — the looseness a hand-written
+/// fixture may want and a recording must never assume, since a request that
+/// grew a body would replay the old response. An empty body is recorded as
+/// the empty string and matched byte for byte like any other.
+///
+/// # Errors
+///
+/// [`CassetteError::BinaryBody`] when the bytes are not UTF-8.
+fn request_text(bytes: &[u8]) -> Result<String, CassetteError> {
+    std::str::from_utf8(bytes)
+        .map(str::to_string)
+        .map_err(|_| CassetteError::BinaryBody)
+}
+
+/// `bytes` as the response text a cassette keeps: `Some` for non-empty UTF-8,
+/// `None` for an empty body.
+///
+/// An empty response body is `None`, the format's spelling for no body at
+/// all; responses are served and never matched, so nothing turns on the
+/// difference, and a request body is spelled by [`request_text`] instead.
+/// Text is kept verbatim, placeholders and all; the scrub's renames happen at
+/// [`finish`](Recorder::finish).
 ///
 /// # Errors
 ///
@@ -166,12 +525,53 @@ fn text_or_binary(bytes: &[u8]) -> Result<Option<String>, CassetteError> {
         .map_err(|_| CassetteError::BinaryBody)
 }
 
-/// The temporary file [`Recorder::write`] stages a cassette in: a hidden
-/// sibling of `path`, so the rename that publishes it stays on one
-/// filesystem.
-fn temporary_sibling(path: &Path) -> PathBuf {
-    let name = path
-        .file_name()
-        .map_or_else(Default::default, |name| name.to_string_lossy().into_owned());
-    path.with_file_name(format!(".{name}.tmp"))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_staging_file_removes_only_what_it_did_not_publish() {
+        let directory = tempfile::tempdir().expect("a scratch directory writes");
+        let target = directory.path().join("cassette.yaml");
+        let unpublished = StagingFile::create(&target).expect("a staging file creates");
+        let staging_directory = unpublished.directory.clone();
+        assert!(
+            staging_directory.is_dir(),
+            "the staged file lives in a directory of its own"
+        );
+        drop(unpublished);
+        assert!(
+            !staging_directory.exists(),
+            "dropped unpublished, the whole staging directory goes"
+        );
+
+        let mut published = StagingFile::create(&target).expect("a staging file creates");
+        published.published = true;
+        let arrived = published.directory.join("someone-else's");
+        std::fs::write(&arrived, "not ours").expect("a file arrives in the staging directory");
+        drop(published);
+        assert_eq!(
+            std::fs::read_to_string(&arrived).expect("it reads"),
+            "not ours",
+            "once published the cleanup is disarmed: whatever is in the staging directory is not ours to remove"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staging_directory_is_owner_only_from_the_moment_it_exists() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().expect("a scratch directory writes");
+        let target = directory.path().join("cassette.yaml");
+        let staging = StagingFile::create(&target).expect("a staging file creates");
+        let mode = std::fs::metadata(&staging.directory)
+            .expect("the staging directory is there")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o700,
+            "owner-only: no group or other bit, whatever the umask would have given a plain create_dir"
+        );
+    }
 }

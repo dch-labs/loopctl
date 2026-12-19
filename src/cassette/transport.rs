@@ -178,9 +178,15 @@ impl RecordingTransport {
     /// the wire's contract headers.
     /// A body still unread at that point is recorded as read up to its last
     /// chunk; a refused or failed write is announced on stderr, the one
-    /// channel a drop has.
+    /// channel a drop has, and removes the cassette that was already at
+    /// `path`, so a stale one is never replayed as this run's.
     /// Nothing is written when nothing was recorded, so a session that never
-    /// reached the provider leaves no empty cassette.
+    /// reached the provider leaves no empty cassette — and whatever was at
+    /// `path` stays.
+    /// Publication is reported to nobody: a host that must know the cassette
+    /// at `path` is this session's, because it replays it next, uses
+    /// [`new`](Self::new) and [`Recorder::write`], which returns the refusal
+    /// or the failure.
     ///
     /// One recording session owns a path at a time. A session that still
     /// holds a send or a body publishes when the last of them is gone, so a
@@ -379,6 +385,9 @@ impl Flush {
     /// commit a snapshot out of order. A body arriving during a write waits
     /// for the lock, then puts the cassette back in the pipeline, and the
     /// rewrite that follows carries every exchange.
+    /// A write that fails removes the cassette that was already at the path:
+    /// nobody is told of the failure but stderr, and the one thing worse than
+    /// no cassette is the previous run's served as this one's.
     fn write_if_done(&self) {
         let mut state = recover_guard(self.state.lock());
         if state.transport_alive || state.bodies != 0 || state.written {
@@ -392,8 +401,9 @@ impl Flush {
             return;
         }
         if let Err(error) = self.recorder.write(path) {
+            let _unused = std::fs::remove_file(path);
             eprintln!(
-                "cassette: the recording was not written to {}: {}",
+                "cassette: the recording was not written to {}: {}; an earlier cassette there, if any, was removed so it is not replayed as this run's",
                 path.display(),
                 refusal_summary(&error)
             );

@@ -932,13 +932,17 @@ async fn test_the_authoritys_userinfo_never_reaches_a_cassette_or_a_miss() {
 #[test]
 fn test_writes_through_one_recorder_take_turns_on_the_staging_file() {
     // Two writers on one recorder — a host publishing through the handle while
-    // a `to_file` transport's drop publishes the same path — stage into one
-    // sibling file. Unserialized, one writer's rename takes the file the other
-    // is still writing, and the second rename finds nothing to publish.
+    // a `to_file` transport's drop publishes the same path. Each stages under
+    // a name of its own, so they cannot share a staging file; what the
+    // recorder's lock still owes is order — no writer commits a snapshot
+    // older than one already published — and order is visible from outside:
+    // a staging file exists only while its writer holds the lock, so while
+    // one writer's staging file is on disk, no other writer's is.
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let directory = scratch();
     let path = directory.path().join("openai").join("turns.yaml");
     let recorder = Arc::new(Recorder::new("openai"));
-    let big = "x".repeat(2 * 1024);
+    let big = "x".repeat(4 * 1024);
     for _ in 0..16 {
         recorder
             .record(
@@ -949,6 +953,24 @@ fn test_writes_through_one_recorder_take_turns_on_the_staging_file() {
             )
             .expect("a text exchange records");
     }
+    let stop = Arc::new(AtomicBool::new(false));
+    let overlaps = Arc::new(AtomicUsize::new(0));
+    let watcher = {
+        let stop = Arc::clone(&stop);
+        let overlaps = Arc::clone(&overlaps);
+        let beside = path
+            .parent()
+            .expect("the cassette has a directory")
+            .to_path_buf();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                let staged = staged_files_in(&beside, ".turns.yaml.");
+                if staged > 1 {
+                    overlaps.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        })
+    };
     let barrier = Arc::new(std::sync::Barrier::new(16));
     let writers: Vec<_> = (0..16)
         .map(|_| {
@@ -957,7 +979,7 @@ fn test_writes_through_one_recorder_take_turns_on_the_staging_file() {
             let barrier = Arc::clone(&barrier);
             std::thread::spawn(move || {
                 barrier.wait();
-                for _ in 0..3 {
+                for _ in 0..4 {
                     recorder
                         .write(&path)
                         .expect("every write lands: the writers take turns");
@@ -968,10 +990,133 @@ fn test_writes_through_one_recorder_take_turns_on_the_staging_file() {
     for writer in writers {
         writer.join().expect("a writer did not panic");
     }
+    stop.store(true, Ordering::Release);
+    watcher.join().expect("the watcher did not panic");
+    assert_eq!(
+        overlaps.load(Ordering::Acquire),
+        0,
+        "two staging files were on disk at once: the writers did not take turns"
+    );
     let file = loopctl::cassette::CassetteFile::read(&path).expect("the published cassette parses");
     assert_eq!(file.interactions.len(), 16, "and it carries every exchange");
-    let staging = path.with_file_name(".turns.yaml.tmp");
-    assert!(!staging.exists(), "no staging file is left behind");
+    assert_eq!(
+        staged_files_in(
+            path.parent().expect("the cassette has a directory"),
+            ".turns.yaml."
+        ),
+        0,
+        "no staging file is left behind"
+    );
+}
+
+/// How many files in `directory` are staging files whose name starts with
+/// `prefix`.
+///
+/// Counted by listing, since a staging file's name is nobody's to predict.
+fn staged_files_in(directory: &std::path::Path, prefix: &str) -> usize {
+    std::fs::read_dir(directory)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    name.starts_with(prefix) && name.ends_with(".tmp")
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+#[test]
+fn test_the_staging_file_never_touches_a_file_it_did_not_create() {
+    // A deterministic staging name is a name some other file may already
+    // have: the previous scheme would have truncated `.<name>.tmp` on its
+    // first write and renamed the replacement away, destroying whatever sat
+    // there. The staging file is created exclusively under a name of its own
+    // now, so whatever sits at the old name is nobody's to touch.
+    let directory = scratch();
+    let path = directory.path().join("openai").join("bystander.yaml");
+    let bystander = path.with_file_name(".bystander.yaml.tmp");
+    std::fs::write(&bystander, "someone else's artifact").expect("the bystander writes");
+    let recorder = Recorder::new("openai");
+    recorder
+        .record(
+            &chat_request("{}"),
+            200,
+            &[Header::new("content-type", "text/event-stream")],
+            b"ok",
+        )
+        .expect("a text exchange records");
+    recorder.write(&path).expect("a clean cassette writes");
+    assert_eq!(
+        std::fs::read_to_string(&bystander).expect("the bystander reads"),
+        "someone else's artifact",
+        "a file the write did not create is left exactly as it was"
+    );
+    assert_eq!(
+        loopctl::cassette::CassetteFile::read(&path)
+            .expect("the cassette parses")
+            .interactions
+            .len(),
+        1,
+        "and the cassette is published beside it"
+    );
+    let leftovers: Vec<String> =
+        std::fs::read_dir(path.parent().expect("the cassette has a directory"))
+            .expect("the directory lists")
+            .filter_map(Result::ok)
+            .map(|entry| {
+                let name = entry.file_name();
+                name.to_string_lossy().into_owned()
+            })
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+    assert_eq!(
+        leftovers,
+        vec![".bystander.yaml.tmp".to_string()],
+        "the only `.tmp` beside the cassette is the bystander itself: nothing of the write's is left"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_a_cassette_name_that_is_not_unicode_publishes_under_its_own_bytes() {
+    // The staging name used to come from a lossy spelling of the file name, so
+    // two names that differed only in bytes no `str` spells staged to one
+    // file. It is built from the name's own bytes now, and a cassette under
+    // such a name publishes and reads back like any other.
+    use std::os::unix::ffi::OsStringExt;
+    let directory = scratch();
+    let path = directory
+        .path()
+        .join("openai")
+        .join(std::ffi::OsString::from_vec(b"bad\xFF.yaml".to_vec()));
+    let recorder = Recorder::new("openai");
+    recorder
+        .record(
+            &chat_request("{}"),
+            200,
+            &[Header::new("content-type", "text/event-stream")],
+            b"ok",
+        )
+        .expect("a text exchange records");
+    recorder
+        .write(&path)
+        .expect("a clean cassette writes under its own bytes");
+    assert_eq!(
+        loopctl::cassette::CassetteFile::read(&path)
+            .expect("it reads back under the same bytes")
+            .interactions
+            .len(),
+        1
+    );
+    let staged = std::fs::read_dir(directory.path().join("openai"))
+        .expect("the directory lists")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+        .count();
+    assert_eq!(staged, 0, "and nothing is left staged beside it");
 }
 
 #[cfg(feature = "testing")]
@@ -1037,47 +1182,217 @@ async fn test_from_env_is_off_by_default_and_replay_without_inner() {
     assert_eq!(transport.name(), "cassette-record");
 }
 
-#[cfg(all(feature = "testing", unix))]
+#[tokio::test]
+async fn test_a_backslashed_url_records_the_path_the_carrier_routes_on() {
+    // For an http(s) URL a parser reads a backslash as a slash, so a client
+    // that spells `https:\\host\v1\chat` sends `/v1/chat`. The recording has
+    // to route on that same path — only the first backslash used to be
+    // normalized — or the canonical replay request finds no route.
+    let directory = scratch();
+    let path = directory.path().join("openai").join("backslashed.yaml");
+    let backslashed =
+        "https:\\\\api.openai.com\\v1\\chat\\completions?alt=sse&key=AIzaRealKey0123456789";
+    let canonical = "https://replay.invalid/v1/chat/completions?alt=sse&key=cassette-key";
+    let headers = [
+        ("authorization", "Bearer anything"),
+        ("content-type", "application/json"),
+    ];
+    let recorder = Arc::new(Recorder::new("openai"));
+    let recording = RecordingTransport::new(sse_carrier(sse_chunks()), Arc::clone(&recorder));
+    let mut recorded = recording
+        .send(post(backslashed, &headers, "{}"))
+        .await
+        .expect("the inner carrier answers");
+    read_body(&mut recorded).await;
+    recorder.write(&path).expect("a clean cassette writes");
+    let file = std::fs::read_to_string(&path).expect("the cassette reads");
+    assert!(
+        file.contains("path: /v1/chat/completions"),
+        "every backslash is recorded as the slash the carrier routes on: {file}"
+    );
+
+    let replay = ReplayTransport::from_path(&path).expect("the cassette reads back");
+    let mut served = replay
+        .send(post(canonical, &headers, "{}"))
+        .await
+        .expect("the canonical path replays the backslashed recording");
+    let body = String::from_utf8(read_body(&mut served).await).expect("the SSE is text");
+    assert!(
+        body.contains("\"content\":\"Hello\""),
+        "and is served the recording's body: {body}"
+    );
+}
+
+#[tokio::test]
+async fn test_a_recorded_empty_request_body_drifts_when_the_replay_sends_one() {
+    // An empty request body used to be recorded as an absent matcher, and an
+    // absent matcher matches any body — so a client that grew a body replayed
+    // the old response. A recording spells the empty body out, and the replay
+    // compares it byte for byte.
+    let directory = scratch();
+    let path = directory.path().join("openai").join("empty.yaml");
+    let headers = [
+        ("authorization", "Bearer anything"),
+        ("content-type", "application/json"),
+    ];
+    let recorder = Arc::new(Recorder::new("openai"));
+    let recording = RecordingTransport::new(sse_carrier(sse_chunks()), Arc::clone(&recorder));
+    let mut recorded = recording
+        .send(post(
+            "https://api.openai.com/v1/chat/completions?alt=sse&key=AIzaRealKey0123456789",
+            &headers,
+            "",
+        ))
+        .await
+        .expect("the inner carrier answers");
+    read_body(&mut recorded).await;
+    recorder.write(&path).expect("a clean cassette writes");
+    let file = std::fs::read_to_string(&path).expect("the cassette reads");
+    assert!(
+        file.contains("body: ''"),
+        "the empty request body is spelled out, not left out: {file}"
+    );
+
+    let replay = ReplayTransport::from_path(&path).expect("the cassette reads back");
+    let url = "https://replay.invalid/v1/chat/completions?alt=sse&key=cassette-key";
+    let mut served = replay
+        .send(post(url, &headers, ""))
+        .await
+        .expect("the empty request replays");
+    read_body(&mut served).await;
+    let grown = expect_miss(
+        replay.send(post(url, &headers, "{}")).await,
+        "a body where none was recorded is a drift, not a match",
+    );
+    assert!(
+        grown.to_string().contains("body mismatch"),
+        "and is named as one: {grown}"
+    );
+}
+
+#[tokio::test]
+async fn test_a_refused_drop_time_write_removes_the_earlier_cassette_so_it_is_not_replayed_as_this_runs()
+ {
+    // The drop-time write reports a refusal on stderr and to nobody else. An
+    // earlier cassette left at the path would then replay as this run's
+    // recording; it is removed instead, so the next replay fails to find a
+    // cassette rather than silently serving the previous run.
+    let directory = scratch();
+    let path = directory.path().join("openai").join("stale.yaml");
+    let earlier = Recorder::new("openai");
+    earlier
+        .record(
+            &chat_request("{}"),
+            200,
+            &[Header::new("content-type", "text/event-stream")],
+            b"the earlier run",
+        )
+        .expect("a text exchange records");
+    earlier.write(&path).expect("the earlier cassette writes");
+    let inner: Arc<dyn HttpTransport> = ScriptedTransport::shared(vec![Scripted::status(
+        200,
+        vec![Header::new("content-type", "text/event-stream")],
+        "the server echoed: Authorization: Bearer sk-abcdefghijklmnopqrstuvwxyz0123",
+    )]);
+    let recording = RecordingTransport::to_file(inner, &path);
+    let mut response = recording
+        .send(chat_request("{}"))
+        .await
+        .expect("the inner carrier answers");
+    read_body(&mut response).await;
+    drop(response);
+    drop(recording);
+    assert!(
+        !path.exists(),
+        "the refused publication leaves no cassette at the path, least of all the earlier run's"
+    );
+}
+
+#[tokio::test]
+async fn test_a_session_that_records_nothing_leaves_the_earlier_cassette_as_it_was() {
+    let directory = scratch();
+    let path = directory.path().join("openai").join("quiet.yaml");
+    let earlier = Recorder::new("openai");
+    earlier
+        .record(
+            &chat_request("{}"),
+            200,
+            &[Header::new("content-type", "text/event-stream")],
+            b"the earlier run",
+        )
+        .expect("a text exchange records");
+    earlier.write(&path).expect("the earlier cassette writes");
+    let before = std::fs::read_to_string(&path).expect("the earlier cassette reads");
+    let recording = RecordingTransport::to_file(sse_carrier(sse_chunks()), &path);
+    drop(recording);
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("the earlier cassette still reads"),
+        before,
+        "a session that never reached the provider neither writes nor removes"
+    );
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn test_from_env_with_an_undecodable_switch_value_replays_like_a_typo() {
     // A process can hold a variable as bytes no `str` spells. Read as
     // "unset", such a value would hand a replay-intended host its live
     // carrier; it has to read as a value, and every value but `record`
-    // replays.
+    // replays. Holding such bytes soundly means setting them before the
+    // process starts — `set_var` is `unsafe` against every reader the test
+    // binary cannot account for — so the parent re-runs this test in a child
+    // with the variable in place, and the child is where the assertions run.
     use std::os::unix::ffi::OsStringExt;
-
-    let directory = scratch();
-    let path = directory.path().join("openai").join("undecodable.yaml");
-    let recorder = Recorder::new("openai");
-    recorder
-        .record(
-            &chat_request("{}"),
-            200,
-            &[Header::new("content-type", "text/event-stream")],
+    const CHILD: &str = "LOOPCTL_TEST_UNDECODABLE_SWITCH_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let directory = scratch();
+        let path = directory.path().join("openai").join("undecodable.yaml");
+        let recorder = Recorder::new("openai");
+        recorder
+            .record(
+                &chat_request("{}"),
+                200,
+                &[Header::new("content-type", "text/event-stream")],
+                b"ok",
+            )
+            .expect("a text exchange records");
+        recorder.write(&path).expect("a clean cassette writes");
+        let transport =
+            loopctl::cassette::Cassette::from_env(&path, Some(sse_carrier(sse_chunks())))
+                .expect("an undecodable value is not an error")
+                .expect("and is not an absence: the host's own carrier is never installed by bytes it could not decode");
+        assert_eq!(
+            transport.name(),
+            "cassette-replay",
+            "it replays, exactly as a typo does"
+        );
+        let mut response = transport
+            .send(replay_request("{}"))
+            .await
+            .expect("it replays");
+        assert_eq!(
+            read_body(&mut response).await,
             b"ok",
-        )
-        .expect("a text exchange records");
-    recorder.write(&path).expect("a clean cassette writes");
-
-    let env = loopctl::testing::EnvGuard::acquire(&["LOOPCTL_CASSETTE"]);
-    let bytes = std::ffi::OsString::from_vec(vec![b'r', 0xFF, b'e', b'p', b'l', b'a', b'y']);
-    env.set_os("LOOPCTL_CASSETTE", &bytes);
-    let transport = loopctl::cassette::Cassette::from_env(&path, Some(sse_carrier(sse_chunks())))
-        .expect("an undecodable value is not an error")
-        .expect("and is not an absence: the host's own carrier is never installed by bytes it could not decode");
-    assert_eq!(
-        transport.name(),
-        "cassette-replay",
-        "it replays, exactly as a typo does"
-    );
-    let mut response = transport
-        .send(replay_request("{}"))
-        .await
-        .expect("it replays");
-    assert_eq!(
-        read_body(&mut response).await,
-        b"ok",
-        "served from the file the switch named"
+            "served from the file the switch named"
+        );
+        return;
+    }
+    let status =
+        std::process::Command::new(std::env::current_exe().expect("the test binary has a path"))
+            .args([
+                "--exact",
+                "test_from_env_with_an_undecodable_switch_value_replays_like_a_typo",
+            ])
+            .env(CHILD, "1")
+            .env(
+                "LOOPCTL_CASSETTE",
+                std::ffi::OsString::from_vec(vec![b'r', 0xFF, b'e', b'p', b'l', b'a', b'y']),
+            )
+            .status()
+            .expect("the child test binary runs");
+    assert!(
+        status.success(),
+        "the child's assertions held; its output is above"
     );
 }
 

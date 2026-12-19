@@ -103,6 +103,9 @@ pub struct WhenSpec {
     /// differently than the recorded request misses the replay.
     /// A miss is a [`Miss::BodyMismatch`](crate::cassette::Miss::BodyMismatch)
     /// naming how many recorded interactions shared the request's route.
+    /// A field left out matches any request body — the looseness a
+    /// hand-written fixture may want — which is why a recording never leaves
+    /// it out: a request with no bytes is recorded as the empty string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
 

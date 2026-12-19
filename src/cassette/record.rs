@@ -10,8 +10,12 @@
 //! whose text carries a secret and otherwise writes atomically, so a failed
 //! or refused write leaves no half file behind.
 
+use std::ffi::OsString;
+use std::fs::OpenOptions;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::recover_guard;
 use crate::transport::{Header, TransportRequest};
@@ -135,7 +139,7 @@ impl Recorder {
         response_headers: &[Pair],
         body: &[u8],
     ) -> Result<(), CassetteError> {
-        when.body = text_or_binary(request_body)?;
+        when.body = Some(request_text(request_body)?);
         let response_body = text_or_binary(body)?;
         let interaction = Interaction {
             when,
@@ -187,7 +191,9 @@ impl Recorder {
     /// never be committed is refused with the findings and nothing is
     /// written. Otherwise the text lands in a sibling temporary file that is
     /// renamed over `path`, so a reader never sees a partial cassette and a
-    /// failed write leaves the previous file as it was.
+    /// failed write leaves the previous file as it was. The staging file is
+    /// created exclusively under a name of its own, so a write never touches
+    /// a file it did not create.
     /// Writes through one recorder take turns, so a host's own write and a
     /// transport's drop-time write to the same path never share the staging
     /// file nor publish out of order: whichever takes the lock last carries
@@ -210,20 +216,115 @@ impl Recorder {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let temporary = temporary_sibling(path);
-        std::fs::write(&temporary, yaml)?;
-        if let Err(error) = std::fs::rename(&temporary, path) {
-            let _unused = std::fs::remove_file(&temporary);
-            return Err(error.into());
+        StagingFile::create(path)?.persist(path, yaml.as_bytes())
+    }
+}
+
+/// The file [`Recorder::write`] stages a cassette in, created for one
+/// publication and never shared.
+///
+/// A hidden sibling of the target, named for the target's own file name —
+/// taken as `OsStr`, never lossily, so two cassette names that differ only in
+/// bytes no `str` spells never collapse onto one staging name — and made
+/// unique with the process id and a counter, then created exclusively. So a
+/// write never touches a file it did not create, whatever sits at a name a
+/// deterministic scheme would have picked, and two writers never share one.
+/// Dropping it before the rename removes it, so a failed write leaves no
+/// staging file behind; the rename that publishes it stays on one filesystem,
+/// so a reader never sees a partial cassette.
+#[derive(Debug)]
+struct StagingFile {
+    /// Where the staged bytes are, until the rename takes them.
+    ///
+    /// A hidden sibling of the target, named by [`create`](Self::create). It
+    /// is removed by `drop` unless the rename took it first.
+    path: PathBuf,
+}
+
+impl StagingFile {
+    /// Create the staging file beside `target`, exclusively.
+    ///
+    /// The name carries the process id and a counter, so no two writers share
+    /// one, and the file is opened with `create_new`, so an existing file is
+    /// never opened: a name already taken is skipped, never truncated.
+    ///
+    /// # Errors
+    ///
+    /// [`CassetteError::Io`] when the file cannot be created, or when every
+    /// staging name tried is already taken.
+    fn create(target: &Path) -> Result<Self, CassetteError> {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let directory = target
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        for _ in 0..64 {
+            let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+            let mut name = OsString::from(".");
+            name.push(target.file_name().unwrap_or_default());
+            name.push(format!(".{}.{serial}.tmp", std::process::id()));
+            let path = directory.join(name);
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Ok(Self { path }),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
         }
+        Err(CassetteError::Io(std::io::Error::other(
+            "every staging name beside the cassette was already taken",
+        )))
+    }
+
+    /// Write `bytes` to the staging file and rename it over `target`.
+    ///
+    /// The rename is the publication: a reader of `target` sees either the
+    /// previous file or the whole of the new one, never a part.
+    ///
+    /// # Errors
+    ///
+    /// [`CassetteError::Io`] when the write or the rename fails; the staging
+    /// file is removed again, and `target` is as it was.
+    fn persist(self, target: &Path, bytes: &[u8]) -> Result<(), CassetteError> {
+        std::fs::write(&self.path, bytes)?;
+        std::fs::rename(&self.path, target)?;
         Ok(())
     }
 }
 
-/// `bytes` as the text a cassette keeps: `Some` for non-empty UTF-8, `None`
-/// for an empty body.
+impl Drop for StagingFile {
+    /// Remove the staging file, unless the rename has already taken it.
+    ///
+    /// A failed write leaves nothing behind. A successful one has nothing
+    /// left to remove.
+    fn drop(&mut self) {
+        let _unused = std::fs::remove_file(&self.path);
+    }
+}
+
+/// The request body as the `when` side records it: its text, and an explicit
+/// empty string when there are no bytes at all.
 ///
-/// An empty body is `None`, the format's spelling for no body at all.
+/// A recording never omits the request body, because an omitted `body` is
+/// the format's spelling for "any body" — the looseness a hand-written
+/// fixture may want and a recording must never assume, since a request that
+/// grew a body would replay the old response. An empty body is recorded as
+/// the empty string and matched byte for byte like any other.
+///
+/// # Errors
+///
+/// [`CassetteError::BinaryBody`] when the bytes are not UTF-8.
+fn request_text(bytes: &[u8]) -> Result<String, CassetteError> {
+    std::str::from_utf8(bytes)
+        .map(str::to_string)
+        .map_err(|_| CassetteError::BinaryBody)
+}
+
+/// `bytes` as the response text a cassette keeps: `Some` for non-empty UTF-8,
+/// `None` for an empty body.
+///
+/// An empty response body is `None`, the format's spelling for no body at
+/// all; responses are served and never matched, so nothing turns on the
+/// difference, and a request body is spelled by [`request_text`] instead.
 /// Text is kept verbatim, placeholders and all; the scrub's renames happen at
 /// [`finish`](Recorder::finish).
 ///
@@ -237,16 +338,4 @@ fn text_or_binary(bytes: &[u8]) -> Result<Option<String>, CassetteError> {
     std::str::from_utf8(bytes)
         .map(|text| Some(text.to_string()))
         .map_err(|_| CassetteError::BinaryBody)
-}
-
-/// The temporary file [`Recorder::write`] stages a cassette in.
-///
-/// A hidden sibling of `path`, so the rename that publishes it stays on one
-/// filesystem and a reader never sees a partial cassette.
-/// A failed rename removes it again.
-fn temporary_sibling(path: &Path) -> PathBuf {
-    let name = path
-        .file_name()
-        .map_or_else(Default::default, |name| name.to_string_lossy().into_owned());
-    path.with_file_name(format!(".{name}.tmp"))
 }

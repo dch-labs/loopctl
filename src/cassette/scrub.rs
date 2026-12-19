@@ -106,22 +106,39 @@ fn is_forbidden_header(name: &str) -> bool {
 /// the name's percent-escapes decoded once for the comparison, since a client
 /// may spell `access%5Ftoken` or `%61pi_key` and the wire treats it as the
 /// same name.
+/// The bytes are removed before the decoding as well, since the parser removes
+/// them before it decodes: `%6\t1pi_key` is `api_key` to the provider.
 /// A name escaped more than once (`%2561pi_key`) is not recognised — the
 /// scrubber decodes once, as a URL parser does — and its value is kept, which
 /// is one of the reasons a cassette's query values are reviewed before it is
 /// shared. A match's value becomes [`CASSETTE_KEY`] on the way into a
 /// cassette, while the recorded pair keeps the name as it was spelled.
 fn is_sensitive_query(name: &str) -> bool {
-    spells_sensitive_name(name)
-        || percent_decoded(name).is_some_and(|decoded| spells_sensitive_name(&decoded))
+    let spelled = without_ignored_bytes(name);
+    spells_sensitive_name(&spelled)
+        || percent_decoded(&spelled).is_some_and(|decoded| spells_sensitive_name(&decoded))
 }
 
-/// Whether `name`, read as a URL parser reads it, is one of
-/// [`SENSITIVE_QUERY_PARAMS`].
+/// `name` with the bytes a URL parser removes from a URL before it reads
+/// anything: tab, line feed, and carriage return.
 ///
-/// Lowercased, and with the tab, line feed, and carriage return a URL parser
-/// strips from a URL removed. Those bytes never reach the provider, so a name
-/// that spells a sensitive name without them is that name.
+/// Removed ahead of both comparisons, raw and decoded, because the parser
+/// removes them ahead of both: `%6\t1pi_key` is `%61pi_key` on the wire and
+/// `api_key` once decoded. Only the comparison sees this spelling — the
+/// recorded pair keeps the name as the client sent it.
+fn without_ignored_bytes(name: &str) -> String {
+    name.chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect()
+}
+
+/// Whether `name` is one of [`SENSITIVE_QUERY_PARAMS`], case-insensitively
+/// and with tab, line feed, and carriage return ignored.
+///
+/// Read the same way on the decoded name, so an escape that decodes to one
+/// of those bytes (`%09`) is treated conservatively. A value under such a
+/// name is scrubbed, never kept on the ground that a provider would see the
+/// byte.
 fn spells_sensitive_name(name: &str) -> bool {
     let spelled: String = name
         .chars()
@@ -179,30 +196,71 @@ fn pair_of(header: &Header) -> Pair {
 /// so `https:////user:pw@host/v1`, which a parser reads as a request to
 /// `host` carrying the userinfo `user:pw`, routes on `/v1`, and the userinfo
 /// never reaches a recorded path or a miss message.
-/// A backslash is a slash to the parser for these schemes, and is one here:
-/// a path the input spells after a backslash comes back with the slash the
-/// carrier routes on, the one spelling that is not a slice of the input.
+/// For the schemes a parser reads with backslashes as slashes (`http`,
+/// `https`, `ws`, `wss`, `ftp`) a backslash is a separator and becomes the
+/// slash the carrier routes on, so `https:\\host\v1\chat` records
+/// `/v1/chat` and a request spelled either way replays the other's cassette;
+/// an encoded byte is left alone, since `%5C` is a backslash to the provider
+/// and not a separator. Other schemes keep their path verbatim after `//`,
+/// which is the only spelling that gives them an authority.
 #[must_use]
 pub fn path_of(url: &str) -> Cow<'_, str> {
     let without_query = url.split('?').next().unwrap_or(url);
     let Some((scheme, rest)) = without_query.split_once(':') else {
         return Cow::Borrowed(without_query);
     };
-    let is_scheme = !scheme.is_empty()
+    let backslash_is_slash = is_special_scheme(scheme);
+    let Some(after_authority) = authority_rest(scheme, rest, backslash_is_slash) else {
+        return Cow::Borrowed(without_query);
+    };
+    let end = if backslash_is_slash {
+        after_authority.find(['/', '\\'])
+    } else {
+        after_authority.find('/')
+    };
+    let path = end.map_or("/", |at| after_authority.get(at..).unwrap_or("/"));
+    if !backslash_is_slash || !path.contains('\\') {
+        return Cow::Borrowed(path);
+    }
+    Cow::Owned(path.replace('\\', "/"))
+}
+
+/// What follows the scheme's separators — the authority and then the path —
+/// for a URL that has an authority, or `None` when it has none to read.
+///
+/// A special scheme's separators are any run of `/` and `\\`. Any other
+/// scheme has an authority only behind exactly `//`, and `scheme:path`
+/// without it is a path of its own, which the caller returns as it came.
+fn authority_rest<'a>(scheme: &str, rest: &'a str, backslash_is_slash: bool) -> Option<&'a str> {
+    if !is_scheme(scheme) {
+        return None;
+    }
+    if backslash_is_slash {
+        return (rest.starts_with('/') || rest.starts_with('\\'))
+            .then(|| rest.trim_start_matches(['/', '\\']));
+    }
+    rest.strip_prefix("//")
+}
+
+/// Whether `scheme` is one a URL parser reads with backslashes as slashes.
+///
+/// The five the WHATWG spec calls special, compared without regard to case.
+/// Only for these does [`path_of`](path_of) turn a backslash into the
+/// slash the carrier routes on; elsewhere a backslash is an ordinary byte.
+fn is_special_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "ws" | "wss" | "ftp"
+    )
+}
+
+/// Whether `scheme` can be a scheme at all: not empty, and letters, digits,
+/// `+`, `-` and `.` only.
+fn is_scheme(scheme: &str) -> bool {
+    !scheme.is_empty()
         && scheme
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
-    if !is_scheme || !(rest.starts_with('/') || rest.starts_with('\\')) {
-        return Cow::Borrowed(without_query);
-    }
-    let authority = rest.trim_start_matches(['/', '\\']);
-    match authority.find(['/', '\\']) {
-        Some(slash) => match authority.get(slash..).unwrap_or("/") {
-            path if path.starts_with('/') => Cow::Borrowed(path),
-            path => Cow::Owned(format!("/{}", path.get(1..).unwrap_or(""))),
-        },
-        None => Cow::Borrowed("/"),
-    }
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
 }
 
 /// The query pairs of `url` as it spells them, in order, values untouched.

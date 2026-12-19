@@ -1023,6 +1023,21 @@ fn test_a_tab_inside_a_sensitive_query_name_does_not_evade_the_scrub() {
         escaped[0].value, CASSETTE_KEY,
         "a line feed spelled as an escape decodes to the same name"
     );
+    let inside_escape = scrubbed_query("https://x/v1/y?%6\t1pi_key=ya29.real-secret-012345&keep=1");
+    assert_eq!(
+        inside_escape[0].value, CASSETTE_KEY,
+        "a tab inside a percent escape is removed before the decoding, as the parser removes it before it decodes: the provider sees api_key"
+    );
+    assert_eq!(
+        inside_escape[0].name, "%6\t1pi_key",
+        "and the recorded pair keeps the spelling as sent"
+    );
+    assert_eq!(inside_escape[1], pair("keep", "1"));
+    let twice = scrubbed_query("https://x/v1/y?%25\t61pi_key=ya29.real-secret-012345");
+    assert_eq!(
+        twice[0].value, "ya29.real-secret-012345",
+        "a name escaped more than once is still the documented limit, tab or no tab"
+    );
     let neighbour = scrubbed_query("https://x/v1/y?key\ts=abc&keep=1");
     assert_eq!(
         neighbour[0],
@@ -1033,6 +1048,7 @@ fn test_a_tab_inside_a_sensitive_query_name_does_not_evade_the_scrub() {
         "https://x/v1/y",
         Some(vec![
             pair("access_\ttoken", "ya29.real-secret-012345"),
+            pair("%6\t1pi_key", "ya29.real-secret-012345"),
             pair("keep", "1"),
         ]),
         None,
@@ -1045,7 +1061,11 @@ fn test_a_tab_inside_a_sensitive_query_name_does_not_evade_the_scrub() {
     let queries = recorded.when.query_param.expect("the query pairs are kept");
     assert_eq!(
         queries,
-        vec![pair("access_\ttoken", CASSETTE_KEY), pair("keep", "1")],
+        vec![
+            pair("access_\ttoken", CASSETTE_KEY),
+            pair("%6\t1pi_key", CASSETTE_KEY),
+            pair("keep", "1")
+        ],
         "the whole-file pass scrubs the same names, so a cassette recorded before the rule is cleaned the same way"
     );
 }
@@ -1073,6 +1093,26 @@ fn test_path_of_skips_the_slashes_after_the_scheme_so_userinfo_stays_out_of_the_
         "a backslash is a slash to the parser, and is one here"
     );
     assert_eq!(
+        path_of("https:\\\\host\\v1\\chat"),
+        "/v1/chat",
+        "every backslash in the path is the slash the carrier routes on, not only the first"
+    );
+    assert_eq!(
+        path_of("https://host/v1%5Cchat"),
+        "/v1%5Cchat",
+        "an encoded backslash is a byte to the provider, and stays encoded"
+    );
+    assert_eq!(
+        path_of("foo://host/a\\b"),
+        "/a\\b",
+        "a scheme a parser reads literally keeps its backslashes"
+    );
+    assert_eq!(
+        path_of("foo:bar"),
+        "foo:bar",
+        "and has no authority without `//`, so its text is a path of its own"
+    );
+    assert_eq!(
         path_of("https:///v1/messages"),
         "/messages",
         "three slashes make `v1` the host, as the parser reads it"
@@ -1081,6 +1121,59 @@ fn test_path_of_skips_the_slashes_after_the_scheme_so_userinfo_stays_out_of_the_
         path_of("v1/messages:latest"),
         "v1/messages:latest",
         "a path with a colon in it is not a scheme and a rest"
+    );
+}
+
+#[test]
+fn test_a_recorded_empty_request_body_is_matched_byte_for_byte_while_an_omitted_one_matches_any() {
+    // A recording that saw no request bytes used to leave the body out, and an
+    // omitted body matches any request — the looseness a hand-written fixture
+    // may want and a recording must never assume. A recording spells the empty
+    // body out; a fixture that leaves it out keeps its meaning.
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    let recorder = Recorder::new("openai");
+    recorder
+        .record(
+            &post("https://x/v1/messages", &headers, ""),
+            200,
+            &[Header::new("content-type", "text/event-stream")],
+            b"ok",
+        )
+        .expect("an empty request body records");
+    let file = recorder.finish();
+    assert_eq!(
+        file.interactions[0].when.body.as_deref(),
+        Some(""),
+        "spelled out as the empty string, not left out"
+    );
+    let index = ReplayIndex::new(file);
+    assert!(
+        index
+            .find(&post("https://x/v1/messages", &headers, ""))
+            .is_ok(),
+        "the empty request replays"
+    );
+    assert_eq!(
+        index.find(&post("https://x/v1/messages", &headers, "{}")),
+        Err(Miss::BodyMismatch { candidates: 1 }),
+        "a body where none was recorded is a drift, not a match"
+    );
+
+    let mut handwritten = interaction("https://x/v1/other", None, None, "", 200, None, "ok");
+    handwritten.when.body = None;
+    let index = ReplayIndex::new(CassetteFile {
+        version: FORMAT_VERSION,
+        provider: "openai".to_string(),
+        interactions: vec![handwritten],
+    });
+    assert!(
+        index
+            .find(&post("https://x/v1/other", &headers, "{}"))
+            .is_ok(),
+        "a fixture that leaves the body out still matches any body: the looseness is the author's to choose"
     );
 }
 

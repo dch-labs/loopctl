@@ -818,9 +818,8 @@ async fn test_a_cancelled_send_releases_its_slot_so_completed_exchanges_publish(
     read_body(&mut first).await;
     drop(first);
 
-    let mut pending = recording.send(chat_request("{}"));
-    assert!(futures::poll!(&mut pending).is_pending());
-    drop(pending);
+    let never_polled = recording.send(chat_request("{}"));
+    drop(never_polled);
     drop(recording);
     let file = loopctl::cassette::CassetteFile::read(&path)
         .expect("a cancelled send released its slot, so the transport's drop published the completed exchange");
@@ -1665,11 +1664,11 @@ async fn test_a_carrier_failure_before_the_headers_leaves_the_capture_incomplete
 }
 
 #[tokio::test]
-async fn test_a_cancelled_send_is_not_a_lost_exchange() {
-    // A send the host cancels — the future dropped before any response — was
-    // never the carrier's failure. Its slot is released in silence: nothing
-    // was lost from a capture the host chose to end, and the count stays at
-    // zero so the completed exchanges still publish.
+async fn test_a_send_dropped_before_its_first_poll_is_not_a_lost_exchange() {
+    // A send the host cancels before the future ever runs never reached the
+    // carrier, so the provider saw nothing. Its slot is released in silence:
+    // nothing was lost from a capture the host chose to end, and the count
+    // stays at zero so the completed exchanges still publish.
     let directory = scratch();
     let path = directory
         .path()
@@ -1683,17 +1682,57 @@ async fn test_a_cancelled_send_is_not_a_lost_exchange() {
         }),
         Arc::clone(&recorder),
     );
-    let mut pending = recording.send(chat_request("{}"));
-    assert!(futures::poll!(&mut pending).is_pending());
-    drop(pending);
+    let never_polled = recording.send(chat_request("{}"));
+    drop(never_polled);
     assert_eq!(
         recorder.refusals(),
         0,
-        "a cancelled send is a silent release, not a lost exchange"
+        "a send that never ran is a silent release, not a lost exchange"
     );
     assert!(
         recorder.write(&path).is_ok(),
         "and a capture that lost nothing still publishes"
+    );
+}
+
+#[tokio::test]
+async fn test_a_send_dropped_while_awaiting_the_headers_counts_as_lost() {
+    // A send the host drops after the future has run — a stream abandoned
+    // while the carrier is still waiting for the response head — may already
+    // have reached the provider, and nothing comes back to say whether it
+    // did. Dropping the future does not establish that no work was done, so
+    // the exchange counts as lost exactly as a returned carrier error does:
+    // the capture is incomplete, and nothing is published as the whole.
+    let directory = scratch();
+    let path = directory
+        .path()
+        .join("openai")
+        .join("abandoned_while_pending.yaml");
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let recorder = Arc::new(Recorder::new("openai"));
+    let recording = RecordingTransport::new(
+        Arc::new(GatedCarrier {
+            gate: Arc::clone(&gate),
+        }),
+        Arc::clone(&recorder),
+    );
+    let mut pending = recording.send(chat_request("{}"));
+    assert!(
+        futures::poll!(&mut pending).is_pending(),
+        "the carrier has the request and has not answered"
+    );
+    drop(pending);
+    assert_eq!(
+        recorder.refusals(),
+        1,
+        "the provider may have observed the request, so the exchange is lost"
+    );
+    assert!(
+        matches!(
+            recorder.write(&path),
+            Err(loopctl::cassette::CassetteError::IncompleteCapture { refused: 1 })
+        ),
+        "and nothing is published as the whole session"
     );
 }
 
@@ -1834,6 +1873,51 @@ async fn test_a_relative_destination_is_bound_when_the_session_is_configured() {
         recording.to_string(),
         format!("cassette-record({})", bound.display()),
         "the destination is the absolute path from the moment the session is configured"
+    );
+}
+
+#[tokio::test]
+async fn test_a_bare_filename_takes_its_provider_from_the_directory_it_lands_in() {
+    // A bare filename is bound against the working directory when the session
+    // is configured, and the provider is read from that bound destination —
+    // the directory its absolute spelling names — so both spellings record
+    // the same wire contract and replay asserts the same header. The working
+    // directory is process-wide and this suite has other tests with relative
+    // paths, so the assertions run in a child whose working directory is the
+    // `openai` directory itself.
+    const CHILD: &str = "LOOPCTL_TEST_BARE_FILENAME_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let recording = RecordingTransport::to_file(sse_carrier(sse_chunks()), "capture.yaml");
+        let mut response = recording
+            .send(chat_request("{}"))
+            .await
+            .expect("the inner carrier answers");
+        read_body(&mut response).await;
+        drop(response);
+        drop(recording);
+        let file = loopctl::cassette::CassetteFile::read("capture.yaml")
+            .expect("the cassette lands in the working directory");
+        assert_eq!(
+            file.provider, "openai",
+            "named for the directory the bound destination sits in, as its \
+             absolute spelling would be"
+        );
+        return;
+    }
+    let directory = scratch();
+    let status =
+        std::process::Command::new(std::env::current_exe().expect("the test binary has a path"))
+            .args([
+                "--exact",
+                "test_a_bare_filename_takes_its_provider_from_the_directory_it_lands_in",
+            ])
+            .env(CHILD, "1")
+            .current_dir(directory.path().join("openai"))
+            .status()
+            .expect("the child test binary runs");
+    assert!(
+        status.success(),
+        "the child's assertions held; its output is above"
     );
 }
 

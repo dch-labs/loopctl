@@ -22,7 +22,7 @@ use std::fmt;
 use crate::transport::{Header, Method, TransportRequest, TransportResponse};
 
 use super::format::{CassetteFile, Interaction, WhenSpec};
-use super::scrub::{path_of, query_pairs};
+use super::scrub::{legacy_query_pairs, path_of, query_pairs};
 
 /// The per-provider contract headers replay asserts are present.
 ///
@@ -248,12 +248,21 @@ impl ReplayIndex {
     /// The positions on the request's route: the recorded method and path, or a
     /// recording that left either open, and every recorded query pair present
     /// in the request with its recorded value.
+    /// A recording whose path carried a fragment — the previous recorder's
+    /// spelling — has the request's pairs read the way that recorder read
+    /// them, so the pairs it saved keep constraining the requests it matches.
     ///
     /// Returned in file order, so the first match is the file's first, and
     /// deduplicated, since the four lookups can hand back one position twice.
     /// Only the query filter narrows them here; headers and body are judged
     /// per candidate in [`find`](Self::find).
-    fn candidates(&self, method: &str, path: &str, query: &[(String, String)]) -> Vec<usize> {
+    fn candidates(
+        &self,
+        method: &str,
+        path: &str,
+        query: &[(String, String)],
+        legacy_query: &[(String, String)],
+    ) -> Vec<usize> {
         let exact = self.routes.get(&Route::of(method, path));
         let any_method = self.routes.get(&Route::of("", path));
         let any_path = self.routes.get(&Route::of(method, ""));
@@ -271,9 +280,17 @@ impl ReplayIndex {
         positions
             .into_iter()
             .filter(|position| {
-                self.interactions
-                    .get(*position)
-                    .is_some_and(|interaction| recorded_query_covered(&interaction.when, query))
+                self.interactions.get(*position).is_some_and(|interaction| {
+                    let legacy = interaction
+                        .when
+                        .path
+                        .as_deref()
+                        .is_some_and(|path| path.contains('#'));
+                    recorded_query_covered(
+                        &interaction.when,
+                        if legacy { legacy_query } else { query },
+                    )
+                })
             })
             .collect()
     }
@@ -300,7 +317,8 @@ impl ReplayIndex {
         let method = method_name(request.method);
         let path = path_of(&request.url);
         let query = query_pairs(&request.url);
-        let candidates = self.candidates(method, &path, &query);
+        let legacy = legacy_query_pairs(&request.url);
+        let candidates = self.candidates(method, &path, &query, &legacy);
         if candidates.is_empty() {
             return Err(Miss::NoRoute);
         }

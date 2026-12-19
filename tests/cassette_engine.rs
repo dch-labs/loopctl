@@ -1265,6 +1265,88 @@ fn test_a_fragment_is_not_part_of_the_recorded_request() {
     );
 }
 
+#[test]
+fn test_a_legacy_recording_whose_path_carried_a_fragment_keeps_its_saved_pairs() {
+    // The previous recorder read a URL's query after the first `?` wherever
+    // it sat — inside a fragment included — and saved those pairs. Its
+    // recording routes on the path alone now, but the request must still be
+    // read the way that recorder read it, or the saved pairs go unsatisfied
+    // and a request that always matched misses. Dropping the pairs instead
+    // would replay requests the recording refused.
+    let recorded = "- when:\n    method: POST\n    path: https://example.test/v1#note\n    query_param:\n    - name: tag\n      value: one\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: ok\n";
+    let index = ReplayIndex::new(
+        CassetteFile::parse(recorded, "openai").expect("the version-1 text parses"),
+    );
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    let found = index
+        .find(&post(
+            "https://example.test/v1#note?tag=one",
+            &headers,
+            "{}",
+        ))
+        .expect("the saved pair, read where that recorder read it, is satisfied");
+    assert_eq!(found.then.body.as_deref(), Some("ok"));
+    assert_eq!(
+        index.find(&post(
+            "https://example.test/v1#note?tag=two",
+            &headers,
+            "{}"
+        )),
+        Err(Miss::NoRoute),
+        "a different value still misses"
+    );
+    assert_eq!(
+        index.find(&post("https://example.test/v1", &headers, "{}")),
+        Err(Miss::NoRoute),
+        "and so does the bare path the recording refused"
+    );
+}
+
+#[test]
+fn test_a_direct_record_refusal_leaves_the_recorder_publishable() {
+    // A host recording through `Recorder::record` decides for itself what to
+    // do with a binary exchange: the refusal is returned to it, nothing is
+    // counted, and the text exchanges it accepted still publish. Only a
+    // recording transport counts its refusals, since nobody is there to
+    // decide.
+    let directory = tempfile::tempdir().expect("a scratch directory writes");
+    let path = directory.path().join("openai").join("chosen.yaml");
+    let recorder = Recorder::new("openai");
+    assert!(
+        matches!(
+            recorder.record(&post("https://x/v1", &[], "{}"), 200, &[], &[0xFF, 0xFE]),
+            Err(CassetteError::BinaryBody)
+        ),
+        "the binary exchange is refused by name"
+    );
+    recorder
+        .record(
+            &post("https://x/v1", &[], "{}"),
+            200,
+            &[Header::new("content-type", "text/event-stream")],
+            b"accepted",
+        )
+        .expect("a text exchange records");
+    assert_eq!(
+        recorder.refusals(),
+        0,
+        "a direct refusal is the caller's to act on, not a hole in the capture"
+    );
+    recorder
+        .write(&path)
+        .expect("the accepted exchanges publish as the whole of what the host chose");
+    assert_eq!(
+        CassetteFile::read(&path)
+            .expect("the cassette reads")
+            .interactions
+            .len(),
+        1
+    );
+}
+
 /// A bare-sequence rendering of `interactions`, for building an index
 /// without touching the disk.
 ///

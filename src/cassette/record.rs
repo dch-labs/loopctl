@@ -109,7 +109,9 @@ impl Recorder {
     /// [`CassetteError::BinaryBody`] when either body is not UTF-8 text: the
     /// format carries text bodies only, and a binary exchange is refused
     /// rather than recorded without its body. Nothing is recorded for the
-    /// exchange in that case.
+    /// exchange in that case, and nothing is counted: the refusal is the
+    /// caller's to act on, so a host that deliberately skips a binary
+    /// exchange can still publish the rest through [`write`](Self::write).
     pub fn record(
         &self,
         request: &TransportRequest,
@@ -145,10 +147,11 @@ impl Recorder {
     /// # Errors
     ///
     /// [`CassetteError::BinaryBody`] when either body is not UTF-8 text;
-    /// nothing is recorded for the exchange in that case, and the refusal is
-    /// counted — a later [`write`](Self::write) refuses the capture as
-    /// incomplete rather than publish a cassette the exchange is missing
-    /// from.
+    /// nothing is recorded for the exchange in that case. The refusal is not
+    /// counted here: a recording transport counts it on the caller's side,
+    /// since nobody is there to decide, while a host through
+    /// [`record`](Self::record) decides for itself whether to publish the
+    /// rest.
     pub(crate) fn record_exchange(
         &self,
         mut when: WhenSpec,
@@ -159,10 +162,7 @@ impl Recorder {
     ) -> Result<(), CassetteError> {
         let (request, response) = match (request_text(request_body), text_or_binary(body)) {
             (Ok(request), Ok(response)) => (request, response),
-            (Err(error), _) | (_, Err(error)) => {
-                recover_guard(self.capture.lock()).refuse();
-                return Err(error);
-            }
+            (Err(error), _) | (_, Err(error)) => return Err(error),
         };
         when.body = Some(request);
         let interaction = Interaction {
@@ -182,9 +182,11 @@ impl Recorder {
 
     /// The exchanges the recorder has refused so far.
     ///
-    /// A binary body each, refused by name while the live exchange went on,
-    /// and an exchange the carrier failed to finish, which the live reader saw
-    /// as an error. A host that wants to know whether its capture is whole
+    /// Counted by a recording transport alone: a binary body it could not
+    /// record, and an exchange the carrier failed to finish, which the live
+    /// reader saw as an error. A direct [`record`](Self::record) that returns
+    /// its refusal does not count, since the caller was told and decides. A
+    /// host that wants to know whether a transport's capture is whole
     /// compares this with zero before trusting the cassette; a nonzero count
     /// makes [`write`](Self::write) refuse.
     #[must_use]
@@ -224,30 +226,45 @@ impl Recorder {
     /// once.
     #[must_use]
     pub fn finish(&self) -> CassetteFile {
-        self.snapshot().0
+        let interactions = recover_guard(self.capture.lock()).interactions.clone();
+        self.scrubbed(interactions)
     }
 
-    /// The exchanges as they stand together with the refusals that precede
-    /// them, read under one lock.
+    /// The exchanges as they stand, provided the capture is complete.
     ///
-    /// What [`write`](Self::write) decides on. The count is the one taken
-    /// with the snapshot, so a refusal that landed before the snapshot
-    /// refuses the write, and one that lands after it cannot have a
-    /// later-recorded exchange inside the snapshot.
-    fn snapshot(&self) -> (CassetteFile, usize) {
+    /// What [`write`](Self::write) decides on. The refusal count is read
+    /// under the capture's lock, and the exchanges are cloned under that
+    /// same lock only when the count is zero: a refusal that landed before
+    /// the read refuses the write without cloning or scrubbing a cassette
+    /// nobody will publish, and one that lands after it cannot have a
+    /// later-recorded exchange inside the snapshot. An incomplete capture
+    /// stays inspectable through [`finish`](Self::finish).
+    ///
+    /// # Errors
+    ///
+    /// The refusals that precede the snapshot, when there are any.
+    fn complete_snapshot(&self) -> Result<CassetteFile, usize> {
         let capture = recover_guard(self.capture.lock());
-        let mut interactions = capture.interactions.clone();
-        let refused = capture.refused;
+        if capture.refused != 0 {
+            return Err(capture.refused);
+        }
+        let interactions = capture.interactions.clone();
         drop(capture);
+        Ok(self.scrubbed(interactions))
+    }
+
+    /// The scrubbed cassette for `interactions`, with the provider named.
+    ///
+    /// The one place a snapshot becomes a file. Every path to one scrubs the
+    /// same way, for the writer and for a host inspecting through
+    /// [`finish`](Self::finish).
+    fn scrubbed(&self, mut interactions: Vec<Interaction>) -> CassetteFile {
         scrub(&mut interactions);
-        (
-            CassetteFile {
-                version: FORMAT_VERSION,
-                provider: self.provider.clone(),
-                interactions,
-            },
-            refused,
-        )
+        CassetteFile {
+            version: FORMAT_VERSION,
+            provider: self.provider.clone(),
+            interactions,
+        }
     }
 
     /// Write the cassette so far to `path`, atomically.
@@ -267,10 +284,11 @@ impl Recorder {
     /// at all: the cassette would be missing it, and a reader could not tell.
     /// The refusal count is read in the same critical section as the
     /// snapshot, so it counts exactly the refusals that precede the snapshot:
-    /// one that landed before it refuses the write, and one that lands after
-    /// it cannot have a later-recorded exchange inside the snapshot. A
-    /// published cassette never carries an exchange recorded after a
-    /// refusal, whoever is still recording.
+    /// one that landed before it refuses the write without cloning or
+    /// scrubbing a cassette nobody will publish, and one that lands after it
+    /// cannot have a later-recorded exchange inside the snapshot. A published
+    /// cassette never carries an exchange recorded after a refusal, whoever
+    /// is still recording.
     ///
     /// # Errors
     ///
@@ -331,10 +349,9 @@ impl Recorder {
     /// As [`write`](Self::write): the capture incomplete, a secret in the
     /// scrubbed text, a serialization failure, or an I/O failure.
     fn write_under_turn(&self, path: &Path) -> Result<(), CassetteError> {
-        let (file, refused) = self.snapshot();
-        if refused != 0 {
-            return Err(CassetteError::IncompleteCapture { refused });
-        }
+        let file = self
+            .complete_snapshot()
+            .map_err(|refused| CassetteError::IncompleteCapture { refused })?;
         let yaml = file.to_yaml()?;
         let violations = scan_for_secrets(&yaml);
         if !violations.is_empty() {
@@ -360,8 +377,11 @@ fn resolved(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// What a [`Recorder`] holds, under one lock: the exchanges so far and the
-/// count of those it refused or lost.
+/// What a [`Recorder`] holds, under one lock.
+///
+/// The exchanges so far and the count of those the capture refused or lost,
+/// in one structure so that a snapshot reads both together. Every field
+/// changes under the recorder's `capture` mutex and nowhere else.
 #[derive(Debug)]
 struct Capture {
     /// The exchanges so far, in order.
@@ -374,11 +394,11 @@ struct Capture {
     /// The exchanges refused or lost so far, for the write to refuse an
     /// incomplete capture.
     ///
-    /// Counted as [`Recorder::record_exchange`] refuses a binary body and as
-    /// [`Recorder::refuse_exchange`] counts one the carrier failed to finish;
-    /// the live exchange those belong to goes on, so only this count says the
-    /// capture grew a hole. Kept beside the exchanges so a snapshot reads
-    /// both at once.
+    /// Counted through [`Recorder::refuse_exchange`] as a recording
+    /// transport refuses a binary body or loses an exchange the carrier
+    /// failed to finish; the live exchange those belong to goes on, so only
+    /// this count says the capture grew a hole. Kept beside the exchanges so
+    /// a snapshot reads both at once.
     refused: usize,
 }
 
@@ -641,15 +661,14 @@ mod tests {
 
     #[test]
     fn a_write_during_a_capture_never_publishes_an_exchange_recorded_after_a_refusal() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        // Two tasks on one recorder: one refuses an exchange and then records
-        // a text exchange, over and over; the other publishes, over and over.
-        // A refusal and the text exchange after it can land anywhere relative
-        // to a write, and a write that answers Ok must never have published
-        // that text exchange: the refusal count is read in the same critical
-        // section as the snapshot, so a refusal that precedes the snapshot
-        // refuses the write, whoever is still recording.
+        // The control is a clean write before any refusal, on this thread.
+        // Then, per round, another thread refuses an exchange and records a
+        // text exchange after it, and hands the round over; the write that
+        // follows must be refused and must leave the control cassette as it
+        // was. A refusal and the exchange recorded after it can land anywhere
+        // relative to a write, on any thread, and a write that answers Ok
+        // must never have published that exchange: the refusal count is read
+        // in the same critical section as the snapshot.
         let recorder = Recorder::new("openai");
         let directory = tempfile::tempdir().expect("a scratch directory writes");
         let path = directory.path().join("capture.yaml");
@@ -660,40 +679,58 @@ mod tests {
             body: b"{}".to_vec(),
             deadline: None,
         };
-        let done = AtomicBool::new(false);
-        let (published, leaked) = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                for _ in 0..4000 {
+        recorder
+            .record(&request, 200, &[], b"before any refusal")
+            .expect("a text exchange records");
+        recorder
+            .write(&path)
+            .expect("a capture with no refusal publishes");
+        let control = std::fs::read_to_string(&path).expect("the control cassette reads");
+        assert!(
+            control.contains("before any refusal"),
+            "the control is a published cassette: {control}"
+        );
+
+        let rounds = 64;
+        let recorder = &recorder;
+        let request = &request;
+        let (exchanged, refused) = std::thread::scope(|scope| {
+            let (handed_over, round) = std::sync::mpsc::channel::<()>();
+            let worker = scope.spawn(move || {
+                for _ in 0..rounds {
                     recorder.refuse_exchange();
                     recorder
-                        .record(&request, 200, &[], b"text after a refusal")
-                        .expect("a text exchange records");
+                        .record(request, 200, &[], b"text after a refusal")
+                        .expect("a text exchange records after a refusal");
+                    handed_over
+                        .send(())
+                        .expect("the writer is listening for the round");
                 }
-                done.store(true, Ordering::Release);
             });
-            let mut published = 0;
-            let mut leaked = 0;
-            while !done.load(Ordering::Acquire) {
-                if recorder.write(&path).is_ok() {
-                    published += 1;
-                    let text =
-                        std::fs::read_to_string(&path).expect("the published cassette reads");
-                    leaked += usize::from(text.contains("text after a refusal"));
-                }
+            let mut refused = 0;
+            for _ in 0..rounds {
+                round.recv().expect("the worker hands every round over");
+                refused += usize::from(matches!(
+                    recorder.write(&path),
+                    Err(CassetteError::IncompleteCapture { .. })
+                ));
             }
-            (published, leaked)
+            worker.join().expect("the worker did not panic");
+            (rounds, refused)
         });
-        assert!(
-            recorder.refusals() >= 1,
-            "the recording task refused exchanges, so the invariant had something to guard"
-        );
-        assert!(
-            published >= 1,
-            "the writing task published, so the invariant had something to check"
+        assert_eq!(
+            recorder.refusals(),
+            exchanged,
+            "every round refused one exchange"
         );
         assert_eq!(
-            leaked, 0,
-            "a published cassette carried an exchange recorded after a refusal"
+            refused, exchanged,
+            "every write after a refusal is refused, whatever thread it ran on"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("the published cassette reads"),
+            control,
+            "and nothing recorded after a refusal was ever published"
         );
     }
 

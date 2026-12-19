@@ -264,6 +264,10 @@ fn is_special_scheme(scheme: &str) -> bool {
 
 /// Whether `scheme` can be a scheme at all: not empty, and letters, digits,
 /// `+`, `-` and `.` only.
+///
+/// The RFC 3986 grammar, so a path with a colon in it is not mistaken for a
+/// scheme and a rest. Only a text that passes this is read as having an
+/// authority at all.
 fn is_scheme(scheme: &str) -> bool {
     !scheme.is_empty()
         && scheme
@@ -281,10 +285,29 @@ fn is_scheme(scheme: &str) -> bool {
 /// stays encoded as the provider's byte.
 #[must_use]
 pub fn query_pairs(url: &str) -> Vec<(String, String)> {
-    url.split('#')
-        .next()
-        .unwrap_or(url)
-        .split_once('?')
+    pairs_after(url.split('#').next().unwrap_or(url))
+}
+
+/// The query pairs of `url` as the previous recorder read them: everything
+/// after the first `?`, wherever it sits, inside a fragment included.
+///
+/// A cassette that recorder wrote keeps the pairs it read this way, so a
+/// replay of a recording whose path carried a fragment reads the request the
+/// same way and the saved pairs still constrain it, instead of the request
+/// losing them to the fragment and missing a route it always matched. No
+/// other lookup uses this spelling: a fragment is not part of a request.
+pub(crate) fn legacy_query_pairs(url: &str) -> Vec<(String, String)> {
+    pairs_after(url)
+}
+
+/// The pairs of the text after its first `?`, split on `&` and the first `=`
+/// of each pair, with no decoding.
+///
+/// The one reading both spellings share, so a pair means the same thing
+/// wherever it was cut from the URL. A pair without `=` keeps an empty
+/// value, and an empty segment is not a pair.
+fn pairs_after(text: &str) -> Vec<(String, String)> {
+    text.split_once('?')
         .map_or_else(Default::default, |(_, query)| {
             query
                 .split('&')

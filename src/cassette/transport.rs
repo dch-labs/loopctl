@@ -179,7 +179,12 @@ impl RecordingTransport {
     /// A relative `path` is resolved against the working directory here, when
     /// the session is configured, and not at teardown: a host that changes
     /// directory before the last release still publishes, or retires, exactly
-    /// where it meant to.
+    /// where it meant to, and a bare filename takes its provider from the
+    /// directory it lands in like any other spelling. Binding fails only when
+    /// the working directory cannot be determined, and then the path is kept
+    /// as given: the drop-time write fails on it and says so, unless the host
+    /// has since moved somewhere it resolves — a host that must be certain
+    /// passes an absolute path.
     /// A body still unread at that point is recorded as read up to its last
     /// chunk. A write the drop cannot complete — a refusal, a failure, or a
     /// capture the recorder refused or lost an exchange of, a carrier failing
@@ -187,8 +192,11 @@ impl RecordingTransport {
     /// one channel a drop has, and the cassette that was already at `path` is
     /// removed when there is one and it can be, never one the session
     /// published to that path through [`recorder`](Self::recorder); the
-    /// notice says which, so a stale one is never silently replayed as this
-    /// run's.
+    /// notice says which. The removal and the notice are best effort: should
+    /// the removal fail while stderr also refuses the notice, the earlier
+    /// cassette stays and nothing is said, so a host that must know
+    /// publication succeeded uses [`new`](Self::new) and [`Recorder::write`]
+    /// and checks its result.
     /// Nothing is written when nothing was recorded and nothing was refused,
     /// so a session that never reached the provider leaves no empty cassette
     /// — and whatever was at `path` stays.
@@ -209,7 +217,7 @@ impl RecordingTransport {
         Self {
             inner,
             flush: Arc::new(Flush::new(
-                Arc::new(Recorder::new(directory_provider(path))),
+                Arc::new(Recorder::new(directory_provider(&bound))),
                 Some(bound),
             )),
         }
@@ -238,17 +246,22 @@ impl HttpTransport for RecordingTransport {
     ) -> BoxSendFuture<Result<TransportResponse, ApiError>> {
         let head = kept_head(&request);
         let request_body = request.body.clone();
-        let slot = self.flush.body_opened();
+        let mut slot = self.flush.body_opened();
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
+            slot.polled = true;
             let TransportResponse {
                 status,
                 headers,
                 body,
             } = match inner.send(request).await {
-                Ok(response) => response,
+                Ok(response) => {
+                    slot.answered = true;
+                    response
+                }
                 Err(error) => {
-                    slot.0.recorder.refuse_exchange();
+                    slot.answered = true;
+                    slot.flush.recorder.refuse_exchange();
                     return Err(error);
                 }
             };
@@ -301,8 +314,12 @@ struct Flush {
     /// the transport when a body does, which is what lets a late body record.
     recorder: Arc<Recorder>,
 
-    /// The cassette written at the end, if any; `None` for a transport built
-    /// with [`RecordingTransport::new`], whose host writes it.
+    /// The cassette written at the end, if any.
+    ///
+    /// `None` for a transport built with [`RecordingTransport::new`], whose
+    /// host writes it itself. Bound to an absolute path by
+    /// [`to_file`](RecordingTransport::to_file) when the session is
+    /// configured, so teardown publishes exactly where it meant to.
     path: Option<PathBuf>,
 
     /// What the write waits on.
@@ -338,14 +355,21 @@ struct FlushState {
     bodies: usize,
 
     /// Set once the cassette has been written, so the second of two releases
-    /// finds nothing to do; cleared again when a body arrives after the
-    /// write, since its exchange still has to reach the file.
+    /// finds nothing to do.
+    ///
+    /// Cleared again when a body arrives after the write, since its exchange
+    /// still has to reach the file. The rewrite that follows carries every
+    /// exchange, the late one included.
     written: bool,
 }
 
 impl Flush {
     /// A flush for `recorder`'s cassette at `path`, if any, with the transport
     /// alive and no body handed out.
+    ///
+    /// The starting state every recording session shares with its first
+    /// slot: nothing outstanding. Were the transport dropped at once, its own
+    /// release would be the one that writes.
     fn new(recorder: Arc<Recorder>, path: Option<PathBuf>) -> Self {
         Self {
             recorder,
@@ -363,17 +387,27 @@ impl Flush {
     /// pipeline.
     ///
     /// The slot handed back releases the count when it drops, so a send
-    /// cancelled before its response arrives releases it too.
+    /// cancelled before its response arrives releases it too. It also tells
+    /// a send that ran and was then abandoned from one that never ran, since
+    /// only the first may have reached the provider.
     fn body_opened(self: &Arc<Self>) -> SendSlot {
         let mut state = recover_guard(self.state.lock());
         state.bodies = state.bodies.saturating_add(1);
         state.written = false;
-        SendSlot(Arc::clone(self))
+        SendSlot {
+            flush: Arc::clone(self),
+            polled: false,
+            answered: false,
+        }
     }
 
     /// A send over — its body dropped, the carrier failed, or the send future
     /// cancelled: write if the transport is gone and nothing else is
     /// outstanding.
+    ///
+    /// Runs from the slot's own drop, so every way a send ends lands here,
+    /// including one nobody polled. The count never goes below zero, so a
+    /// release without a matching open is harmless rather than a panic.
     fn body_closed(&self) {
         let mut state = recover_guard(self.state.lock());
         state.bodies = state.bodies.saturating_sub(1);
@@ -488,8 +522,11 @@ impl fmt::Display for Earlier {
 }
 
 /// Remove the cassette at `path` once this run's publication has failed, so
-/// a stale one is not replayed as this run's — when there is one and it can
-/// be removed, and saying so either way.
+/// a stale one is not replayed as this run's.
+///
+/// Attempted when there is one and it can be removed, and saying so either
+/// way. The outcome rides into the drop-time notice, which never claims a
+/// removal that did not happen.
 fn retire_earlier(path: &Path) -> Earlier {
     match std::fs::remove_file(path) {
         Ok(()) => Earlier::Removed,
@@ -616,13 +653,14 @@ impl TeeBody {
         }
         self.recorded = true;
         let when = self.head.clone();
-        if let Err(error) = self.slot.0.recorder.record_exchange(
+        if let Err(error) = self.slot.flush.recorder.record_exchange(
             when,
             &self.request_body,
             self.status,
             &self.response_headers,
             &self.buffer,
         ) {
+            self.slot.flush.recorder.refuse_exchange();
             announce(format_args!(
                 "cassette: an exchange was not recorded: {error}"
             ));
@@ -643,7 +681,7 @@ impl Stream for TeeBody {
             Poll::Ready(Some(Err(error))) => {
                 if !this.recorded {
                     this.recorded = true;
-                    this.slot.0.recorder.refuse_exchange();
+                    this.slot.flush.recorder.refuse_exchange();
                     announce(format_args!("{MID_BODY_FAILURE_NOTICE}"));
                 }
                 Poll::Ready(Some(Err(error)))
@@ -670,11 +708,34 @@ impl Drop for TeeBody {
 /// what releases the count, so a future cancelled before its response — when
 /// neither the error branch nor the body's drop ever runs — still releases
 /// it, and the final write is never held open by a send nobody is polling.
-struct SendSlot(Arc<Flush>);
+struct SendSlot {
+    /// The flush this slot holds a count on.
+    ///
+    /// Shared with the transport and every other slot it issued. The last
+    /// release is the one that writes, and this is where it counts down.
+    flush: Arc<Flush>,
+
+    /// Whether the send's future was ever polled.
+    ///
+    /// Set the moment the future first runs. A future dropped before that
+    /// never reached the carrier, so the host cancelled a send the provider
+    /// never saw; one dropped after it may have.
+    polled: bool,
+
+    /// Whether the carrier answered — a response head or a returned error.
+    ///
+    /// Set before the head is handed on and before an error is returned. A
+    /// slot that drops with the future already answered is a completed
+    /// exchange, recorded or counted, and not a lost one.
+    answered: bool,
+}
 
 impl Drop for SendSlot {
     fn drop(&mut self) {
-        self.0.body_closed();
+        if self.polled && !self.answered {
+            self.flush.recorder.refuse_exchange();
+        }
+        self.flush.body_closed();
     }
 }
 

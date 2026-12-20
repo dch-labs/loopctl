@@ -190,11 +190,11 @@ impl RecordingTransport {
     /// capture the recorder refused or lost an exchange of, a carrier failing
     /// before its headers or mid-body included — is announced on stderr, the
     /// one channel a drop has, and the cassette that was already at `path` is
-    /// removed when there is one, it reads as a cassette, and it can be —
-    /// never one the session published to that path through
-    /// [`recorder`](Self::recorder), and never a file that is no cassette,
-    /// since a refusal decided from this session's own snapshot says nothing
-    /// about what else the destination may hold; the
+    /// removed when there is one, it is a regular file, it reads as a
+    /// cassette, and it can be — never one the session published to that path
+    /// through [`recorder`](Self::recorder), and never a file that is no
+    /// cassette, since a refusal decided from this session's own snapshot says
+    /// nothing about what else the destination may hold; the
     /// notice says which. The removal and the notice are best effort: should
     /// the removal fail while stderr also refuses the notice, the earlier
     /// cassette stays and nothing is said, so a host that must know
@@ -503,12 +503,15 @@ enum Earlier {
     /// in place; a cassette the host published to some other path says
     /// nothing about this one.
     Published,
-    /// Nothing was removed: what sits at the path does not read as a cassette.
+    /// Nothing was removed: what sits at the path is no regular file that
+    /// reads as a cassette.
     ///
-    /// The destination may hold a file the recording workflow never wrote, and
-    /// a refusal computed from this session's own snapshot says nothing about
-    /// it. It is left in place and named, so the host knows the path still
-    /// holds a file it did not get from a recording.
+    /// The destination may hold a file the recording workflow never wrote, or
+    /// an entry that is not a file at all — a pipe, which would hold the very
+    /// read that decides — and a refusal computed from this session's own
+    /// snapshot says nothing about either. Both are left in place and named,
+    /// so the host knows the path still holds something it did not get from a
+    /// recording.
     Unrecognized,
 }
 
@@ -539,14 +542,25 @@ impl fmt::Display for Earlier {
 /// Remove the cassette at `path` once this run's publication has failed, so
 /// a stale one is not replayed as this run's.
 ///
-/// Only a file that reads as a cassette is removed: the destination may hold
-/// something the recording workflow never wrote, and a refusal decided from
-/// this session's own snapshot was decided before that file was read. A file
-/// that does not read as one is left alone and named. Attempted when there is
-/// a cassette and it can be removed, and saying so either way. The outcome
+/// Only a regular file that reads as a cassette is removed: the destination
+/// may hold something the recording workflow never wrote, and a refusal
+/// decided from this session's own snapshot was decided before that file was
+/// read. The entry's type is checked before it is opened — a pipe or a socket
+/// at the destination would hold the very read that decides, under the locks
+/// the teardown holds — and anything that is not a regular file, or does not
+/// read as a cassette, is left alone and named. Attempted when there is a
+/// cassette and it can be removed, and saying so either way. The outcome
 /// rides into the drop-time notice, which never claims a removal that did not
 /// happen.
 fn retire_earlier(path: &Path) -> Earlier {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => return Earlier::Unrecognized,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Earlier::Absent;
+        }
+        Err(error) => return Earlier::Kept(error),
+    }
     match CassetteFile::read(path) {
         Ok(_) => {}
         Err(CassetteError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1094,6 +1108,17 @@ mod tests {
         std::fs::remove_dir(&path).expect("the directory goes");
         #[cfg(unix)]
         {
+            let socket = std::os::unix::net::UnixListener::bind(&path)
+                .expect("a socket stands in for an entry that is not a regular file");
+            assert!(
+                matches!(retire_earlier(&path), Earlier::Unrecognized),
+                "an entry that is not a regular file is left alone before it is ever opened, so nothing blocks the teardown"
+            );
+            drop(socket);
+            std::fs::remove_file(&path).expect("the socket goes");
+        }
+        #[cfg(unix)]
+        {
             use std::os::unix::fs::PermissionsExt;
             Recorder::new("openai")
                 .write(&path)
@@ -1104,14 +1129,20 @@ mod tests {
             let outcome = retire_earlier(&path);
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755))
                 .expect("the directory is writable again");
-            assert!(
-                matches!(outcome, Earlier::Kept(_)),
-                "a removal that fails is reported, not assumed"
-            );
-            assert!(
-                path.exists(),
-                "and the thing that could not be removed is still there"
-            );
+            // A process with DAC override may unlink in a read-only directory,
+            // and then the removal did happen; the outcome must agree with the
+            // file's state either way.
+            match outcome {
+                Earlier::Kept(_) => assert!(
+                    path.exists(),
+                    "a removal that fails leaves the thing that could not be removed in place"
+                ),
+                Earlier::Removed => assert!(
+                    !path.exists(),
+                    "a removal that succeeds, as it does for a privileged process, leaves nothing behind"
+                ),
+                other => panic!("unexpected retirement outcome: {other}"),
+            }
         }
         assert!(
             Earlier::Absent

@@ -22,7 +22,7 @@ use std::fmt;
 use crate::transport::{Header, Method, TransportRequest, TransportResponse};
 
 use super::format::{CassetteFile, Interaction, WhenSpec};
-use super::scrub::{LegacyKey, legacy_key_of, legacy_query_pairs, path_of, query_pairs};
+use super::scrub::{legacy_key_of, legacy_query_pairs, path_of, query_pairs};
 
 /// The per-provider contract headers replay asserts are present.
 ///
@@ -199,13 +199,12 @@ pub struct ReplayIndex {
     /// absolute URL.
     ///
     /// `None` for a path-only recording, which routes wherever it is
-    /// replayed. `Some` marks a recording the previous recorder made, whose
-    /// lookup compared the URL up to its `?` as one string: such a recording
-    /// keeps its origin — scheme and host, userinfo as spelled — and the
-    /// fragment its saved path carried there, so two hosts, two passwords, or
-    /// two fragments it told apart stay two routes, and its query is read the
-    /// way that recorder read it.
-    legacy_keys: Vec<Option<LegacyKey>>,
+    /// replayed. `Some` is the URL the previous recorder saved, up to its
+    /// `?`, with scheme and host folded and every other byte as it was — the
+    /// string that recorder's lookup compared, so two hosts, two passwords,
+    /// two path spellings, or two fragments it told apart stay two routes, and
+    /// its query is read the way that recorder read it.
+    legacy_keys: Vec<Option<String>>,
 }
 
 impl ReplayIndex {
@@ -274,8 +273,12 @@ impl ReplayIndex {
     /// is held to what that recorder's lookup compared: the request's pairs
     /// read the way it read them, so the pairs it saved keep constraining
     /// the requests it matches, and the request's legacy key equal to its
-    /// own — origin with its userinfo as spelled, and the pre-query fragment.
-    /// A path-only recording routes wherever it is replayed.
+    /// own — the saved URL up to the `?`, scheme and host folded, every other
+    /// byte as it was. A path-only recording routes wherever it is replayed,
+    /// and yields to an exact legacy match: a request spelled as an absolute
+    /// URL is served by the recording made for that URL when there is one, as
+    /// the base's literal lookup served it, and by a path-only recording only
+    /// when there is not.
     ///
     /// Returned in file order, so the first match is the file's first, and
     /// deduplicated, since the four lookups can hand back one position twice.
@@ -287,7 +290,7 @@ impl ReplayIndex {
         path: &str,
         query: &[(String, String)],
         legacy_query: &[(String, String)],
-        request_key: Option<&LegacyKey>,
+        request_key: Option<&str>,
     ) -> Vec<usize> {
         let exact = self.routes.get(&Route::of(method, path));
         let any_method = self.routes.get(&Route::of("", path));
@@ -303,15 +306,20 @@ impl ReplayIndex {
             .collect();
         positions.sort_unstable();
         positions.dedup();
+        let exact = request_key.is_some()
+            && positions.iter().any(|position| {
+                self.legacy_keys.get(*position).and_then(Option::as_deref) == request_key
+            });
         positions
             .into_iter()
             .filter(|position| {
                 self.interactions.get(*position).is_some_and(|interaction| {
-                    let legacy = match self.legacy_keys.get(*position).and_then(Option::as_ref) {
+                    let legacy = match self.legacy_keys.get(*position).and_then(Option::as_deref) {
                         Some(recorded) => match request_key {
                             Some(request) if recorded == request => true,
                             _ => return false,
                         },
+                        None if exact => return false,
                         None => false,
                     };
                     recorded_query_covered(
@@ -347,7 +355,7 @@ impl ReplayIndex {
         let query = query_pairs(&request.url);
         let legacy = legacy_query_pairs(&request.url);
         let legacy_key = legacy_key_of(&request.url);
-        let candidates = self.candidates(method, &path, &query, &legacy, legacy_key.as_ref());
+        let candidates = self.candidates(method, &path, &query, &legacy, legacy_key.as_deref());
         if candidates.is_empty() {
             return Err(Miss::NoRoute);
         }

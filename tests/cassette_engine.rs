@@ -1527,12 +1527,16 @@ fn test_legacy_recordings_that_differ_only_in_a_pre_query_fragment_stay_two_rout
 fn test_a_tab_before_the_authority_routes_like_the_parser_and_an_unreadable_authority_leaks_nothing()
  {
     use loopctl::cassette::scrub::path_of;
-    // A parser removes tab, line feed, and carriage return before it reads a
-    // URL, so `https:\t//user:pw@host/v1` is a request to `host` carrying that
-    // userinfo; the path is read the same way, and the userinfo stays out of
-    // it. A URL whose authority still cannot be read routes on `/` alone — its
-    // spelling may carry userinfo, which no recorded path or miss message may
-    // hold — while a path spelled without a scheme comes back as it came.
+    // A parser removes tab, line feed, and carriage return from a URL and trims
+    // C0 control bytes and spaces from its ends before it reads anything, so
+    // `https:\t//user:pw@host/v1` and ` https://user:pw@host/v1` are both a
+    // request to `host` carrying that userinfo; the path is read the same way,
+    // and the userinfo stays out of it. For a special scheme the separators are
+    // optional, as they are to the parser, so `https:user:pw@host/v1` is read
+    // the same. A spelling that claims an authority and still cannot be read —
+    // a control byte in the scheme — routes on `/` alone: its text may carry
+    // userinfo, which no recorded path or miss message may hold. A path spelled
+    // without a scheme comes back as it came.
     assert_eq!(
         path_of("https:\t//user:opaque-value@host/v1"),
         "/v1",
@@ -1544,12 +1548,100 @@ fn test_a_tab_before_the_authority_routes_like_the_parser_and_an_unreadable_auth
         "and the rest of the path, query, and fragment are read as ever"
     );
     assert_eq!(
+        path_of(" https://user:opaque-value@host/v1?x=1"),
+        "/v1",
+        "a leading space is trimmed as a parser trims it, before the scheme is read"
+    );
+    assert_eq!(
         path_of("https:user:opaque-value@host/v1"),
+        "/v1",
+        "a special scheme's authority is read without its separators, as a parser reads it"
+    );
+    assert_eq!(
+        path_of("ht\u{1}tps://user:opaque-value@host/v1"),
         "/",
-        "an absolute URL whose authority cannot be read routes on the root, never on its own spelling"
+        "a spelling that claims an authority and cannot be read routes on the root, never on its own text"
+    );
+    assert_eq!(
+        path_of("https:host.example/v1"),
+        "/v1",
+        "and one that can, routes on its path"
     );
     assert_eq!(path_of("/v1/chat"), "/v1/chat");
     assert_eq!(path_of("v1/chat"), "v1/chat");
+    assert_eq!(path_of("foo:bar"), "foo:bar");
+}
+
+#[test]
+fn test_legacy_recordings_on_special_scheme_urls_without_separators_stay_apart() {
+    // The previous recorder saved `https:host-a.example/v1` as it was spelled —
+    // a special scheme's separators are optional — and looked the request up by
+    // that string, so two such hosts were two recordings. The path they route
+    // on is `/v1` for both; the key keeps them apart.
+    let two = "- when:\n    method: POST\n    path: https:host-a.example/v1\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: from host a\n- when:\n    method: POST\n    path: https:host-b.example/v1\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: from host b\n";
+    let index = ReplayIndex::new(CassetteFile::parse(two, "openai").expect("the text parses"));
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    for (url, body) in [
+        ("https:host-a.example/v1", "from host a"),
+        ("https:host-b.example/v1", "from host b"),
+    ] {
+        let found = index
+            .find(&post(url, &headers, "{}"))
+            .unwrap_or_else(|miss| panic!("{url} is a route: {miss:?}"));
+        assert_eq!(found.then.body.as_deref(), Some(body));
+    }
+}
+
+#[test]
+fn test_a_path_only_recording_yields_to_the_exact_legacy_recording_for_an_absolute_request() {
+    // A fixture may hold both kinds. A path-only recording routes wherever it
+    // is replayed, but the base's literal lookup never considered it for an
+    // absolute request: the recording made for that URL is served when there
+    // is one, and the path-only one only when there is not.
+    let mixed = "- when:\n    method: POST\n    path: /v1\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: portable\n- when:\n    method: POST\n    path: https://example.test/v1\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: exact\n";
+    let index = ReplayIndex::new(CassetteFile::parse(mixed, "openai").expect("the text parses"));
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    for (url, body) in [
+        ("https://example.test/v1", "exact"),
+        ("https://other.example/v1", "portable"),
+    ] {
+        let found = index
+            .find(&post(url, &headers, "{}"))
+            .unwrap_or_else(|miss| panic!("{url} is a route: {miss:?}"));
+        assert_eq!(
+            found.then.body.as_deref(),
+            Some(body),
+            "the exact legacy recording wins for its own URL; a path-only one serves the rest"
+        );
+    }
+}
+
+#[test]
+fn test_legacy_recordings_keep_an_empty_path_apart_from_a_slash() {
+    // The previous recorder compared `https://host.example` with
+    // `https://host.example/` as strings and kept two recordings; both route on
+    // `/`, and the key keeps the path's own spelling.
+    let two = "- when:\n    method: POST\n    path: https://host.example\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: no slash\n- when:\n    method: POST\n    path: https://host.example/\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: slash\n";
+    let index = ReplayIndex::new(CassetteFile::parse(two, "openai").expect("the text parses"));
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    for (url, body) in [
+        ("https://host.example", "no slash"),
+        ("https://host.example/", "slash"),
+    ] {
+        let found = index
+            .find(&post(url, &headers, "{}"))
+            .unwrap_or_else(|miss| panic!("{url} is a route: {miss:?}"));
+        assert_eq!(found.then.body.as_deref(), Some(body));
+    }
 }
 
 #[test]

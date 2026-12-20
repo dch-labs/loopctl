@@ -202,26 +202,31 @@ fn pair_of(header: &Header) -> Pair {
 /// `/v1/chat` and a request spelled either way replays the other's cassette;
 /// an encoded byte is left alone, since `%5C` is a backslash to the provider
 /// and not a separator. Other schemes keep their path verbatim after `//`,
-/// which is the only spelling that gives them an authority.
+/// which is the only spelling that gives them an authority. For the schemes
+/// a parser always reads with an authority the separators are optional, as
+/// they are to the parser: `https:host/v1` is a request to `host` and routes
+/// on `/v1`.
 /// A fragment is not part of the request: everything from the first `#` is
 /// dropped before the path is read, so `https://host/v1#local` routes on
 /// `/v1` and the fragment reaches neither a recorded path nor a miss message,
 /// while `%23` — an encoded `#`, the provider's byte — stays where it is.
-/// Tab, line feed, and carriage return are removed first, as a parser removes
-/// them from a URL before it reads anything, so `https:\t//host/v1` is the
-/// request to `host` a parser sends and routes on `/v1`. For the schemes a
-/// parser always reads with an authority, a URL whose authority still cannot
-/// be read routes on `/` and nothing else: its spelling may carry userinfo,
-/// which no recorded path or miss message may hold. Any other spelling
-/// without an authority — a path, or a scheme a parser reads literally —
-/// comes back as it came.
+/// Before any of that a URL is read as a parser reads it: C0 control bytes and
+/// spaces trimmed from both ends, and tab, line feed, and carriage return
+/// removed everywhere. So ` https://user:pw@host/v1` and `https:\t//user:pw@host/v1`
+/// — which a parser sends to `host` with that userinfo — route on `/v1`,
+/// `ht\u{1}tps://user:pw@host/v1` routes on `/`, and none of them ever routes on
+/// its own spelling. A spelling that claims an authority — `//` after the
+/// colon, or a special scheme — and still cannot be read routes on `/` and
+/// nothing else: its text may carry userinfo, which no recorded path or miss
+/// message may hold. Any other spelling without an authority — a path, or a
+/// scheme a parser reads literally — comes back as it came.
 /// A cassette this engine writes is keyed by path alone and is not replayable
 /// by the previous engine's reader, which looked a request up by its absolute
 /// URL; keep a legacy fixture apart until compatibility is verified.
 #[must_use]
 pub fn path_of(url: &str) -> Cow<'_, str> {
-    if url.chars().any(|c| matches!(c, '\t' | '\n' | '\r')) {
-        return Cow::Owned(path_of(&without_ignored_bytes(url)).into_owned());
+    if needs_cleaning(url) {
+        return Cow::Owned(path_of(&cleaned_url(url)).into_owned());
     }
     let without_fragment = url.split('#').next().unwrap_or(url);
     let without_query = without_fragment
@@ -232,8 +237,9 @@ pub fn path_of(url: &str) -> Cow<'_, str> {
         return Cow::Borrowed(without_query);
     };
     let backslash_is_slash = is_special_scheme(scheme);
+    let claims_authority = backslash_is_slash || rest.starts_with("//");
     let Some(after_authority) = authority_rest(scheme, rest, backslash_is_slash) else {
-        return if backslash_is_slash {
+        return if claims_authority {
             Cow::Borrowed("/")
         } else {
             Cow::Borrowed(without_query)
@@ -251,10 +257,33 @@ pub fn path_of(url: &str) -> Cow<'_, str> {
     Cow::Owned(path.replace('\\', "/"))
 }
 
+/// Whether a URL carries a byte a parser removes before it reads anything:
+/// a C0 control byte or a space at either end, or a tab, line feed, or
+/// carriage return anywhere.
+fn needs_cleaning(url: &str) -> bool {
+    url.starts_with(|c: char| c <= ' ')
+        || url.ends_with(|c: char| c <= ' ')
+        || url.contains(['\t', '\n', '\r'])
+}
+
+/// `url` as a parser reads it: C0 control bytes and spaces trimmed from both
+/// ends, and tab, line feed, and carriage return removed everywhere.
+///
+/// Only the bytes a parser removes unconditionally; nothing else is decoded
+/// or normalized here, so the path that follows is still the client's own
+/// spelling of it.
+fn cleaned_url(url: &str) -> String {
+    url.trim_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect()
+}
+
 /// What follows the scheme's separators — the authority and then the path —
 /// for a URL that has an authority, or `None` when it has none to read.
 ///
-/// A special scheme's separators are any run of `/` and `\\`. Any other
+/// A special scheme's separators are any run of `/` and `\\`, and may be none
+/// at all: the parser reads `https:host/v1` as a request to `host`. Any other
 /// scheme has an authority only behind exactly `//`, and `scheme:path`
 /// without it is a path of its own, which the caller returns as it came.
 fn authority_rest<'a>(scheme: &str, rest: &'a str, backslash_is_slash: bool) -> Option<&'a str> {
@@ -262,91 +291,60 @@ fn authority_rest<'a>(scheme: &str, rest: &'a str, backslash_is_slash: bool) -> 
         return None;
     }
     if backslash_is_slash {
-        return (rest.starts_with('/') || rest.starts_with('\\'))
-            .then(|| rest.trim_start_matches(['/', '\\']));
+        return Some(rest.trim_start_matches(['/', '\\']));
     }
     rest.strip_prefix("//")
 }
 
-/// The scheme and authority of `url`, when it has them, as the previous
-/// recorder's lookup would have compared them: scheme and host lowercased,
-/// userinfo as spelled.
+/// The spelling a recording the previous recorder made is matched by, beyond
+/// its path: its URL as that recorder saved it, up to the `?`, with the scheme
+/// and host folded to lowercase and every other byte as it was.
 ///
-/// The part of a URL the previous recorder's lookup compared, before the
-/// path: `https://Host-A/v1` and `https://host-a/other` share an origin,
-/// while `https://host-b/v1` has another. The userinfo before the last `@`
-/// keeps its bytes — a password's case is the password, and two recordings
-/// that differ only there were two recordings. `None` for a path-only
-/// spelling, which names no authority and routes wherever it is replayed.
-pub(crate) fn origin_of(url: &str) -> Option<String> {
-    let cleaned;
-    let url = if url.chars().any(|c| matches!(c, '\t' | '\n' | '\r')) {
-        cleaned = without_ignored_bytes(url);
-        cleaned.as_str()
-    } else {
-        url
-    };
-    let without_fragment = url.split('#').next().unwrap_or(url);
-    let (scheme, rest) = without_fragment.split_once(':')?;
-    let backslash_is_slash = is_special_scheme(scheme);
-    let after_authority = authority_rest(scheme, rest, backslash_is_slash)?;
-    let end = after_authority
-        .find(|c| c == '?' || c == '/' || (backslash_is_slash && c == '\\'))
-        .unwrap_or(after_authority.len());
-    let authority = &after_authority[..end];
-    let (userinfo, host) = authority.rfind('@').map_or_else(
-        || (None, authority),
-        |at| (Some(&authority[..at]), &authority[at.saturating_add(1)..]),
-    );
-    let scheme = scheme.to_ascii_lowercase();
-    Some(match userinfo {
-        Some(userinfo) => format!("{scheme}://{userinfo}@{}", host.to_ascii_lowercase()),
-        None => format!("{scheme}://{}", host.to_ascii_lowercase()),
-    })
-}
-
-/// What a recording the previous recorder made is held to, beyond its path:
-/// its origin, and the fragment its saved path carried before the `?`.
+/// That recorder saved a request's URL up to its `?` — userinfo, authority,
+/// the separators before it, the path's own spelling (`https://host` and
+/// `https://host/` were two strings), and any fragment that came before the
+/// query — and looked the request up by that same string. The key is that
+/// string, folded only where a URL parser is case-insensitive, so two
+/// recordings it told apart stay two recordings, and a request spelled in any
+/// case for its scheme or host still finds the recording made for it. The test
+/// for "legacy" is the spelling itself — a scheme followed by an authority,
+/// `//` or, for the special schemes, nothing at all — never a marker inside
+/// the text, since a fragment could sit in a saved query *value*
+/// (`tag=one#note`) and a tab could sit in the scheme.
 ///
-/// That recorder saved a request's URL up to its `?` and looked the request
-/// up by that same string, so two of its recordings on one origin and path
-/// were still two recordings when their saved paths carried different
-/// fragments there. Both parts are kept, the origin read by [`origin_of`], so
-/// such recordings stay apart; a path-only recording has no key and routes
-/// wherever it is replayed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LegacyKey {
-    pub(crate) origin: String,
-    pub(crate) fragment: Option<String>,
-}
-
-/// The [`LegacyKey`] a URL is held to when it is, or is matched against, a
-/// recording the previous recorder made; `None` when it names no authority.
-///
-/// Computed the same way for both sides of a lookup. At index time it is read
-/// off each recorded `when.path`: a path the previous recorder spelled as an
-/// absolute URL yields a key, and that is the one test for "legacy" — never a
-/// `#` in the string, since that recorder could leave the fragment marker
-/// inside a saved query *value* instead (`tag=one#note`). At lookup time it is
-/// read off the request's URL, and a legacy candidate stands only while the two
-/// keys are equal as wholes: same origin, scheme and host folded and userinfo
-/// kept as spelled by [`origin_of`], and same pre-query fragment — the text
-/// between the first `#` and the `?`, which is what that recorder saved in the
-/// path and compared. A bare `#` is `Some("")`, no `#` is `None`, and the two
-/// are different keys, as they were different recordings.
-///
-/// `None` is the path-only spelling — no scheme, or a scheme a parser reads
-/// literally without `//` — which names no authority and routes wherever it is
-/// replayed; such a recording is never a legacy candidate, and a request so
-/// spelled matches none. Tab, line feed, and carriage return are ignored ahead
-/// of the origin, as a URL parser ignores them.
-pub(crate) fn legacy_key_of(url: &str) -> Option<LegacyKey> {
-    let origin = origin_of(url)?;
+/// `None` is a path-only spelling — no scheme, or a scheme a parser reads
+/// literally without `//` — which routes wherever it is replayed: such a
+/// recording is never held to a key, and a request so spelled is never
+/// matched by one. Computed the same way for a recorded `when.path` at index
+/// time and for the request's URL at lookup time; a legacy candidate stands
+/// only while the two strings are equal.
+pub(crate) fn legacy_key_of(url: &str) -> Option<String> {
     let before_query = url.split('?').next().unwrap_or(url);
-    let fragment = before_query
-        .split_once('#')
-        .map(|(_, fragment)| fragment.to_string());
-    Some(LegacyKey { origin, fragment })
+    let (scheme, rest) = before_query.split_once(':')?;
+    if !is_scheme(scheme) {
+        return None;
+    }
+    if !is_special_scheme(scheme) {
+        return rest.starts_with("//").then(|| before_query.to_string());
+    }
+    let after_separators = rest.trim_start_matches(['/', '\\']);
+    let separators = rest
+        .get(..rest.len().saturating_sub(after_separators.len()))
+        .unwrap_or("");
+    let authority_end = after_separators
+        .find(['/', '#', '\\'])
+        .unwrap_or(after_separators.len());
+    let authority = after_separators.get(..authority_end).unwrap_or("");
+    let remainder = after_separators.get(authority_end..).unwrap_or("");
+    let (userinfo, host) = authority.rsplit_once('@').map_or_else(
+        || (String::new(), authority),
+        |(userinfo, host)| (format!("{userinfo}@"), host),
+    );
+    Some(format!(
+        "{}:{separators}{userinfo}{}{remainder}",
+        scheme.to_ascii_lowercase(),
+        host.to_ascii_lowercase()
+    ))
 }
 
 /// Whether `scheme` is one a URL parser reads with backslashes as slashes.

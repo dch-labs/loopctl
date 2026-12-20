@@ -212,10 +212,11 @@ fn pair_of(header: &Header) -> Pair {
 /// while `%23` — an encoded `#`, the provider's byte — stays where it is.
 /// Before any of that a URL is read as a parser reads it: C0 control bytes and
 /// spaces trimmed from both ends, and tab, line feed, and carriage return
-/// removed everywhere. So ` https://user:pw@host/v1` and `https:\t//user:pw@host/v1`
-/// — which a parser sends to `host` with that userinfo — route on `/v1`,
-/// `ht\u{1}tps://user:pw@host/v1` routes on `/`, and none of them ever routes on
-/// its own spelling. A spelling that claims an authority — `//` after the
+/// removed everywhere. So ` https://user:pw@host/v1` and
+/// `https:\t//user:pw@host/v1` — which a parser sends to `host` with that
+/// userinfo — route on `/v1`, `ht\u{1}tps://user:pw@host/v1` routes on `/`, and
+/// none of them ever routes on its own spelling. A spelling that claims an
+/// authority — `//` after the
 /// colon, or a special scheme — and still cannot be read routes on `/` and
 /// nothing else: its text may carry userinfo, which no recorded path or miss
 /// message may hold. Any other spelling without an authority — a path, or a
@@ -260,6 +261,10 @@ pub fn path_of(url: &str) -> Cow<'_, str> {
 /// Whether a URL carries a byte a parser removes before it reads anything:
 /// a C0 control byte or a space at either end, or a tab, line feed, or
 /// carriage return anywhere.
+///
+/// The signal that the raw spelling and the cleaned one differ. It is what
+/// the path reader and the legacy key both ask, so they agree on which of
+/// the two each of them reads.
 fn needs_cleaning(url: &str) -> bool {
     url.starts_with(|c: char| c <= ' ')
         || url.ends_with(|c: char| c <= ' ')
@@ -271,7 +276,8 @@ fn needs_cleaning(url: &str) -> bool {
 ///
 /// Only the bytes a parser removes unconditionally; nothing else is decoded
 /// or normalized here, so the path that follows is still the client's own
-/// spelling of it.
+/// spelling of it. The raw spelling is never replaced by it: the key keeps
+/// the raw text, and only the path is read from the cleaned one.
 fn cleaned_url(url: &str) -> String {
     url.trim_matches(|c: char| c <= ' ')
         .chars()
@@ -312,6 +318,12 @@ fn authority_rest<'a>(scheme: &str, rest: &'a str, backslash_is_slash: bool) -> 
 /// the text, since a fragment could sit in a saved query *value*
 /// (`tag=one#note`) and a tab could sit in the scheme.
 ///
+/// A spelling that needs cleaning — a tab in the scheme, a space at either
+/// end — is a URL to the path reader once cleaned, so the key must not say
+/// path-only for it: the key is the raw spelling, up to the `?`, unfolded.
+/// Only a request spelled the very same way matches it, as the base's raw
+/// compare matched, and one spelled cleanly for another host never does.
+///
 /// `None` is a path-only spelling — no scheme, or a scheme a parser reads
 /// literally without `//` — which routes wherever it is replayed: such a
 /// recording is never held to a key, and a request so spelled is never
@@ -319,6 +331,9 @@ fn authority_rest<'a>(scheme: &str, rest: &'a str, backslash_is_slash: bool) -> 
 /// time and for the request's URL at lookup time; a legacy candidate stands
 /// only while the two strings are equal.
 pub(crate) fn legacy_key_of(url: &str) -> Option<String> {
+    if needs_cleaning(url) && legacy_key_of(&cleaned_url(url)).is_some() {
+        return Some(url.split('?').next().unwrap_or(url).to_string());
+    }
     let before_query = url.split('?').next().unwrap_or(url);
     let (scheme, rest) = before_query.split_once(':')?;
     if !is_scheme(scheme) {

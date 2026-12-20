@@ -1685,6 +1685,72 @@ fn test_a_secrets_refusal_names_the_shape_and_never_the_token() {
     assert!(!path.exists(), "and nothing was written");
 }
 
+#[test]
+fn test_a_wildcard_recording_stays_a_candidate_under_an_exact_legacy_match() {
+    // A path-only recording yields to the exact legacy recording for an
+    // absolute request. That precedence is not the wildcard's: a recording
+    // with no path at all was keyed separately by the base and must still
+    // serve a request the exact legacy recording cannot — here one whose body
+    // differs, and one the exact entry's own saved query pair rules out.
+    let fixture = "- when:\n    method: POST\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: wildcard\n- when:\n    method: POST\n    path: https://example.test/v1\n    header:\n    - name: content-type\n      value: application/json\n    body: other\n  then:\n    status: 200\n    body: exact for another body\n- when:\n    method: POST\n    path: https://paired.example/v1\n    query_param:\n    - name: tag\n      value: one\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: exact for a tagged request\n";
+    let index = ReplayIndex::new(CassetteFile::parse(fixture, "openai").expect("the text parses"));
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    for url in ["https://example.test/v1", "https://paired.example/v1"] {
+        let found = index
+            .find(&post(url, &headers, "{}"))
+            .unwrap_or_else(|miss| panic!("the wildcard serves {url}: {miss:?}"));
+        assert_eq!(
+            found.then.body.as_deref(),
+            Some("wildcard"),
+            "the exact legacy recording cannot serve it, and the wildcard still can"
+        );
+    }
+}
+
+#[test]
+fn test_a_legacy_key_keeps_the_raw_spelling_of_a_url_that_needs_cleaning() {
+    // The path reader reads a URL as a parser does — a tab in the scheme, a
+    // space at either end, removed — so `ht\ttps://host-a.example/v1` routes
+    // on `/v1` like any spelling of that URL. The key must not call such a
+    // recording path-only, or it would be eligible for any host: it is the raw
+    // spelling, up to the `?`, unfolded, so only a request spelled the very
+    // same way matches it, as the base's raw compare matched, and one spelled
+    // cleanly for another host — or for the same one — does not.
+    let fixture = "- when:\n    method: POST\n    path: \"ht\\ttps://host-a.example/v1\"\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: raw tab\n- when:\n    method: POST\n    path: \" https://host-b.example/v1\"\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: raw space\n";
+    let index = ReplayIndex::new(CassetteFile::parse(fixture, "openai").expect("the text parses"));
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    for (url, body) in [
+        ("ht\ttps://host-a.example/v1", "raw tab"),
+        (" https://host-b.example/v1", "raw space"),
+    ] {
+        let found = index
+            .find(&post(url, &headers, "{}"))
+            .unwrap_or_else(|miss| panic!("the identical raw spelling matches: {miss:?}"));
+        assert_eq!(
+            found.then.body.as_deref(),
+            Some(body),
+            "a request spelled the very same way finds its recording"
+        );
+    }
+    for url in [
+        "https://host-a.example/v1",
+        "https://host-b.example/v1",
+        "https://host-c.example/v1",
+    ] {
+        assert_eq!(
+            index.find(&post(url, &headers, "{}")),
+            Err(Miss::NoRoute),
+            "a cleanly spelled request matches none of the raw keys: {url}"
+        );
+    }
+}
+
 /// A bare-sequence rendering of `interactions`, for building an index
 /// without touching the disk.
 ///

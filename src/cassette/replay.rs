@@ -278,7 +278,10 @@ impl ReplayIndex {
     /// and yields to an exact legacy match: a request spelled as an absolute
     /// URL is served by the recording made for that URL when there is one, as
     /// the base's literal lookup served it, and by a path-only recording only
-    /// when there is not.
+    /// when there is not. That precedence is a path-only recording's alone: a
+    /// recording with no path, or an empty one, is the wildcard, keyed
+    /// separately by the base and never dropped for an exact match, so it
+    /// still serves a request the exact legacy recording cannot.
     ///
     /// Returned in file order, so the first match is the file's first, and
     /// deduplicated, since the four lookups can hand back one position twice.
@@ -314,12 +317,17 @@ impl ReplayIndex {
             .into_iter()
             .filter(|position| {
                 self.interactions.get(*position).is_some_and(|interaction| {
+                    let path_only = interaction
+                        .when
+                        .path
+                        .as_deref()
+                        .is_some_and(|path| !path.is_empty());
                     let legacy = match self.legacy_keys.get(*position).and_then(Option::as_deref) {
                         Some(recorded) => match request_key {
                             Some(request) if recorded == request => true,
                             _ => return false,
                         },
-                        None if exact => return false,
+                        None if exact && path_only => return false,
                         None => false,
                     };
                     recorded_query_covered(

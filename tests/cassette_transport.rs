@@ -7,8 +7,9 @@
 //! keeps what the scrub policy allows: the same bytes replay, twice-recorded
 //! sessions are byte-identical, a body dropped early records what was read,
 //! and no credential reaches the file. The `openai` pins need the `openai`
-//! feature; the `LOOPCTL_CASSETTE` switch pin needs `testing`, for the
-//! `EnvGuard` that makes a process-wide variable safe to flip in a test.
+//! feature. The `LOOPCTL_CASSETTE` switch pins set the variable only in
+//! child processes, so this process's environment stays read-only and no
+//! test's read can overlap another's write.
 //!
 //! Run: `cargo test --features cassette,openai --test cassette_transport`
 
@@ -1240,9 +1241,48 @@ fn test_a_cassette_name_that_is_not_unicode_publishes_under_its_own_bytes() {
     assert_eq!(staged, 0, "and nothing is left staged beside it");
 }
 
-#[cfg(feature = "testing")]
 #[tokio::test]
 async fn test_from_env_is_off_by_default_and_replay_without_inner() {
+    // The switch is read from the process's environment, and setting it here
+    // would be a write this process's other tests may be reading across. So
+    // each value is configured on a child process — unset, empty, `replay`,
+    // and `record` — and the child runs this same test for its one case.
+    const CASE: &str = "LOOPCTL_TEST_FROM_ENV_CASE";
+    if let Some(case) = std::env::var_os(CASE) {
+        from_env_case(&case.to_string_lossy()).await;
+        return;
+    }
+    let name = "test_from_env_is_off_by_default_and_replay_without_inner";
+    for (case, value) in [
+        ("off", None),
+        ("empty", Some("")),
+        ("replay", Some("replay")),
+        ("record", Some("record")),
+    ] {
+        let mut child = std::process::Command::new(
+            std::env::current_exe().expect("the test binary has a path"),
+        );
+        child
+            .args(["--exact", name])
+            .env(CASE, case)
+            .env_remove("LOOPCTL_CASSETTE");
+        if let Some(value) = value {
+            child.env("LOOPCTL_CASSETTE", value);
+        }
+        let status = child.status().expect("the child test binary runs");
+        assert!(
+            status.success(),
+            "the {case} case's assertions held; its output is above"
+        );
+    }
+}
+
+/// One `LOOPCTL_CASSETTE` case, as a child process sees it.
+///
+/// The child's environment carries the one value under test, so the
+/// assertions here are the whole of the switch's contract, one case per
+/// process.
+async fn from_env_case(case: &str) {
     use loopctl::cassette::{Cassette, CassetteError};
 
     let directory = scratch();
@@ -1257,50 +1297,49 @@ async fn test_from_env_is_off_by_default_and_replay_without_inner() {
         )
         .expect("a text exchange records");
     recorder.write(&path).expect("a clean cassette writes");
-
-    let env = loopctl::testing::EnvGuard::acquire(&["LOOPCTL_CASSETTE"]);
-    env.remove("LOOPCTL_CASSETTE");
-    assert!(
-        Cassette::from_env(&path, None)
-            .expect("unset is not an error")
-            .is_none(),
-        "unset means no cassette: a host that never heard of one runs unchanged"
-    );
-    env.set("LOOPCTL_CASSETTE", "");
-    assert!(
-        Cassette::from_env(&path, None)
-            .expect("empty is not an error")
-            .is_none(),
-        "empty reads as unset"
-    );
-
-    env.set("LOOPCTL_CASSETTE", "replay");
-    let transport = Cassette::from_env(&path, None)
-        .expect("replay reads the cassette")
-        .expect("replay needs no inner transport");
-    assert_eq!(transport.name(), "cassette-replay");
-    let mut response = transport
-        .send(replay_request("{}"))
-        .await
-        .expect("it replays");
-    assert_eq!(
-        read_body(&mut response).await,
-        b"ok",
-        "served from the file the switch named"
-    );
-
-    env.set("LOOPCTL_CASSETTE", "record");
-    match Cassette::from_env(&path, None) {
-        Err(CassetteError::RecordingWithoutTransport) => {}
-        other => panic!("record with nothing to forward through is refused: {other:?}"),
+    match case {
+        "off" => assert!(
+            Cassette::from_env(&path, None)
+                .expect("unset is not an error")
+                .is_none(),
+            "unset means no cassette: a host that never heard of one runs unchanged"
+        ),
+        "empty" => assert!(
+            Cassette::from_env(&path, None)
+                .expect("empty is not an error")
+                .is_none(),
+            "empty reads as unset"
+        ),
+        "replay" => {
+            let transport = Cassette::from_env(&path, None)
+                .expect("replay reads the cassette")
+                .expect("replay needs no inner transport");
+            assert_eq!(transport.name(), "cassette-replay");
+            let mut response = transport
+                .send(replay_request("{}"))
+                .await
+                .expect("it replays");
+            assert_eq!(
+                read_body(&mut response).await,
+                b"ok",
+                "served from the file the switch named"
+            );
+        }
+        "record" => {
+            match Cassette::from_env(&path, None) {
+                Err(CassetteError::RecordingWithoutTransport) => {}
+                other => panic!("record with nothing to forward through is refused: {other:?}"),
+            }
+            let transport = Cassette::from_env(
+                directory.path().join("openai").join("live.yaml"),
+                Some(sse_carrier(sse_chunks())),
+            )
+            .expect("record wraps the inner transport")
+            .expect("and yields one");
+            assert_eq!(transport.name(), "cassette-record");
+        }
+        other => panic!("no such case: {other}"),
     }
-    let transport = Cassette::from_env(
-        directory.path().join("openai").join("live.yaml"),
-        Some(sse_carrier(sse_chunks())),
-    )
-    .expect("record wraps the inner transport")
-    .expect("and yields one");
-    assert_eq!(transport.name(), "cassette-record");
 }
 
 #[tokio::test]
@@ -2088,20 +2127,33 @@ async fn the_readme_record_and_replay_example_compiles() {
     );
 
     // With the switch unset, the example's env_chosen installs the client's
-    // own carrier rather than panicking — the documented default, run here.
-    // (Its set-switch branch is `Cassette::from_env`, pinned by
+    // own carrier rather than panicking — the documented default. Unsetting
+    // it here would be a write this process's other tests may be reading
+    // across, so the child below is spawned without the variable and runs
+    // this same test for that one assertion. (The set-switch branch is
+    // `Cassette::from_env`, pinned by
     // `test_from_env_is_off_by_default_and_replay_without_inner`.)
-    #[cfg(feature = "testing")]
-    {
-        let env = loopctl::testing::EnvGuard::acquire(&["LOOPCTL_CASSETTE"]);
-        env.remove("LOOPCTL_CASSETTE");
+    const CHILD: &str = "LOOPCTL_TEST_README_SWITCH_CHILD";
+    if std::env::var_os(CHILD).is_some() {
         let inner: Arc<dyn HttpTransport> = sse_carrier(sse_chunks());
         assert_eq!(
             env_chosen(Arc::clone(&inner)).name(),
             "scripted",
             "unset LOOPCTL_CASSETTE hands back the inner carrier"
         );
+        return;
     }
+    let status =
+        std::process::Command::new(std::env::current_exe().expect("the test binary has a path"))
+            .args(["--exact", "the_readme_record_and_replay_example_compiles"])
+            .env(CHILD, "1")
+            .env_remove("LOOPCTL_CASSETTE")
+            .status()
+            .expect("the child test binary runs");
+    assert!(
+        status.success(),
+        "the unset-switch fallback held in the child; its output is above"
+    );
 
     let readme = include_str!("../README.md");
     let section = readme

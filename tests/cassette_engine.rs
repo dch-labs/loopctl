@@ -545,7 +545,9 @@ fn test_scrub_replaces_credentials_and_drops_other_headers() {
 /// dirty texts the corpus cannot contain.
 ///
 /// It indexes and slices as the harness was allowed to; this file allows the
-/// same lints so the two bodies stay line-for-line comparable.
+/// same lints so the two bodies stay line-for-line comparable. It spells a
+/// key finding with the whole token, which the crate's scanner withholds, so
+/// the parity compares findings through [`finding_shape`].
 fn pre_move_scan_for_secrets(text: &str) -> Vec<String> {
     const FORBIDDEN_HEADERS: [&str; 4] = ["authorization", "x-api-key", "api-key", "cookie"];
     let mut violations = Vec::new();
@@ -590,6 +592,29 @@ fn pre_move_scan_for_secrets(text: &str) -> Vec<String> {
     violations
 }
 
+/// A finding reduced to what both scanners must agree on: the shape and the
+/// token's prefix, with the token itself cut away.
+///
+/// The crate's scanner withholds the token after the prefix; the harness's
+/// spelled it out. Cutting both at the prefix compares every decision either
+/// scanner made — which shapes, where, how many — without either log or
+/// assertion carrying a credential.
+fn finding_shape(finding: &str) -> &str {
+    ["sk-", "AIza", "AKIA"]
+        .iter()
+        .find_map(|needle| finding.find(needle).map(|at| &finding[..at + needle.len()]))
+        .unwrap_or(finding)
+}
+
+/// Both scanners' findings for `text`, reduced through [`finding_shape`].
+fn shapes(findings: &[String]) -> Vec<&str> {
+    findings
+        .iter()
+        .map(String::as_str)
+        .map(finding_shape)
+        .collect()
+}
+
 #[test]
 fn test_scan_for_secrets_is_the_harness_version() {
     let files = committed_cassettes();
@@ -597,8 +622,8 @@ fn test_scan_for_secrets_is_the_harness_version() {
     for path in &files {
         let text = std::fs::read_to_string(path).expect("a committed cassette reads");
         assert_eq!(
-            scan_for_secrets(&text),
-            pre_move_scan_for_secrets(&text),
+            shapes(&scan_for_secrets(&text)),
+            shapes(&pre_move_scan_for_secrets(&text)),
             "{} scans the same before and after the move",
             path.display()
         );
@@ -619,8 +644,8 @@ fn test_scan_for_secrets_is_the_harness_version() {
         "",
     ] {
         assert_eq!(
-            scan_for_secrets(dirty),
-            pre_move_scan_for_secrets(dirty),
+            shapes(&scan_for_secrets(dirty)),
+            shapes(&pre_move_scan_for_secrets(dirty)),
             "the scanners agree on {dirty:?}"
         );
     }
@@ -1197,7 +1222,8 @@ fn test_a_version_1_cassette_recorded_with_an_absolute_path_replays_its_requests
     // The previous recorder spelled `when.path` as the whole request URL and
     // looked requests up by that same string. A cassette it wrote is still
     // version 1, so it must replay the requests it did when it was made: the
-    // index keys a recorded path by what it routes on, whatever its spelling.
+    // index keys a recorded path by what it routes on, whatever its spelling,
+    // and holds the recording to the origin it named, as that lookup did.
     // The text is the fixture as that recorder wrote it, not a cassette this
     // code produced.
     let recorded = "- when:\n    method: POST\n    path: https://example.test/v1\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: ok\n";
@@ -1209,15 +1235,15 @@ fn test_a_version_1_cassette_recorded_with_an_absolute_path_replays_its_requests
         ("content-type", "application/json"),
     ];
     let found = index
-        .find(&post("https://other.example/v1", &headers, "{}"))
-        .expect("a recorded absolute URL routes on its path, on any host");
+        .find(&post("https://example.test/v1", &headers, "{}"))
+        .expect("a recorded absolute URL routes on its path, from its own host");
     assert_eq!(
         found.then.body.as_deref(),
         Some("ok"),
         "and the exchange it recorded is the one served"
     );
     assert_eq!(
-        index.find(&post("https://other.example/v1/other", &headers, "{}")),
+        index.find(&post("https://example.test/v1/other", &headers, "{}")),
         Err(Miss::NoRoute),
         "while the path it routes on is still matched exactly"
     );
@@ -1345,6 +1371,135 @@ fn test_a_direct_record_refusal_leaves_the_recorder_publishable() {
             .len(),
         1
     );
+}
+
+#[test]
+fn test_a_legacy_recording_whose_fragment_followed_the_query_keeps_its_saved_pair() {
+    // The previous recorder split a URL's query at the first `?` and read on
+    // through any `#`, so a fragment after the query was saved as part of
+    // the pair's value: `tag=one#note`. The saved path carries no fragment
+    // here — the marker sits in the value — so "legacy" cannot be read off a
+    // `#` in the path; it is read off the path being an absolute URL, which
+    // is how that recorder spelled every path. The identical request hits, a
+    // changed value misses, and so does the pair without its fragment.
+    let recorded = "- when:\n    method: POST\n    path: https://example.test/v1\n    query_param:\n    - name: tag\n      value: one#note\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: ok\n";
+    let index = ReplayIndex::new(
+        CassetteFile::parse(recorded, "openai").expect("the version-1 text parses"),
+    );
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    let found = index
+        .find(&post(
+            "https://example.test/v1?tag=one#note",
+            &headers,
+            "{}",
+        ))
+        .expect("the saved pair, read where that recorder read it, is satisfied");
+    assert_eq!(found.then.body.as_deref(), Some("ok"));
+    assert_eq!(
+        index.find(&post(
+            "https://example.test/v1?tag=two#note",
+            &headers,
+            "{}"
+        )),
+        Err(Miss::NoRoute),
+        "a changed value still misses"
+    );
+    assert_eq!(
+        index.find(&post("https://example.test/v1?tag=one", &headers, "{}")),
+        Err(Miss::NoRoute),
+        "and so does the pair without the fragment the recording saved"
+    );
+}
+
+#[test]
+fn test_legacy_recordings_keep_their_authority_while_path_only_ones_route_anywhere() {
+    // The previous recorder's lookup compared the whole URL minus the query,
+    // so two hosts on one path were two routes. Indexing such a recording by
+    // its path alone would merge them and serve host A's response to a
+    // request to host B. A legacy recording keeps its origin: the request's
+    // scheme and authority must match, compared without regard to case as a
+    // parser compares them. A path-only recording never kept one, and still
+    // routes wherever it is replayed.
+    let two_hosts = "- when:\n    method: POST\n    path: https://host-a.example/v1\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: from host a\n- when:\n    method: POST\n    path: https://host-b.example/v1\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: from host b\n";
+    let index =
+        ReplayIndex::new(CassetteFile::parse(two_hosts, "openai").expect("the text parses"));
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    for (url, body) in [
+        ("https://host-a.example/v1", "from host a"),
+        ("https://host-b.example/v1", "from host b"),
+        ("HTTPS://HOST-A.EXAMPLE/v1", "from host a"),
+    ] {
+        let found = index
+            .find(&post(url, &headers, "{}"))
+            .unwrap_or_else(|miss| panic!("{url} is a route: {miss:?}"));
+        assert_eq!(
+            found.then.body.as_deref(),
+            Some(body),
+            "each host is served its own recording, whatever the case of its spelling"
+        );
+    }
+    assert_eq!(
+        index.find(&post("https://host-c.example/v1", &headers, "{}")),
+        Err(Miss::NoRoute),
+        "a host the recording never spoke to is no route"
+    );
+
+    let path_only = "- when:\n    method: POST\n    path: /v1\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: from anywhere\n";
+    let index =
+        ReplayIndex::new(CassetteFile::parse(path_only, "openai").expect("the text parses"));
+    for url in ["https://host-a.example/v1", "https://host-c.example/v1"] {
+        let found = index
+            .find(&post(url, &headers, "{}"))
+            .unwrap_or_else(|miss| panic!("a path-only recording routes anywhere: {miss:?}"));
+        assert_eq!(found.then.body.as_deref(), Some("from anywhere"));
+    }
+}
+
+#[test]
+fn test_a_secrets_refusal_names_the_shape_and_never_the_token() {
+    // The explicit writer hands its refusal back to the host, and a host that
+    // must know publication succeeded is told to check that result — which a
+    // host may log. The finding names the shape, the token's prefix, and the
+    // token's length; the token itself stays in the cassette text the host
+    // already holds.
+    let directory = tempfile::tempdir().expect("a scratch directory writes");
+    let path = directory.path().join("openai").join("leak.yaml");
+    let token = "sk-abcdefghijklmnopqrstuvwxyz0123";
+    let recorder = Recorder::new("openai");
+    recorder
+        .record(
+            &post("https://x/v1", &[], "{}"),
+            200,
+            &[Header::new("content-type", "text/plain")],
+            format!("the server echoed: Authorization: Bearer {token}").as_bytes(),
+        )
+        .expect("a text exchange records");
+    let error = recorder
+        .write(&path)
+        .expect_err("a cassette carrying a secret is refused");
+    assert!(
+        matches!(error, CassetteError::Secrets(_)),
+        "refused by name: {error:?}"
+    );
+    let spelled = error.to_string();
+    let tail = token.strip_prefix("sk-").expect("the shape's prefix");
+    assert!(
+        spelled.contains("OpenAI-style key")
+            && spelled.contains("sk-")
+            && spelled.contains(&format!("{} more characters", tail.len())),
+        "the finding names the shape, the prefix, and the length: {spelled}"
+    );
+    assert!(
+        !spelled.contains(tail),
+        "and never the token a log would carry: {spelled}"
+    );
+    assert!(!path.exists(), "and nothing was written");
 }
 
 /// A bare-sequence rendering of `interactions`, for building an index

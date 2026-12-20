@@ -250,6 +250,24 @@ fn authority_rest<'a>(scheme: &str, rest: &'a str, backslash_is_slash: bool) -> 
     rest.strip_prefix("//")
 }
 
+/// The scheme and authority of `url`, when it has them, as one lowercase
+/// string.
+///
+/// The part of a URL the previous recorder's lookup compared, before the
+/// path: `https://Host-A/v1` and `https://host-a/other` share an origin,
+/// while `https://host-b/v1` has another. `None` for a path-only spelling,
+/// which names no authority and routes wherever it is replayed.
+pub(crate) fn origin_of(url: &str) -> Option<String> {
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let (scheme, rest) = without_fragment.split_once(':')?;
+    let backslash_is_slash = is_special_scheme(scheme);
+    let after_authority = authority_rest(scheme, rest, backslash_is_slash)?;
+    let end = after_authority
+        .find(|c| c == '?' || c == '/' || (backslash_is_slash && c == '\\'))
+        .unwrap_or(after_authority.len());
+    Some(format!("{}://{}", scheme, &after_authority[..end]).to_ascii_lowercase())
+}
+
 /// Whether `scheme` is one a URL parser reads with backslashes as slashes.
 ///
 /// The five the WHATWG spec calls special, compared without regard to case.
@@ -426,6 +444,10 @@ pub fn scrub(interactions: &mut [Interaction]) {
 /// arrives delimited (a JSON value, a header, a query parameter), never as
 /// the tail of a longer word. The committed-corpus meta-test fails on any
 /// non-empty result.
+/// A finding names the shape, the token's prefix, and the token's length —
+/// never the token itself. The message ends up in a write's error and in a
+/// host's log, which must not carry the very thing the cassette was refused
+/// for; whoever holds the cassette text can find the token by its prefix.
 #[must_use]
 pub fn scan_for_secrets(text: &str) -> Vec<String> {
     let mut violations = Vec::new();
@@ -466,7 +488,10 @@ pub fn scan_for_secrets(text: &str) -> Vec<String> {
                     .collect()
             });
             if run.len() >= 16 {
-                violations.push(format!("{what} present ({needle}{run})"));
+                violations.push(format!(
+                    "{what} present ({needle} and {} more characters, withheld)",
+                    run.len()
+                ));
                 break;
             }
             from = start;

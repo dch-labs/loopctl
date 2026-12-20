@@ -1469,6 +1469,38 @@ async fn test_a_refused_drop_time_write_removes_the_earlier_cassette_so_it_is_no
 }
 
 #[tokio::test]
+async fn test_a_failed_drop_time_write_leaves_a_file_that_is_no_cassette_in_place() {
+    // The destination may hold something the recording never wrote. A refusal
+    // is decided from this session's own snapshot, before the file is read, and
+    // says nothing about that entry: only a file that reads as a cassette is
+    // retired, so an unrelated file is left alone and named in the notice.
+    let directory = scratch();
+    let path = directory.path().join("openai").join("unrelated.yaml");
+    std::fs::create_dir_all(path.parent().expect("the path has a directory"))
+        .expect("the provider directory creates");
+    std::fs::write(&path, "not a cassette: a note the host keeps here")
+        .expect("the unrelated file writes");
+    let inner: Arc<dyn HttpTransport> = ScriptedTransport::shared(vec![Scripted::status(
+        200,
+        vec![Header::new("content-type", "text/event-stream")],
+        "the server echoed: Authorization: Bearer sk-abcdefghijklmnopqrstuvwxyz0123",
+    )]);
+    let recording = RecordingTransport::to_file(inner, &path);
+    let mut response = recording
+        .send(chat_request("{}"))
+        .await
+        .expect("the inner carrier answers");
+    read_body(&mut response).await;
+    drop(response);
+    drop(recording);
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("the unrelated file still reads"),
+        "not a cassette: a note the host keeps here",
+        "a file that is no cassette is not this run's to retire, whatever the refusal was"
+    );
+}
+
+#[tokio::test]
 async fn test_a_session_that_records_nothing_leaves_the_earlier_cassette_as_it_was() {
     let directory = scratch();
     let path = directory.path().join("openai").join("quiet.yaml");

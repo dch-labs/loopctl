@@ -22,7 +22,7 @@ use std::fmt;
 use crate::transport::{Header, Method, TransportRequest, TransportResponse};
 
 use super::format::{CassetteFile, Interaction, WhenSpec};
-use super::scrub::{legacy_query_pairs, origin_of, path_of, query_pairs};
+use super::scrub::{LegacyKey, legacy_key_of, legacy_query_pairs, path_of, query_pairs};
 
 /// The per-provider contract headers replay asserts are present.
 ///
@@ -195,15 +195,17 @@ pub struct ReplayIndex {
     /// decides a replay.
     routes: BTreeMap<Route, Vec<usize>>,
 
-    /// Each interaction's recorded origin, for a recording spelled as an
+    /// Each interaction's legacy key, for a recording spelled as an
     /// absolute URL.
     ///
     /// `None` for a path-only recording, which routes wherever it is
     /// replayed. `Some` marks a recording the previous recorder made, whose
-    /// lookup compared scheme and authority as well as path: such a
-    /// recording keeps both, so two hosts it told apart stay two routes and
-    /// its query is read the way that recorder read it.
-    origins: Vec<Option<String>>,
+    /// lookup compared the URL up to its `?` as one string: such a recording
+    /// keeps its origin — scheme and host, userinfo as spelled — and the
+    /// fragment its saved path carried there, so two hosts, two passwords, or
+    /// two fragments it told apart stay two routes, and its query is read the
+    /// way that recorder read it.
+    legacy_keys: Vec<Option<LegacyKey>>,
 }
 
 impl ReplayIndex {
@@ -218,14 +220,16 @@ impl ReplayIndex {
     /// such a cassette replays the requests it did when it was made, while a
     /// path-only key and an absent path, the wildcard, are indexed as they
     /// are.
-    /// Such a recording is also remembered by its origin, and keeps the two
+    /// Such a recording is also remembered by its legacy key, and keeps the
     /// things that recorder's lookup compared: a request must come from its
-    /// scheme and authority, so two hosts on one path stay two routes, and
-    /// its query is read from the request the way that recorder read it.
+    /// scheme and authority with the same userinfo and the same pre-query
+    /// fragment, so two hosts — or two fragments — on one path stay two
+    /// routes, and its query is read from the request the way that recorder
+    /// read it.
     #[must_use]
     pub fn new(file: CassetteFile) -> Self {
         let mut routes: BTreeMap<Route, Vec<usize>> = BTreeMap::new();
-        let mut origins = Vec::with_capacity(file.interactions.len());
+        let mut legacy_keys = Vec::with_capacity(file.interactions.len());
         for (position, interaction) in file.interactions.iter().enumerate() {
             let recorded = interaction.when.path.as_deref().unwrap_or_default();
             let route = Route::of(
@@ -233,13 +237,13 @@ impl ReplayIndex {
                 &path_of(recorded),
             );
             routes.entry(route).or_default().push(position);
-            origins.push(interaction.when.path.as_deref().and_then(origin_of));
+            legacy_keys.push(interaction.when.path.as_deref().and_then(legacy_key_of));
         }
         Self {
             provider: file.provider,
             interactions: file.interactions,
             routes,
-            origins,
+            legacy_keys,
         }
     }
 
@@ -269,8 +273,9 @@ impl ReplayIndex {
     /// A recording the previous recorder made — its path an absolute URL —
     /// is held to what that recorder's lookup compared: the request's pairs
     /// read the way it read them, so the pairs it saved keep constraining
-    /// the requests it matches, and the request's scheme and authority equal
-    /// to its own. A path-only recording routes wherever it is replayed.
+    /// the requests it matches, and the request's legacy key equal to its
+    /// own — origin with its userinfo as spelled, and the pre-query fragment.
+    /// A path-only recording routes wherever it is replayed.
     ///
     /// Returned in file order, so the first match is the file's first, and
     /// deduplicated, since the four lookups can hand back one position twice.
@@ -282,7 +287,7 @@ impl ReplayIndex {
         path: &str,
         query: &[(String, String)],
         legacy_query: &[(String, String)],
-        request_origin: Option<&str>,
+        request_key: Option<&LegacyKey>,
     ) -> Vec<usize> {
         let exact = self.routes.get(&Route::of(method, path));
         let any_method = self.routes.get(&Route::of("", path));
@@ -302,9 +307,11 @@ impl ReplayIndex {
             .into_iter()
             .filter(|position| {
                 self.interactions.get(*position).is_some_and(|interaction| {
-                    let legacy = match self.origins.get(*position).and_then(Option::as_deref) {
-                        Some(origin) if Some(origin) != request_origin => return false,
-                        Some(_) => true,
+                    let legacy = match self.legacy_keys.get(*position).and_then(Option::as_ref) {
+                        Some(recorded) => match request_key {
+                            Some(request) if recorded == request => true,
+                            _ => return false,
+                        },
                         None => false,
                     };
                     recorded_query_covered(
@@ -339,8 +346,8 @@ impl ReplayIndex {
         let path = path_of(&request.url);
         let query = query_pairs(&request.url);
         let legacy = legacy_query_pairs(&request.url);
-        let origin = origin_of(&request.url);
-        let candidates = self.candidates(method, &path, &query, &legacy, origin.as_deref());
+        let legacy_key = legacy_key_of(&request.url);
+        let candidates = self.candidates(method, &path, &query, &legacy, legacy_key.as_ref());
         if candidates.is_empty() {
             return Err(Miss::NoRoute);
         }

@@ -1462,6 +1462,97 @@ fn test_legacy_recordings_keep_their_authority_while_path_only_ones_route_anywhe
 }
 
 #[test]
+fn test_legacy_recordings_that_differ_only_in_the_case_of_their_userinfo_stay_apart() {
+    // The previous recorder compared a URL up to its `?` as one string, so
+    // `user:Pass@host` and `user:pass@host` were two recordings. Scheme and
+    // host fold to one origin; the userinfo keeps its bytes, and each request
+    // is served the recording that carries its own spelling of the password.
+    let two = "- when:\n    method: POST\n    path: https://user:Pass@host.example/v1\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: capitalized\n- when:\n    method: POST\n    path: https://user:pass@host.example/v1\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: lowercase\n";
+    let index = ReplayIndex::new(CassetteFile::parse(two, "openai").expect("the text parses"));
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    for (url, body) in [
+        ("https://user:Pass@HOST.example/v1", "capitalized"),
+        ("https://user:pass@host.example/v1", "lowercase"),
+    ] {
+        let found = index
+            .find(&post(url, &headers, "{}"))
+            .unwrap_or_else(|miss| panic!("{url} is a route: {miss:?}"));
+        assert_eq!(
+            found.then.body.as_deref(),
+            Some(body),
+            "each spelling of the password is served its own recording, whatever the case of the host"
+        );
+    }
+}
+
+#[test]
+fn test_legacy_recordings_that_differ_only_in_a_pre_query_fragment_stay_two_routes() {
+    // The previous recorder saved a URL up to its `?`, a fragment included when
+    // it came first, and looked the request up by that string: `…/v1#a` and
+    // `…/v1#b` were two routes. Both are keyed by the path they route on, as
+    // now, and held apart by the fragment each saved there; a request without
+    // the fragment matched neither before and matches neither now.
+    let two = "- when:\n    method: POST\n    path: https://example.test/v1#a\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: fragment a\n- when:\n    method: POST\n    path: https://example.test/v1#b\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: fragment b\n";
+    let index = ReplayIndex::new(CassetteFile::parse(two, "openai").expect("the text parses"));
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    for (url, body) in [
+        ("https://example.test/v1#a", "fragment a"),
+        ("https://example.test/v1#b", "fragment b"),
+    ] {
+        let found = index
+            .find(&post(url, &headers, "{}"))
+            .unwrap_or_else(|miss| panic!("{url} is a route: {miss:?}"));
+        assert_eq!(
+            found.then.body.as_deref(),
+            Some(body),
+            "each pre-query fragment is served its own recording"
+        );
+    }
+    assert!(
+        matches!(
+            index.find(&post("https://example.test/v1", &headers, "{}")),
+            Err(Miss::NoRoute)
+        ),
+        "a request without either fragment matched neither recording before, and matches neither now"
+    );
+}
+
+#[test]
+fn test_a_tab_before_the_authority_routes_like_the_parser_and_an_unreadable_authority_leaks_nothing()
+ {
+    use loopctl::cassette::scrub::path_of;
+    // A parser removes tab, line feed, and carriage return before it reads a
+    // URL, so `https:\t//user:pw@host/v1` is a request to `host` carrying that
+    // userinfo; the path is read the same way, and the userinfo stays out of
+    // it. A URL whose authority still cannot be read routes on `/` alone — its
+    // spelling may carry userinfo, which no recorded path or miss message may
+    // hold — while a path spelled without a scheme comes back as it came.
+    assert_eq!(
+        path_of("https:\t//user:opaque-value@host/v1"),
+        "/v1",
+        "the ignored byte is removed before the authority is read, so the userinfo is not"
+    );
+    assert_eq!(
+        path_of("https:\n//host/v1/chat?x=1#f"),
+        "/v1/chat",
+        "and the rest of the path, query, and fragment are read as ever"
+    );
+    assert_eq!(
+        path_of("https:user:opaque-value@host/v1"),
+        "/",
+        "an absolute URL whose authority cannot be read routes on the root, never on its own spelling"
+    );
+    assert_eq!(path_of("/v1/chat"), "/v1/chat");
+    assert_eq!(path_of("v1/chat"), "v1/chat");
+}
+
+#[test]
 fn test_a_secrets_refusal_names_the_shape_and_never_the_token() {
     // The explicit writer hands its refusal back to the host, and a host that
     // must know publication succeeded is told to check that result — which a

@@ -190,8 +190,11 @@ impl RecordingTransport {
     /// capture the recorder refused or lost an exchange of, a carrier failing
     /// before its headers or mid-body included — is announced on stderr, the
     /// one channel a drop has, and the cassette that was already at `path` is
-    /// removed when there is one and it can be, never one the session
-    /// published to that path through [`recorder`](Self::recorder); the
+    /// removed when there is one, it reads as a cassette, and it can be —
+    /// never one the session published to that path through
+    /// [`recorder`](Self::recorder), and never a file that is no cassette,
+    /// since a refusal decided from this session's own snapshot says nothing
+    /// about what else the destination may hold; the
     /// notice says which. The removal and the notice are best effort: should
     /// the removal fail while stderr also refuses the notice, the earlier
     /// cassette stays and nothing is said, so a host that must know
@@ -471,8 +474,9 @@ impl Flush {
 ///
 /// Spelled into the drop-time notice, so the notice never claims a removal
 /// that did not happen. The outcome is decided by one `remove_file`, whose
-/// three results map onto three variants, with the fourth for a path the
-/// session has itself published to, which is never removed.
+/// three results map onto three variants, with two others for entries that are
+/// never removed: a path the session has itself published to, and a file that
+/// is no cassette.
 #[derive(Debug)]
 enum Earlier {
     /// There was none to remove.
@@ -499,6 +503,13 @@ enum Earlier {
     /// in place; a cassette the host published to some other path says
     /// nothing about this one.
     Published,
+    /// Nothing was removed: what sits at the path does not read as a cassette.
+    ///
+    /// The destination may hold a file the recording workflow never wrote, and
+    /// a refusal computed from this session's own snapshot says nothing about
+    /// it. It is left in place and named, so the host knows the path still
+    /// holds a file it did not get from a recording.
+    Unrecognized,
 }
 
 impl fmt::Display for Earlier {
@@ -517,6 +528,10 @@ impl fmt::Display for Earlier {
                 f,
                 "the cassette there is this session's own publication and was left in place"
             ),
+            Self::Unrecognized => write!(
+                f,
+                "the file there does not read as a cassette and was left in place"
+            ),
         }
     }
 }
@@ -524,10 +539,21 @@ impl fmt::Display for Earlier {
 /// Remove the cassette at `path` once this run's publication has failed, so
 /// a stale one is not replayed as this run's.
 ///
-/// Attempted when there is one and it can be removed, and saying so either
-/// way. The outcome rides into the drop-time notice, which never claims a
-/// removal that did not happen.
+/// Only a file that reads as a cassette is removed: the destination may hold
+/// something the recording workflow never wrote, and a refusal decided from
+/// this session's own snapshot was decided before that file was read. A file
+/// that does not read as one is left alone and named. Attempted when there is
+/// a cassette and it can be removed, and saying so either way. The outcome
+/// rides into the drop-time notice, which never claims a removal that did not
+/// happen.
 fn retire_earlier(path: &Path) -> Earlier {
+    match CassetteFile::read(path) {
+        Ok(_) => {}
+        Err(CassetteError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Earlier::Absent;
+        }
+        Err(_) => return Earlier::Unrecognized,
+    }
     match std::fs::remove_file(path) {
         Ok(()) => Earlier::Removed,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Earlier::Absent,
@@ -1040,28 +1066,64 @@ mod tests {
             matches!(retire_earlier(&path), Earlier::Absent),
             "nothing there: nothing to remove, and the notice says so"
         );
-        std::fs::write(&path, "earlier").expect("the earlier cassette writes");
+        Recorder::new("openai")
+            .write(&path)
+            .expect("the earlier cassette writes");
         assert!(
             matches!(retire_earlier(&path), Earlier::Removed),
             "a cassette there is removed"
         );
         assert!(!path.exists());
-        std::fs::create_dir(&path)
-            .expect("a directory stands in for a cassette that cannot be unlinked");
+        std::fs::write(&path, "not a cassette: a note the host keeps here")
+            .expect("an unrelated file writes");
         assert!(
-            matches!(retire_earlier(&path), Earlier::Kept(_)),
-            "a removal that fails is reported, not assumed"
+            matches!(retire_earlier(&path), Earlier::Unrecognized),
+            "a file that is no cassette is not this run's to retire, whatever the refusal was"
         );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("the unrelated file still reads"),
+            "not a cassette: a note the host keeps here",
+            "and it is still there, untouched"
+        );
+        std::fs::remove_file(&path).expect("the note goes, for the next entry");
+        std::fs::create_dir(&path).expect("a directory stands in for an entry that is no cassette");
         assert!(
-            path.is_dir(),
-            "and the thing that could not be removed is still there"
+            matches!(retire_earlier(&path), Earlier::Unrecognized),
+            "an entry that does not read as a cassette is left alone, not unlinked"
         );
+        std::fs::remove_dir(&path).expect("the directory goes");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            Recorder::new("openai")
+                .write(&path)
+                .expect("a cassette writes");
+            let parent = path.parent().expect("the path has a directory");
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555))
+                .expect("the directory goes read-only");
+            let outcome = retire_earlier(&path);
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755))
+                .expect("the directory is writable again");
+            assert!(
+                matches!(outcome, Earlier::Kept(_)),
+                "a removal that fails is reported, not assumed"
+            );
+            assert!(
+                path.exists(),
+                "and the thing that could not be removed is still there"
+            );
+        }
         assert!(
             Earlier::Absent
                 .to_string()
                 .contains("no cassette was there")
         );
         assert!(Earlier::Removed.to_string().contains("was removed"));
+        assert!(
+            Earlier::Unrecognized
+                .to_string()
+                .contains("does not read as a cassette")
+        );
         assert!(
             Earlier::Kept(std::io::Error::other("x"))
                 .to_string()

@@ -24,7 +24,7 @@ use super::format::{
 };
 use super::replay::method_name;
 use super::scrub::{
-    keep_request_headers, keep_response_header_pairs, path_of, scan_for_secrets, scrub,
+    keep_request_headers, keep_response_header_pairs, origin_of, path_of, scan_for_secrets, scrub,
     scrubbed_query,
 };
 
@@ -126,6 +126,7 @@ impl Recorder {
             WhenSpec {
                 method: Some(method_name(request.method).to_string()),
                 path: Some(path_of(&request.url).to_string()),
+                origin: origin_of(&request.url),
                 query_param: (!query.is_empty()).then_some(query),
                 header: (!headers.is_empty()).then_some(headers),
                 body: None,

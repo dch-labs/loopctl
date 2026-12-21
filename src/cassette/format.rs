@@ -76,6 +76,19 @@ pub struct WhenSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
 
+    /// The scheme and host the request went to, when the recording kept it.
+    ///
+    /// Recorded beside the path by a recording transport and by
+    /// [`Recorder::record`](crate::cassette::Recorder::record), with any
+    /// userinfo left out. Replay requires it only where a route holds
+    /// recordings of more than one origin — a capture that spoke to two hosts
+    /// on one path — so that each host is served its own response; a route
+    /// with one origin, or none, still replays wherever the cassette is
+    /// replayed. A cassette written before the field existed reads it as
+    /// absent, and a hand-written fixture may leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+
     /// Recorded query parameters, matched exactly.
     ///
     /// Sensitive names keep their slot with the scrubbed dummy value, because

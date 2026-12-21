@@ -16,13 +16,13 @@
 //! it — a carrier that injects the wildcard for every request recorded it,
 //! and a carrier that injects nothing is not drift.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::transport::{Header, Method, TransportRequest, TransportResponse};
 
 use super::format::{CassetteFile, Interaction, WhenSpec};
-use super::scrub::{legacy_key_of, legacy_query_pairs, path_of, query_pairs};
+use super::scrub::{legacy_key_of, legacy_query_pairs, origin_of, path_of, query_pairs};
 
 /// The per-provider contract headers replay asserts are present.
 ///
@@ -283,6 +283,13 @@ impl ReplayIndex {
     /// separately by the base and never dropped for an exact match, so it
     /// still serves a request the exact legacy recording cannot.
     ///
+    /// A route that holds recordings of more than one origin — a capture that
+    /// spoke to two hosts on one path — requires a recording's origin to
+    /// equal the request's, so each host is served its own response; a
+    /// recording that kept no origin stays eligible. A route with one origin,
+    /// or none, asks nothing, so a single-host cassette still replays
+    /// wherever it is replayed.
+    ///
     /// Returned in file order, so the first match is the file's first, and
     /// deduplicated, since the four lookups can hand back one position twice.
     /// Only the query filter narrows them here; headers and body are judged
@@ -294,6 +301,7 @@ impl ReplayIndex {
         query: &[(String, String)],
         legacy_query: &[(String, String)],
         request_key: Option<&str>,
+        request_origin: Option<&str>,
     ) -> Vec<usize> {
         let exact = self.routes.get(&Route::of(method, path));
         let any_method = self.routes.get(&Route::of("", path));
@@ -309,6 +317,12 @@ impl ReplayIndex {
             .collect();
         positions.sort_unstable();
         positions.dedup();
+        let origins: BTreeSet<&str> = positions
+            .iter()
+            .filter_map(|position| self.interactions.get(*position))
+            .filter_map(|interaction| interaction.when.origin.as_deref())
+            .collect();
+        let several_origins = origins.len() > 1;
         let exact = request_key.is_some()
             && positions.iter().any(|position| {
                 self.legacy_keys.get(*position).and_then(Option::as_deref) == request_key
@@ -322,6 +336,15 @@ impl ReplayIndex {
                         .path
                         .as_deref()
                         .is_some_and(|path| !path.is_empty());
+                    if several_origins
+                        && interaction
+                            .when
+                            .origin
+                            .as_deref()
+                            .is_some_and(|recorded| Some(recorded) != request_origin)
+                    {
+                        return false;
+                    }
                     let legacy = match self.legacy_keys.get(*position).and_then(Option::as_deref) {
                         Some(recorded) => match request_key {
                             Some(request) if recorded == request => true,
@@ -363,7 +386,15 @@ impl ReplayIndex {
         let query = query_pairs(&request.url);
         let legacy = legacy_query_pairs(&request.url);
         let legacy_key = legacy_key_of(&request.url);
-        let candidates = self.candidates(method, &path, &query, &legacy, legacy_key.as_deref());
+        let origin = origin_of(&request.url);
+        let candidates = self.candidates(
+            method,
+            &path,
+            &query,
+            &legacy,
+            legacy_key.as_deref(),
+            origin.as_deref(),
+        );
         if candidates.is_empty() {
             return Err(Miss::NoRoute);
         }

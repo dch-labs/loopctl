@@ -99,6 +99,7 @@ fn interaction(
         when: loopctl::cassette::format::WhenSpec {
             method: Some("POST".to_string()),
             path: Some(path.to_string()),
+            origin: None,
             query_param: query,
             header: request_headers,
             body: Some(request_body.to_string()),
@@ -1749,6 +1750,120 @@ fn test_a_legacy_key_keeps_the_raw_spelling_of_a_url_that_needs_cleaning() {
             "a cleanly spelled request matches none of the raw keys: {url}"
         );
     }
+}
+
+#[test]
+fn test_a_legacy_key_is_decided_on_the_pre_query_spelling() {
+    // The key covers a URL only up to its `?`, so whether it must be kept raw
+    // is decided on that same text. A space that lives only in the query is
+    // not part of the key: a request whose host would fold must fold, or a
+    // recording made for it — folded at index time — could never be equal.
+    // A tab in the scheme is part of the key, and still keeps it raw.
+    let folded = "- when:\n    method: POST\n    path: https://EXAMPLE.test/v1\n    query_param:\n    - name: x\n      value: '1 '\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: folded\n";
+    let index = ReplayIndex::new(CassetteFile::parse(folded, "openai").expect("the text parses"));
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    for host in ["EXAMPLE.test", "example.test"] {
+        let url = format!("https://{host}/v1?x=1 ");
+        let found = index
+            .find(&post(&url, &headers, "{}"))
+            .unwrap_or_else(|miss| {
+                panic!("the identical request matches, host folded alike on both sides: {miss:?}")
+            });
+        assert_eq!(found.then.body.as_deref(), Some("folded"));
+    }
+
+    let raw = "- when:\n    method: POST\n    path: \"ht\\ttps://host-a.example/v1\"\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: raw\n";
+    let index = ReplayIndex::new(CassetteFile::parse(raw, "openai").expect("the text parses"));
+    let found = index
+        .find(&post("ht\ttps://host-a.example/v1?x=1 ", &headers, "{}"))
+        .expect("a tab in the scheme keeps the key raw, query or no query");
+    assert_eq!(found.then.body.as_deref(), Some("raw"));
+    assert_eq!(
+        index.find(&post("https://host-a.example/v1?x=1 ", &headers, "{}")),
+        Err(Miss::NoRoute),
+        "and a cleanly spelled request still does not match it"
+    );
+}
+
+#[test]
+fn test_a_route_with_several_origins_serves_each_host_its_own_recording() {
+    // A capture may speak to two hosts on one path with everything else
+    // identical, and the carrier told them apart by the origin. Each
+    // exchange's origin is recorded beside its path, and a route holding
+    // more than one origin requires a recording's to equal the request's,
+    // so each host is served its own response. A route with one origin asks
+    // nothing and replays wherever the cassette is replayed, and a recording
+    // that kept no origin stays eligible beside recorded ones.
+    let two_hosts = "- when:\n    method: POST\n    path: /v1\n    origin: https://host-a.example\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: from a\n- when:\n    method: POST\n    path: /v1\n    origin: https://host-b.example\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: from b\n";
+    let index =
+        ReplayIndex::new(CassetteFile::parse(two_hosts, "openai").expect("the text parses"));
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    for (url, body) in [
+        ("https://host-a.example/v1", "from a"),
+        ("https://host-b.example/v1", "from b"),
+        ("HTTPS://HOST-A.EXAMPLE/v1", "from a"),
+    ] {
+        let found = index
+            .find(&post(url, &headers, "{}"))
+            .unwrap_or_else(|miss| panic!("{url} is a route: {miss:?}"));
+        assert_eq!(
+            found.then.body.as_deref(),
+            Some(body),
+            "each origin is served its own recording, whatever the case of its spelling"
+        );
+    }
+    assert_eq!(
+        index.find(&post("https://host-c.example/v1", &headers, "{}")),
+        Err(Miss::NoRoute),
+        "a host the route never recorded is no route"
+    );
+
+    let one_host = "- when:\n    method: POST\n    path: /single\n    origin: https://api.example\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: portable\n";
+    let index = ReplayIndex::new(CassetteFile::parse(one_host, "openai").expect("the text parses"));
+    let found = index
+        .find(&post("https://cassette.local/single", &headers, "{}"))
+        .expect("a route with one origin still replays wherever the cassette is replayed");
+    assert_eq!(found.then.body.as_deref(), Some("portable"));
+
+    let beside = "- when:\n    method: POST\n    path: /v1\n    origin: https://host-a.example\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: from a\n- when:\n    method: POST\n    path: /v1\n    origin: https://host-b.example\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: from b\n- when:\n    method: POST\n    path: /v1\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: kept no origin\n";
+    let index = ReplayIndex::new(CassetteFile::parse(beside, "openai").expect("the text parses"));
+    let found = index
+        .find(&post("https://host-c.example/v1", &headers, "{}"))
+        .expect("a recording that kept no origin stays eligible beside recorded ones");
+    assert_eq!(found.then.body.as_deref(), Some("kept no origin"));
+}
+
+#[test]
+fn test_a_recorded_origin_leaves_the_userinfo_out() {
+    // The origin is a destination a cassette may keep; a userinfo is not.
+    // One is left out when the origin is read, never recorded and never
+    // scrubbed afterwards, so no file ever holds it.
+    let recorder = Recorder::new("openai");
+    recorder
+        .record(
+            &post("https://user:opaque-value@Host.Example:8443/v1", &[], "{}"),
+            200,
+            &[Header::new("content-type", "text/event-stream")],
+            b"ok",
+        )
+        .expect("a text exchange records");
+    let file = recorder.finish();
+    assert_eq!(
+        file.interactions[0].when.origin.as_deref(),
+        Some("https://host.example:8443"),
+        "the scheme, host, and port, folded, with the userinfo left out"
+    );
+    let yaml = file.to_yaml().expect("the cassette serializes");
+    assert!(
+        !yaml.contains("opaque-value") && !yaml.contains("user:"),
+        "and nothing of the userinfo is in the text: {yaml}"
+    );
 }
 
 /// A bare-sequence rendering of `interactions`, for building an index

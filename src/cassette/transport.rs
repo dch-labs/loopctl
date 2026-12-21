@@ -36,7 +36,8 @@ use super::format::{CassetteError, CassetteFile, Pair, WhenSpec, directory_provi
 use super::record::Recorder;
 use super::replay::{Miss, ReplayIndex, method_name};
 use super::scrub::{
-    keep_request_headers, keep_response_header_pairs, path_of, query_pairs, scrubbed_query,
+    keep_request_headers, keep_response_header_pairs, origin_of, path_of, query_pairs,
+    scrubbed_query,
 };
 
 /// A cassette in memory, answering requests as a transport.
@@ -931,6 +932,7 @@ fn kept_head(request: &TransportRequest) -> WhenSpec {
     WhenSpec {
         method: Some(method_name(request.method).to_string()),
         path: Some(path_of(&request.url).to_string()),
+        origin: origin_of(&request.url),
         query_param: (!query.is_empty()).then_some(query),
         header: (!headers.is_empty()).then_some(headers),
         body: None,

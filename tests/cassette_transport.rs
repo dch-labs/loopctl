@@ -1992,6 +1992,81 @@ async fn test_a_bare_filename_takes_its_provider_from_the_directory_it_lands_in(
     );
 }
 
+#[tokio::test]
+async fn test_a_capture_that_spans_two_hosts_on_one_path_replays_each_its_own() {
+    // Two live destinations in one scenario, same path, headers, and body:
+    // the carrier told them apart by the origin, and so must the cassette.
+    // Each exchange records its origin beside its path, and on replay a
+    // route holding both serves each host its own response, where indexing
+    // by path alone served the first to both.
+    let directory = scratch();
+    let path = directory.path().join("openai").join("two_hosts.yaml");
+    let inner: Arc<dyn HttpTransport> = ScriptedTransport::shared(vec![
+        Scripted::status(
+            200,
+            vec![Header::new("content-type", "text/event-stream")],
+            "from a",
+        ),
+        Scripted::status(
+            200,
+            vec![Header::new("content-type", "text/event-stream")],
+            "from b",
+        ),
+    ]);
+    let recorder = Arc::new(Recorder::new("openai"));
+    let recording = RecordingTransport::new(inner, Arc::clone(&recorder));
+    for host in ["api-a.example", "api-b.example"] {
+        let mut response = recording
+            .send(post(
+                &format!("https://{host}/v1/chat/completions?alt=sse&key=AIzaRealKey0123456789"),
+                &[
+                    ("authorization", "Bearer anything"),
+                    ("content-type", "application/json"),
+                ],
+                "{}",
+            ))
+            .await
+            .expect("the inner carrier answers");
+        read_body(&mut response).await;
+    }
+    recorder.write(&path).expect("a clean cassette writes");
+    let file = std::fs::read_to_string(&path).expect("the cassette reads");
+    assert!(
+        file.contains("origin: https://api-a.example")
+            && file.contains("origin: https://api-b.example"),
+        "each exchange's origin is in the file beside its path: {file}"
+    );
+
+    let replay = ReplayTransport::from_path(&path).expect("the cassette reads back");
+    let headers = [
+        ("authorization", "Bearer anything"),
+        ("content-type", "application/json"),
+    ];
+    for (host, expected) in [("api-a.example", "from a"), ("api-b.example", "from b")] {
+        let mut served = replay
+            .send(post(
+                &format!("https://{host}/v1/chat/completions?alt=sse&key=cassette-key"),
+                &headers,
+                "{}",
+            ))
+            .await
+            .unwrap_or_else(|miss| panic!("{host} is a route: {miss:?}"));
+        let body = String::from_utf8(read_body(&mut served).await).expect("text");
+        assert_eq!(body, expected, "each host is served its own response");
+    }
+    let elsewhere = expect_miss(
+        replay
+            .send(post(
+                "https://api-c.example/v1/chat/completions?alt=sse&key=cassette-key",
+                &headers,
+                "{}",
+            ))
+            .await,
+        "a host the capture never spoke to is no route",
+    );
+    assert!(elsewhere.to_string().contains("no route"), "{elsewhere}");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn test_from_env_with_an_undecodable_switch_value_replays_like_a_typo() {

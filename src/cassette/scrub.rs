@@ -323,6 +323,9 @@ fn authority_rest<'a>(scheme: &str, rest: &'a str, backslash_is_slash: bool) -> 
 /// path-only for it: the key is the raw spelling, up to the `?`, unfolded.
 /// Only a request spelled the very same way matches it, as the base's raw
 /// compare matched, and one spelled cleanly for another host never does.
+/// The decision is made on that pre-query spelling alone, the text the key
+/// covers, as it is made for a recorded path: a space that lives only in the
+/// query is not part of the key and must not turn a foldable request raw.
 ///
 /// `None` is a path-only spelling — no scheme, or a scheme a parser reads
 /// literally without `//` — which routes wherever it is replayed: such a
@@ -331,10 +334,10 @@ fn authority_rest<'a>(scheme: &str, rest: &'a str, backslash_is_slash: bool) -> 
 /// time and for the request's URL at lookup time; a legacy candidate stands
 /// only while the two strings are equal.
 pub(crate) fn legacy_key_of(url: &str) -> Option<String> {
-    if needs_cleaning(url) && legacy_key_of(&cleaned_url(url)).is_some() {
-        return Some(url.split('?').next().unwrap_or(url).to_string());
-    }
     let before_query = url.split('?').next().unwrap_or(url);
+    if needs_cleaning(before_query) && legacy_key_of(&cleaned_url(before_query)).is_some() {
+        return Some(before_query.to_string());
+    }
     let (scheme, rest) = before_query.split_once(':')?;
     if !is_scheme(scheme) {
         return None;
@@ -360,6 +363,35 @@ pub(crate) fn legacy_key_of(url: &str) -> Option<String> {
         scheme.to_ascii_lowercase(),
         host.to_ascii_lowercase()
     ))
+}
+
+/// The origin of `url` — its scheme and host, with any port — when it has
+/// one, as a lowercase string with the userinfo left out.
+///
+/// The part of a destination a carrier acts on and a cassette may keep. A
+/// userinfo never enters a file, so it is left out here rather than scrubbed
+/// later. `None` for a path-only spelling, which names no host, and for a URL
+/// read as a parser reads it after cleaning.
+pub(crate) fn origin_of(url: &str) -> Option<String> {
+    let before_query = url.split('?').next().unwrap_or(url);
+    let before_query = if needs_cleaning(before_query) {
+        cleaned_url(before_query)
+    } else {
+        before_query.to_string()
+    };
+    let (scheme, rest) = before_query.split_once(':')?;
+    if !is_scheme(scheme) {
+        return None;
+    }
+    let after_authority = authority_rest(scheme, rest, is_special_scheme(scheme))?;
+    let authority_end = after_authority
+        .find(['/', '#', '\\'])
+        .unwrap_or(after_authority.len());
+    let authority = after_authority.get(..authority_end).unwrap_or("");
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    Some(format!("{}://{host}", scheme.to_ascii_lowercase()).to_ascii_lowercase())
 }
 
 /// Whether `scheme` is one a URL parser reads with backslashes as slashes.

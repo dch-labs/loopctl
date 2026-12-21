@@ -660,26 +660,33 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_write_during_a_capture_never_publishes_an_exchange_recorded_after_a_refusal() {
-        // The control is a clean write before any refusal, on this thread.
-        // Then, per round, another thread refuses an exchange and records a
-        // text exchange after it, and hands the round over; the write that
-        // follows must be refused and must leave the control cassette as it
-        // was. A refusal and the exchange recorded after it can land anywhere
-        // relative to a write, on any thread, and a write that answers Ok
-        // must never have published that exchange: the refusal count is read
-        // in the same critical section as the snapshot.
-        let recorder = Recorder::new("openai");
-        let directory = tempfile::tempdir().expect("a scratch directory writes");
-        let path = directory.path().join("capture.yaml");
-        let request = TransportRequest {
+    /// A minimal text exchange's request, for a capture that needs only bytes.
+    fn text_request() -> TransportRequest {
+        TransportRequest {
             method: crate::transport::Method::Post,
             url: "https://example.test/v1".to_string(),
             headers: Vec::new(),
             body: b"{}".to_vec(),
             deadline: None,
-        };
+        }
+    }
+
+    #[test]
+    fn a_write_after_a_refusal_counted_on_another_thread_is_refused_and_leaves_the_earlier_cassette_as_it_was()
+     {
+        // The control is a clean write before any refusal, on this thread.
+        // Then, per round, another thread refuses an exchange and records a
+        // text exchange after it, and hands the round over; the write that
+        // follows must be refused and must leave the control cassette as it
+        // was. The hand-over fixes the order — the refusal and the exchange
+        // after it always land before the write — so what this pins is that a
+        // refusal counted on another thread refuses every later write and
+        // publishes nothing after it; that the count and the snapshot are read
+        // together when a write races a refusal is the next test's to disturb.
+        let recorder = Recorder::new("openai");
+        let directory = tempfile::tempdir().expect("a scratch directory writes");
+        let path = directory.path().join("capture.yaml");
+        let request = text_request();
         recorder
             .record(&request, 200, &[], b"before any refusal")
             .expect("a text exchange records");
@@ -732,6 +739,58 @@ mod tests {
             std::fs::read_to_string(&path).expect("the published cassette reads"),
             control,
             "and nothing recorded after a refusal was ever published"
+        );
+    }
+
+    #[test]
+    fn a_write_racing_a_refusal_never_publishes_the_exchange_recorded_after_it() {
+        // Here nothing orders the refusal and the exchange recorded after it
+        // against a write on another thread: a barrier releases both at once,
+        // and the scheduler decides. Whatever the interleaving, a write that
+        // answers Ok read the refusal count and the exchanges under one lock,
+        // so it never cloned an exchange recorded after a refusal — and the
+        // file it published is read back to say so. A round the writer loses
+        // is a refusal, which the test above pins; this one is a detector for
+        // the interleaving in between, run many times because its window is
+        // narrow, and it asserts that the writer did win some rounds so it
+        // cannot pass by never publishing.
+        let rounds = 256;
+        let mut published = 0;
+        for _ in 0..rounds {
+            let directory = tempfile::tempdir().expect("a scratch directory writes");
+            let path = directory.path().join("capture.yaml");
+            let recorder = Recorder::new("openai");
+            let request = text_request();
+            recorder
+                .record(&request, 200, &[], b"before any refusal")
+                .expect("a text exchange records");
+            let start = std::sync::Barrier::new(2);
+            let published_round = std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    start.wait();
+                    recorder.refuse_exchange();
+                    recorder
+                        .record(&request, 200, &[], b"text after a refusal")
+                        .expect("a text exchange records after a refusal");
+                });
+                start.wait();
+                let ok = recorder.write(&path).is_ok();
+                worker.join().expect("the worker did not panic");
+                ok
+            });
+            if published_round {
+                published += 1;
+                let text = std::fs::read_to_string(&path).expect("the published cassette reads");
+                assert!(
+                    text.contains("before any refusal") && !text.contains("text after a refusal"),
+                    "a write that answered Ok published the clean exchange alone: {text}"
+                );
+            }
+            assert_eq!(recorder.refusals(), 1, "the worker refused one exchange");
+        }
+        assert!(
+            published > 0,
+            "the writer won no round in {rounds}, so the Ok path was never read back"
         );
     }
 

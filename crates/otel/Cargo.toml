@@ -17,6 +17,7 @@ http = "1.6.0"
 opentelemetry = "0.33.1"
 opentelemetry_sdk = { version = "0.33.1", features = ["rt-tokio", "metrics"] }
 opentelemetry-http = { version = "0.33.1", features = ["reqwest-blocking"] }
+opentelemetry-appender-tracing = { version = "0.33.1", optional = true }
 opentelemetry-otlp = { version = "0.33.1", features = ["trace", "metrics", "http-proto"] }
 reqwest = { version = "0.13.2", default-features = false, features = ["blocking"] }
 tonic = { version = "0.14.9", default-features = false, optional = true }
@@ -27,6 +28,8 @@ thiserror = "2.0.20"
 
 [dev-dependencies]
 loopctl = { path = "../..", version = "=0.7.0", features = ["testing"] }
+opentelemetry-proto = { version = "0.33.1", features = ["gen-tonic-messages"] }
+prost = "0.14.6"
 serde_json = "1.0.143"
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "time"] }
 opentelemetry_sdk = { version = "0.33.1", features = ["testing"] }
@@ -35,6 +38,11 @@ tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
 [features]
 default = []
 grpc = ["opentelemetry-otlp/grpc-tonic", "dep:tonic"]
+logs = [
+    "dep:opentelemetry-appender-tracing",
+    "opentelemetry-otlp/logs",
+    "opentelemetry_sdk/logs",
+]
 
 [lints]
 workspace = true

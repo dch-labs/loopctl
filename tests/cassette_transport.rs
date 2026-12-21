@@ -794,10 +794,13 @@ async fn test_the_drop_time_write_refuses_a_cassette_that_carries_a_secret() {
         !path.exists(),
         "a refused write leaves nothing on disk, least of all the secret"
     );
-    let leaked_temporary = path.with_file_name(".leak.yaml.tmp");
-    assert!(
-        !leaked_temporary.exists(),
-        "and no temporary file behind it"
+    assert_eq!(
+        staged_files_in(
+            path.parent().expect("the cassette has a directory"),
+            ".cassette-"
+        ),
+        0,
+        "and no staging entry behind it"
     );
 }
 
@@ -1005,6 +1008,7 @@ async fn test_the_authoritys_userinfo_never_reaches_a_cassette_or_a_miss() {
     let directory = scratch();
     let path = directory.path().join("openai").join("userinfo.yaml");
     let slashed = "https:////user:opaque-value@api.openai.com/v1/chat/completions?alt=sse&key=AIzaRealKey0123456789";
+    let slashed_with_dummy_key = slashed.replace("AIzaRealKey0123456789", "cassette-key");
     let canonical = "https://replay.invalid/v1/chat/completions?alt=sse&key=cassette-key";
     let headers = [
         ("authorization", "Bearer anything"),
@@ -1036,11 +1040,21 @@ async fn test_the_authoritys_userinfo_never_reaches_a_cassette_or_a_miss() {
         "and is served the recording's body: {served_body}"
     );
 
+    let mut tolerated = replay
+        .send(post(
+            &format!("{slashed_with_dummy_key}&extra=1"),
+            &headers,
+            "{}",
+        ))
+        .await
+        .expect("an extra query pair is no drift: the slashed spelling with the dummy key serves");
+    read_body(&mut tolerated).await;
+
     let miss = expect_miss(
         replay
             .send(post(&format!("{slashed}&extra=1"), &headers, "{}"))
             .await,
-        "an unrecorded query pair is no route",
+        "the slashed spelling carrying the real key is no route",
     );
     let text = miss.to_string();
     assert!(

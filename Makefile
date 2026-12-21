@@ -58,6 +58,7 @@ test:
 	cargo test -p loopctl-sqlite
 	cargo test -p loopctl-hnsw
 	cargo test -p loopctl-otel
+	cargo test -p loopctl-otel --features logs
 	cargo test -p loopctl-langfuse
 
 clippy:
@@ -66,6 +67,7 @@ clippy:
 	cargo clippy --all-targets -p loopctl-sqlite -- -D warnings
 	cargo clippy --all-targets -p loopctl-hnsw -- -D warnings
 	cargo clippy --all-targets -p loopctl-otel -- -D warnings
+	cargo clippy --all-targets -p loopctl-otel --features logs -- -D warnings
 	cargo clippy --all-targets -p loopctl-langfuse -- -D warnings
 
 darwin-clippy:
@@ -96,6 +98,7 @@ docs:
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p loopctl-sqlite
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p loopctl-hnsw
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p loopctl-otel
+	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p loopctl-otel --features logs
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p loopctl-langfuse
 
 examples:

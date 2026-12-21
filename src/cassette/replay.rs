@@ -148,6 +148,91 @@ pub(crate) fn method_name(method: Method) -> &'static str {
     }
 }
 
+/// What a lookup reads a request as, beside its route.
+///
+/// Built once per [`ReplayIndex::find`] and handed to
+/// [`ReplayIndex::candidates`], so every predicate a candidate is judged by
+/// reads the same request the same way. Its fields are the request's
+/// readings, never the candidate's, which come from the recording.
+#[derive(Clone, Copy)]
+struct Lookup<'a> {
+    /// The request's method, upper-cased as the route table spells it.
+    ///
+    /// Folded on both sides, so `post` and `POST` are one route. A recording
+    /// that left its method out routes on this one whatever it is.
+    method: &'a str,
+
+    /// The path the request routes on.
+    ///
+    /// [`path_of`](crate::cassette::scrub::path_of)'s reading, which drops
+    /// the authority and the query. That is what lets a cassette replay
+    /// wherever it is replayed, and what keeps a userinfo out of a route.
+    path: &'a str,
+
+    /// The request's query pairs as this engine reads them.
+    ///
+    /// The fragment dropped first, since a carrier never sends it. These are
+    /// the pairs a path-only recording is held to.
+    query: &'a [(String, String)],
+
+    /// The request's query pairs as the previous recorder read them.
+    ///
+    /// Everything after the first `?`, wherever it sits. These are the pairs
+    /// a legacy recording is held to, since that is how it saved them.
+    legacy_query: &'a [(String, String)],
+
+    /// The request's legacy key, for a request spelled as an absolute URL.
+    ///
+    /// [`legacy_key_of`](crate::cassette::scrub::legacy_key_of)'s reading:
+    /// the saved URL up to the `?`, scheme and host folded. `None` for a
+    /// path-only request, which no legacy recording can match.
+    key: Option<&'a str>,
+
+    /// The request's URL up to its `?`, byte for byte as spelled.
+    ///
+    /// What a legacy recording's saved path is compared with. An exact
+    /// spelling is ranked ahead of one that only folds to the same key.
+    spelling: &'a str,
+
+    /// The request's origin, for a request that names a host.
+    ///
+    /// [`origin_of`](crate::cassette::scrub::origin_of)'s reading: scheme
+    /// and host, userinfo and default port left out. `None` for a path-only
+    /// request, which no origin-bound recording can match.
+    origin: Option<&'a str>,
+}
+
+/// Where a candidate stands against the others on its route.
+///
+/// Decided in [`ReplayIndex::candidates`] once the query filter has run, and
+/// the order [`ReplayIndex::find`] tries candidates in: the first that fully
+/// matches answers. A lower rank is therefore a claim that gives way only
+/// to a fuller match ahead of it, never to a key that merely matched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Precedence {
+    /// A legacy recording whose saved spelling equals the request's byte for
+    /// byte.
+    ///
+    /// The previous engine's literal lookup would have served exactly this
+    /// one. So it goes before anything merely folded to the same key, which
+    /// that lookup would have refused.
+    LegacySpelled,
+
+    /// A legacy recording whose key equals the request's only once folded.
+    ///
+    /// A match the previous engine would not have made, since the spellings
+    /// differed in case. It is offered when no recording spells the request
+    /// exactly, because a host spelled in another case still meant this host.
+    LegacyFolded,
+
+    /// A path-only or wildcard recording, or one that kept no legacy key.
+    ///
+    /// Portable: it routes wherever it is replayed. It serves whenever no
+    /// legacy candidate ahead of it can answer the request, and never
+    /// otherwise loses its place to one.
+    Portable,
+}
+
 /// One route: the recorded method and path, upper-cased for the method.
 ///
 /// An absent recorded field routes on anything, which is why a lookup
@@ -182,11 +267,13 @@ pub struct ReplayIndex {
     /// in [`find`](Self::find).
     /// An unknown provider asserts nothing beyond the recorded bytes.
     provider: String,
+
     /// The interactions in file order.
     ///
     /// The first matching interaction in file order wins a replay.
     /// Positions in the route table index into this vector.
     interactions: Vec<Interaction>,
+
     /// Each route to the interactions that share it, in file order.
     ///
     /// A route is the recorded method and path; an absent recorded field routes
@@ -274,92 +361,112 @@ impl ReplayIndex {
     /// read the way it read them, so the pairs it saved keep constraining
     /// the requests it matches, and the request's legacy key equal to its
     /// own — the saved URL up to the `?`, scheme and host folded, every other
-    /// byte as it was. A path-only recording routes wherever it is replayed,
-    /// and yields to an exact legacy match: a request spelled as an absolute
-    /// URL is served by the recording made for that URL when there is one, as
-    /// the base's literal lookup served it, and by a path-only recording only
-    /// when there is not. That precedence is a path-only recording's alone: a
-    /// recording with no path, or an empty one, is the wildcard, keyed
-    /// separately by the base and never dropped for an exact match, so it
-    /// still serves a request the exact legacy recording cannot.
+    /// byte as it was.
     ///
-    /// A route that holds recordings of more than one origin — a capture that
-    /// spoke to two hosts on one path — requires a recording's origin to
-    /// equal the request's, so each host is served its own response; a
-    /// recording that kept no origin stays eligible. A route with one origin,
-    /// or none, asks nothing, so a single-host cassette still replays
-    /// wherever it is replayed.
+    /// Precedence is decided when a candidate is known to answer, never when
+    /// its key matches. Every candidate that passes the query filter is kept
+    /// and ranked: a legacy-key match first, and among those a recording
+    /// whose saved spelling equals the request's byte for byte ahead of one
+    /// that only folds to it, so two recordings that differed in case keep
+    /// their own answers; then the path-only and wildcard recordings in file
+    /// order. [`find`](Self::find) takes the first that fully matches, so an
+    /// exact legacy recording wins when it can answer and a path-only or
+    /// wildcard recording serves when it cannot — a legacy recording whose
+    /// query or body fails suppresses nothing.
     ///
-    /// Returned in file order, so the first match is the file's first, and
-    /// deduplicated, since the four lookups can hand back one position twice.
-    /// Only the query filter narrows them here; headers and body are judged
+    /// A route bucket that holds recordings of more than one origin — a
+    /// capture that spoke to two hosts on one path — requires a recording's
+    /// origin to equal the request's, so each host is served its own
+    /// response; a recording that kept no origin stays eligible. The bucket
+    /// is judged alone: a single-host route beside a wildcard recorded
+    /// against another host stays portable, since the two never shared a
+    /// route to be told apart on. A bucket with one origin, or none, asks
+    /// nothing.
+    ///
+    /// Deduplicated, since the four lookups can hand back one position twice.
+    /// Only the query filter narrows the list; headers and body are judged
     /// per candidate in [`find`](Self::find).
-    fn candidates(
-        &self,
-        method: &str,
-        path: &str,
-        query: &[(String, String)],
-        legacy_query: &[(String, String)],
-        request_key: Option<&str>,
-        request_origin: Option<&str>,
-    ) -> Vec<usize> {
+    fn candidates(&self, request: &Lookup<'_>) -> Vec<usize> {
+        let Lookup {
+            method,
+            path,
+            query,
+            legacy_query,
+            key: request_key,
+            spelling: request_spelling,
+            origin: request_origin,
+        } = *request;
         let exact = self.routes.get(&Route::of(method, path));
         let any_method = self.routes.get(&Route::of("", path));
         let any_path = self.routes.get(&Route::of(method, ""));
         let anything = self.routes.get(&Route::of("", ""));
-        let mut positions: Vec<usize> = exact
+        let mut routed: Vec<(usize, bool)> = Vec::new();
+        for bucket in [exact, any_method, any_path, anything]
             .into_iter()
-            .chain(any_method)
-            .chain(any_path)
-            .chain(anything)
             .flatten()
-            .copied()
-            .collect();
-        positions.sort_unstable();
-        positions.dedup();
-        let origins: BTreeSet<&str> = positions
+        {
+            let origin_bound = self.holds_several_origins(bucket);
+            routed.extend(bucket.iter().map(|position| (*position, origin_bound)));
+        }
+        routed.sort_unstable();
+        let mut merged: Vec<(usize, bool)> = Vec::with_capacity(routed.len());
+        for (position, origin_bound) in routed {
+            match merged.last_mut() {
+                Some((last, bound)) if *last == position => *bound |= origin_bound,
+                _ => merged.push((position, origin_bound)),
+            }
+        }
+        let mut ranked: Vec<(Precedence, usize)> = Vec::with_capacity(merged.len());
+        for (position, origin_bound) in merged {
+            let Some(interaction) = self.interactions.get(position) else {
+                continue;
+            };
+            if origin_bound
+                && interaction
+                    .when
+                    .origin
+                    .as_deref()
+                    .is_some_and(|recorded| Some(recorded) != request_origin)
+            {
+                continue;
+            }
+            let legacy = match self.legacy_keys.get(position).and_then(Option::as_deref) {
+                Some(recorded) => match request_key {
+                    Some(request) if recorded == request => true,
+                    _ => continue,
+                },
+                None => false,
+            };
+            if !recorded_query_covered(&interaction.when, if legacy { legacy_query } else { query })
+            {
+                continue;
+            }
+            let precedence = if !legacy {
+                Precedence::Portable
+            } else if interaction.when.path.as_deref() == Some(request_spelling) {
+                Precedence::LegacySpelled
+            } else {
+                Precedence::LegacyFolded
+            };
+            ranked.push((precedence, position));
+        }
+        ranked.sort_unstable();
+        ranked.into_iter().map(|(_, position)| position).collect()
+    }
+
+    /// Whether a route bucket holds recordings of more than one origin.
+    ///
+    /// Asked of each bucket alone, before the four lookups are combined. A
+    /// route that recorded one host stays portable whatever another route
+    /// beside it recorded, since origins are only told apart where more than
+    /// one was recorded on the same route.
+    fn holds_several_origins(&self, bucket: &[usize]) -> bool {
+        let origins: BTreeSet<&str> = bucket
             .iter()
             .filter_map(|position| self.interactions.get(*position))
             .filter_map(|interaction| interaction.when.origin.as_deref())
             .collect();
-        let several_origins = origins.len() > 1;
-        let exact = request_key.is_some()
-            && positions.iter().any(|position| {
-                self.legacy_keys.get(*position).and_then(Option::as_deref) == request_key
-            });
-        positions
-            .into_iter()
-            .filter(|position| {
-                self.interactions.get(*position).is_some_and(|interaction| {
-                    let path_only = interaction
-                        .when
-                        .path
-                        .as_deref()
-                        .is_some_and(|path| !path.is_empty());
-                    if several_origins
-                        && interaction
-                            .when
-                            .origin
-                            .as_deref()
-                            .is_some_and(|recorded| Some(recorded) != request_origin)
-                    {
-                        return false;
-                    }
-                    let legacy = match self.legacy_keys.get(*position).and_then(Option::as_deref) {
-                        Some(recorded) => match request_key {
-                            Some(request) if recorded == request => true,
-                            _ => return false,
-                        },
-                        None if exact && path_only => return false,
-                        None => false,
-                    };
-                    recorded_query_covered(
-                        &interaction.when,
-                        if legacy { legacy_query } else { query },
-                    )
-                })
-            })
-            .collect()
+        origins.len() > 1
     }
 
     /// The interaction `request` replays against.
@@ -367,8 +474,12 @@ impl ReplayIndex {
     /// Method and path route; every recorded query pair must be present with
     /// its value; every recorded header on the allowlist must match by value;
     /// the provider's contract headers must be present; and the body must
-    /// match byte for byte. The first interaction in file order that matches
-    /// wins. A candidate carrying a base64 body on either side is skipped
+    /// match byte for byte. Candidates are tried in the order
+    /// the candidate ranking gives them and the first that matches
+    /// wins: a legacy recording spelled as the request, then one folded to
+    /// it, then a path-only or wildcard recording — so a portable exchange
+    /// serves exactly when no legacy one can. A candidate carrying a base64
+    /// body on either side is skipped
     /// rather than matched, so a text exchange on the same route still
     /// replays; it is named only when the whole route was binary.
     ///
@@ -385,16 +496,15 @@ impl ReplayIndex {
         let path = path_of(&request.url);
         let query = query_pairs(&request.url);
         let legacy = legacy_query_pairs(&request.url);
-        let legacy_key = legacy_key_of(&request.url);
-        let origin = origin_of(&request.url);
-        let candidates = self.candidates(
+        let candidates = self.candidates(&Lookup {
             method,
-            &path,
-            &query,
-            &legacy,
-            legacy_key.as_deref(),
-            origin.as_deref(),
-        );
+            path: &path,
+            query: &query,
+            legacy_query: &legacy,
+            key: legacy_key_of(&request.url).as_deref(),
+            spelling: request.url.split('?').next().unwrap_or(&request.url),
+            origin: origin_of(&request.url).as_deref(),
+        });
         if candidates.is_empty() {
             return Err(Miss::NoRoute);
         }

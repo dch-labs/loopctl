@@ -690,11 +690,18 @@ fn test_recorder_refuses_a_file_with_a_secret() {
         other => panic!("a cassette carrying a secret is refused: {other:?}"),
     }
     assert!(!path.exists(), "nothing was written");
-    let leaked_temporary = path.with_file_name(".leak.yaml.tmp");
-    assert!(
-        !leaked_temporary.exists(),
-        "and no temporary file was left behind"
-    );
+    let staged = std::fs::read_dir(path.parent().expect("the path has a directory"))
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    let name = entry.file_name();
+                    name.to_string_lossy().starts_with(".cassette-")
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(staged, 0, "and no staging entry was left behind");
 }
 
 #[test]
@@ -1117,11 +1124,23 @@ fn test_path_of_skips_the_slashes_after_the_scheme_so_userinfo_stays_out_of_the_
     // A URL parser skips every slash between the scheme and the authority, so
     // `https:////user:pw@host/v1` is a request to `host` carrying the userinfo
     // `user:pw`, routed on `/v1`. Read any other way, the userinfo lands in a
-    // recorded path and in a miss message.
+    // recorded path and in a miss message. A leading `//` with no scheme at all
+    // is an authority the same way, and has to be read as one — or its userinfo
+    // comes back as a path verbatim.
     assert_eq!(
         path_of("https:////user:opaque-value@host/v1/chat/completions?x=1"),
         "/v1/chat/completions",
         "the authority is found behind every slash, and the userinfo stays in it"
+    );
+    assert_eq!(
+        path_of("//user:opaque-value@host/v1/chat/completions?x=1"),
+        "/v1/chat/completions",
+        "a leading // with no scheme is an authority too: its userinfo stays in it"
+    );
+    assert_eq!(
+        path_of("//host/v1"),
+        "/v1",
+        "and its authority ends at its first slash"
     );
     assert_eq!(
         path_of("https://user:opaque-value@host/v1"),
@@ -1599,9 +1618,9 @@ fn test_legacy_recordings_on_special_scheme_urls_without_separators_stay_apart()
 #[test]
 fn test_a_path_only_recording_yields_to_the_exact_legacy_recording_for_an_absolute_request() {
     // A fixture may hold both kinds. A path-only recording routes wherever it
-    // is replayed, but the base's literal lookup never considered it for an
-    // absolute request: the recording made for that URL is served when there
-    // is one, and the path-only one only when there is not.
+    // is replayed, but the previous engine's literal lookup never considered
+    // it for an absolute request: the recording made for that URL is served
+    // when there is one, and the path-only one only when there is not.
     let mixed = "- when:\n    method: POST\n    path: /v1\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: portable\n- when:\n    method: POST\n    path: https://example.test/v1\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: exact\n";
     let index = ReplayIndex::new(CassetteFile::parse(mixed, "openai").expect("the text parses"));
     let headers = [
@@ -1690,9 +1709,10 @@ fn test_a_secrets_refusal_names_the_shape_and_never_the_token() {
 fn test_a_wildcard_recording_stays_a_candidate_under_an_exact_legacy_match() {
     // A path-only recording yields to the exact legacy recording for an
     // absolute request. That precedence is not the wildcard's: a recording
-    // with no path at all was keyed separately by the base and must still
-    // serve a request the exact legacy recording cannot — here one whose body
-    // differs, and one the exact entry's own saved query pair rules out.
+    // with no path at all was keyed separately by the previous engine and
+    // must still serve a request the exact legacy recording cannot — here one
+    // whose body differs, and one the exact entry's own saved query pair rules
+    // out.
     let fixture = "- when:\n    method: POST\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: wildcard\n- when:\n    method: POST\n    path: https://example.test/v1\n    header:\n    - name: content-type\n      value: application/json\n    body: other\n  then:\n    status: 200\n    body: exact for another body\n- when:\n    method: POST\n    path: https://paired.example/v1\n    query_param:\n    - name: tag\n      value: one\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: exact for a tagged request\n";
     let index = ReplayIndex::new(CassetteFile::parse(fixture, "openai").expect("the text parses"));
     let headers = [
@@ -1718,8 +1738,8 @@ fn test_a_legacy_key_keeps_the_raw_spelling_of_a_url_that_needs_cleaning() {
     // on `/v1` like any spelling of that URL. The key must not call such a
     // recording path-only, or it would be eligible for any host: it is the raw
     // spelling, up to the `?`, unfolded, so only a request spelled the very
-    // same way matches it, as the base's raw compare matched, and one spelled
-    // cleanly for another host — or for the same one — does not.
+    // same way matches it, as the previous engine's raw compare matched, and
+    // one spelled cleanly for another host — or for the same one — does not.
     let fixture = "- when:\n    method: POST\n    path: \"ht\\ttps://host-a.example/v1\"\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: raw tab\n- when:\n    method: POST\n    path: \" https://host-b.example/v1\"\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: raw space\n";
     let index = ReplayIndex::new(CassetteFile::parse(fixture, "openai").expect("the text parses"));
     let headers = [
@@ -1863,6 +1883,190 @@ fn test_a_recorded_origin_leaves_the_userinfo_out() {
     assert!(
         !yaml.contains("opaque-value") && !yaml.contains("user:"),
         "and nothing of the userinfo is in the text: {yaml}"
+    );
+}
+
+#[test]
+fn test_an_exact_route_stays_portable_beside_a_wildcard_recorded_against_another_origin() {
+    // Origins are told apart only where more than one was recorded on the
+    // same route. A route that recorded one host is portable whatever a
+    // wildcard beside it recorded: the two never shared a route, so the
+    // wildcard's origin must not make the exact route origin-bound and turn
+    // a request from a third host into no route.
+    let fixture = "- when:\n    method: POST\n    path: /single\n    origin: https://host-a.example\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: portable\n- when:\n    method: POST\n    origin: https://host-b.example\n    header:\n    - name: content-type\n      value: application/json\n    body: other\n  then:\n    status: 200\n    body: wildcard\n";
+    let index = ReplayIndex::new(CassetteFile::parse(fixture, "openai").expect("the text parses"));
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    let found = index
+        .find(&post("https://cassette.local/single", &headers, "{}"))
+        .expect("a single-origin exact route is portable beside a wildcard from another host");
+    assert_eq!(found.then.body.as_deref(), Some("portable"));
+    let found = index
+        .find(&post("https://cassette.local/other", &headers, "other"))
+        .expect("the wildcard itself still serves its own body");
+    assert_eq!(found.then.body.as_deref(), Some("wildcard"));
+}
+
+#[test]
+fn test_a_backslash_in_a_password_never_reaches_a_recorded_origin() {
+    // For a scheme a parser reads literally, a backslash is an ordinary byte:
+    // part of a password, not the end of the authority. Cutting the authority
+    // there would leave `user:pw` with no `@` to strip at, and a password
+    // prefix would be recorded as the origin. The authority runs on to the
+    // slash instead and the userinfo goes at its `@`, as for any spelling.
+    // For a special scheme the backslash does end the authority, and what is
+    // left is no destination a carrier could reach — a host with a port that
+    // is not a number — so nothing of it is recorded at all.
+    let recorder = Recorder::new("openai");
+    recorder
+        .record(
+            &post("foo://user:opaque-value\\ss@host.example/v1", &[], "{}"),
+            200,
+            &[Header::new("content-type", "text/event-stream")],
+            b"literal scheme",
+        )
+        .expect("a text exchange records");
+    recorder
+        .record(
+            &post("https://user:opaque-value\\ss@host.example/v1", &[], "{}"),
+            200,
+            &[Header::new("content-type", "text/event-stream")],
+            b"special scheme",
+        )
+        .expect("a text exchange records");
+    let file = recorder.finish();
+    assert_eq!(
+        file.interactions[0].when.origin.as_deref(),
+        Some("foo://host.example"),
+        "the authority runs past the backslash and the userinfo is cut at its @"
+    );
+    assert_eq!(
+        file.interactions[1].when.origin, None,
+        "a host with a port that is not a number is no destination: no origin"
+    );
+    let yaml = file.to_yaml().expect("the cassette serializes");
+    assert!(
+        !yaml.contains("opaque-value") && !yaml.contains("user:"),
+        "and nothing of either userinfo is in the text: {yaml}"
+    );
+}
+
+#[test]
+fn test_a_default_port_is_no_port_to_an_origin() {
+    // A carrier treats `a.example:443` over `https` as `a.example`, so the
+    // origin drops the scheme's default port and the recorded and requested
+    // keys agree for one destination. Any other port stays and keeps the
+    // destination apart, a scheme with no registered default keeps every
+    // port, and a bracketed IPv6 literal keeps its own colons.
+    let recorder = Recorder::new("openai");
+    let mut expected = Vec::new();
+    for (url, origin) in [
+        ("https://a.example:443/v1", Some("https://a.example")),
+        ("http://a.example:80/v1", Some("http://a.example")),
+        ("ftp://a.example:21/v1", Some("ftp://a.example")),
+        ("https://a.example:8443/v1", Some("https://a.example:8443")),
+        ("https://a.example/v1", Some("https://a.example")),
+        ("foo://a.example:443/v1", Some("foo://a.example:443")),
+        ("https://[::1]:443/v1", Some("https://[::1]")),
+        ("https://[::1]:8443/v1", Some("https://[::1]:8443")),
+        ("/v1", None),
+    ] {
+        recorder
+            .record(
+                &post(url, &[], "{}"),
+                200,
+                &[Header::new("content-type", "text/event-stream")],
+                b"ok",
+            )
+            .expect("a text exchange records");
+        expected.push(origin.map(str::to_string));
+    }
+    let file = recorder.finish();
+    let recorded: Vec<Option<String>> = file
+        .interactions
+        .iter()
+        .map(|interaction| interaction.when.origin.clone())
+        .collect();
+    assert_eq!(recorded, expected, "each spelling's origin, in order");
+
+    let two_hosts = "- when:\n    method: POST\n    path: /v1\n    origin: https://a.example\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: from a\n- when:\n    method: POST\n    path: /v1\n    origin: https://b.example\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: from b\n";
+    let index =
+        ReplayIndex::new(CassetteFile::parse(two_hosts, "openai").expect("the text parses"));
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    let found = index
+        .find(&post("https://a.example:443/v1", &headers, "{}"))
+        .expect("the default-port spelling is the recorded destination");
+    assert_eq!(found.then.body.as_deref(), Some("from a"));
+    assert_eq!(
+        index.find(&post("https://a.example:8443/v1", &headers, "{}")),
+        Err(Miss::NoRoute),
+        "another port is another destination"
+    );
+}
+
+#[test]
+fn test_a_legacy_recording_spelled_exactly_as_the_request_wins_over_a_case_folded_twin() {
+    // Legacy keys fold scheme and host so a request spelled in another case
+    // still finds its host's recording. Two recordings that differed only in
+    // case therefore key alike, and file order would serve the first to both.
+    // The recording whose saved spelling equals the request's byte for byte
+    // goes first — the one the previous engine's literal lookup would have
+    // served — and the folded twin is the fallback.
+    let fixture = "- when:\n    method: POST\n    path: HTTPS://Host.example/v1\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: upper\n- when:\n    method: POST\n    path: https://host.example/v1\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: lower\n";
+    let index = ReplayIndex::new(CassetteFile::parse(fixture, "openai").expect("the text parses"));
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    for (url, body) in [
+        ("https://host.example/v1", "lower"),
+        ("HTTPS://HOST.EXAMPLE/v1", "upper"),
+    ] {
+        let found = index
+            .find(&post(url, &headers, "{}"))
+            .unwrap_or_else(|miss| panic!("{url} is a route: {miss:?}"));
+        assert_eq!(
+            found.then.body.as_deref(),
+            Some(body),
+            "each case spelling is served its own recording"
+        );
+    }
+}
+
+#[test]
+fn test_a_portable_recording_serves_when_the_exact_legacy_recording_cannot_answer() {
+    // Precedence is decided when a candidate is known to answer, not when its
+    // key matches. A legacy recording for one body on the exact URL must not
+    // remove a path-only recording for another body before anyone has looked
+    // at the body: the legacy candidate goes first and, when it cannot answer,
+    // replay falls through to the portable one instead of reporting a miss.
+    let fixture = "- when:\n    method: POST\n    path: https://example.test/v1\n    header:\n    - name: content-type\n      value: application/json\n    body: other\n  then:\n    status: 200\n    body: legacy\n- when:\n    method: POST\n    path: /v1\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: portable\n";
+    let index = ReplayIndex::new(CassetteFile::parse(fixture, "openai").expect("the text parses"));
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    let found = index
+        .find(&post("https://example.test/v1", &headers, "other"))
+        .expect("the exact legacy recording answers its own request first");
+    assert_eq!(found.then.body.as_deref(), Some("legacy"));
+    let found = index
+        .find(&post("https://example.test/v1", &headers, "{}"))
+        .expect("a request the legacy recording cannot answer falls through to the portable one");
+    assert_eq!(found.then.body.as_deref(), Some("portable"));
+    assert_eq!(
+        index.find(&post(
+            "https://example.test/v1",
+            &headers,
+            r#"{"other":true}"#
+        )),
+        Err(Miss::BodyMismatch { candidates: 2 }),
+        "and a body neither can answer is a mismatch naming both"
     );
 }
 

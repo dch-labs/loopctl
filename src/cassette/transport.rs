@@ -361,9 +361,9 @@ struct FlushState {
     /// Set once the cassette has been written, so the second of two releases
     /// finds nothing to do.
     ///
-    /// Cleared again when a body arrives after the write, since its exchange
-    /// still has to reach the file. The rewrite that follows carries every
-    /// exchange, the late one included.
+    /// Set under the state lock by the one release that writes and read first
+    /// by every release after it: a transport's drop and a body's drop can both
+    /// land here, and only one of them writes.
     written: bool,
 }
 
@@ -386,9 +386,7 @@ impl Flush {
         }
     }
 
-    /// A send issued or a body handed out: the write waits for its end, and
-    /// an exchange that arrives after a write puts the cassette back in the
-    /// pipeline.
+    /// A send issued or a body handed out: the write waits for its end.
     ///
     /// The slot handed back releases the count when it drops, so a send
     /// cancelled before its response arrives releases it too. It also tells
@@ -397,7 +395,6 @@ impl Flush {
     fn body_opened(self: &Arc<Self>) -> SendSlot {
         let mut state = recover_guard(self.state.lock());
         state.bodies = state.bodies.saturating_add(1);
-        state.written = false;
         SendSlot {
             flush: Arc::clone(self),
             polled: false,
@@ -434,9 +431,9 @@ impl Flush {
     /// The write holds the state lock from its decision to its last byte, so
     /// two releases — a transport drop on one thread, a body's drop on
     /// another — never write at once, never share the staging file, and never
-    /// commit a snapshot out of order. A body arriving during a write waits
-    /// for the lock, then puts the cassette back in the pipeline, and the
-    /// rewrite that follows carries every exchange.
+    /// commit a snapshot out of order. The lock is let go before a refusal or
+    /// a failure is announced, so a stderr that blocks cannot hold another
+    /// release's drop open.
     /// A write that fails removes the cassette that was already at the path:
     /// nobody is told of the failure but stderr, and the one thing worse than
     /// no cassette is the previous run's served as this one's. The removal runs
@@ -460,6 +457,7 @@ impl Flush {
             return;
         }
         let (result, earlier) = self.recorder.write_or_retire(path, || retire_earlier(path));
+        drop(state);
         if let Err(error) = result {
             announce(format_args!(
                 "cassette: the recording was not written to {}: {}; {}",

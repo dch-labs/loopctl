@@ -392,6 +392,25 @@ pub struct OtelTracingLayer {
     /// set-once race cannot mark another pipeline's exports dead.
     installed_meter: Option<Arc<crate::metrics::MeterHandle>>,
 
+    /// The bridge that turns the host's `tracing` events into `OTLP` log
+    /// records, when a logs pipeline was built.
+    ///
+    /// A second inner layer beside the span bridge, fed the same events,
+    /// so a host installs one subscriber and both signals leave. It reads
+    /// the current span's context when a record is built, which is what
+    /// puts the `trace_id` and `span_id` on it.
+    #[cfg(feature = "logs")]
+    logs: Option<Box<dyn Layer<Registry> + Send + Sync>>,
+
+    /// The logger provider behind `logs`, flushed and stopped by
+    /// [`shutdown`](Self::shutdown).
+    ///
+    /// Owned here as the tracer and meter providers are, so the exact
+    /// provider this layer built is the one torn down. A layer with no logs
+    /// pipeline holds `None` and stops nothing.
+    #[cfg(feature = "logs")]
+    logger_provider: Option<SdkLoggerProvider>,
+
     /// The result of the first [`shutdown`](Self::shutdown), for every later
     /// caller.
     ///
@@ -404,6 +423,8 @@ pub struct OtelTracingLayer {
     teardown: Arc<std::sync::Mutex<Option<Result<(), crate::OtelInstallError>>>>,
 }
 
+#[cfg(feature = "logs")]
+use opentelemetry_sdk::logs::SdkLoggerProvider;
 use tracing_subscriber::Registry;
 
 impl std::fmt::Debug for OtelTracingLayer {
@@ -440,6 +461,10 @@ impl OtelTracingLayer {
             tracer_provider,
             meter_provider,
             installed_meter: None,
+            #[cfg(feature = "logs")]
+            logs: None,
+            #[cfg(feature = "logs")]
+            logger_provider: None,
             teardown: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -454,6 +479,22 @@ impl OtelTracingLayer {
     #[must_use]
     pub(crate) fn owning_meter(mut self, handle: Option<Arc<crate::metrics::MeterHandle>>) -> Self {
         self.installed_meter = handle;
+        self
+    }
+
+    /// Bridge the host's `tracing` events into `provider` as `OTLP` log
+    /// records.
+    ///
+    /// The bridge is a layer beside the span bridge, fed the same events,
+    /// and it reads the current span's context when it builds a record. The
+    /// provider is kept for [`shutdown`](Self::shutdown), which flushes and
+    /// stops it after the tracer.
+    #[cfg(feature = "logs")]
+    pub(crate) fn with_logs(mut self, provider: SdkLoggerProvider) -> Self {
+        self.logs = Some(Box::new(
+            opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(&provider),
+        ));
+        self.logger_provider = Some(provider);
         self
     }
 
@@ -518,8 +559,8 @@ impl OtelTracingLayer {
     /// Flush and stop the providers, once — the body of the first
     /// [`shutdown`](Self::shutdown).
     ///
-    /// The tracer first and the meter after it, so the meter's final flush
-    /// lands after the spans it belongs to.
+    /// The tracer first, the logger after it, and the meter last, so the
+    /// meter's final flush lands after the spans it belongs to.
     ///
     /// # Errors
     ///
@@ -535,6 +576,18 @@ impl OtelTracingLayer {
         let stopped = self.tracer_provider.shutdown();
         if let Err(err) = flushed.and(stopped) {
             first = Err(crate::OtelInstallError::Flush(err.to_string()));
+        }
+        #[cfg(feature = "logs")]
+        if let Some(logger) = &self.logger_provider {
+            let flushed = logger
+                .force_flush()
+                .map_err(|err| crate::OtelInstallError::Flush(err.to_string()));
+            let stopped = logger
+                .shutdown()
+                .map_err(|err| crate::OtelInstallError::Flush(err.to_string()));
+            if first.is_ok() {
+                first = flushed.and(stopped);
+            }
         }
         if let Some(meter) = &self.meter_provider {
             let flush_result = meter
@@ -642,6 +695,10 @@ impl Layer<Registry> for OtelTracingLayer {
         id: &tracing::span::Id,
         ctx: Context<'_, Registry>,
     ) {
+        #[cfg(feature = "logs")]
+        if let Some(logs) = &self.logs {
+            logs.on_new_span(attrs, id, ctx.clone());
+        }
         self.inner.on_new_span(attrs, id, ctx);
     }
 
@@ -652,6 +709,10 @@ impl Layer<Registry> for OtelTracingLayer {
         ctx: Context<'_, Registry>,
     ) {
         self.stamp_run_end(id, values, &ctx);
+        #[cfg(feature = "logs")]
+        if let Some(logs) = &self.logs {
+            logs.on_record(id, values, ctx.clone());
+        }
         self.inner.on_record(id, values, ctx);
     }
 
@@ -659,18 +720,34 @@ impl Layer<Registry> for OtelTracingLayer {
         if metrics_event(event) {
             return;
         }
+        #[cfg(feature = "logs")]
+        if let Some(logs) = &self.logs {
+            logs.on_event(event, ctx.clone());
+        }
         self.inner.on_event(event, ctx);
     }
 
     fn on_enter(&self, id: &tracing::span::Id, ctx: Context<'_, Registry>) {
+        #[cfg(feature = "logs")]
+        if let Some(logs) = &self.logs {
+            logs.on_enter(id, ctx.clone());
+        }
         self.inner.on_enter(id, ctx);
     }
 
     fn on_exit(&self, id: &tracing::span::Id, ctx: Context<'_, Registry>) {
+        #[cfg(feature = "logs")]
+        if let Some(logs) = &self.logs {
+            logs.on_exit(id, ctx.clone());
+        }
         self.inner.on_exit(id, ctx);
     }
 
     fn on_close(&self, id: tracing::span::Id, ctx: Context<'_, Registry>) {
+        #[cfg(feature = "logs")]
+        if let Some(logs) = &self.logs {
+            logs.on_close(id.clone(), ctx.clone());
+        }
         self.inner.on_close(id, ctx);
     }
 

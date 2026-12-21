@@ -219,8 +219,11 @@ fn pair_of(header: &Header) -> Pair {
 /// authority — `//` after the
 /// colon, or a special scheme — and still cannot be read routes on `/` and
 /// nothing else: its text may carry userinfo, which no recorded path or miss
-/// message may hold. Any other spelling without an authority — a path, or a
-/// scheme a parser reads literally — comes back as it came.
+/// message may hold. A leading `//` with no scheme at all is an authority
+/// too — the authority ends at its first slash — so `//user:pw@host/v1`
+/// routes on `/v1` and its userinfo stays out of the path the same way.
+/// Any other spelling without an authority — a path, or a scheme a parser
+/// reads literally — comes back as it came.
 /// A cassette this engine writes is keyed by path alone and is not replayable
 /// by the previous engine's reader, which looked a request up by its absolute
 /// URL; keep a legacy fixture apart until compatibility is verified.
@@ -234,6 +237,9 @@ pub fn path_of(url: &str) -> Cow<'_, str> {
         .split('?')
         .next()
         .unwrap_or(without_fragment);
+    if let Some(after_authority) = without_query.strip_prefix("//") {
+        return Cow::Borrowed(path_after_authority(after_authority, false));
+    }
     let Some((scheme, rest)) = without_query.split_once(':') else {
         return Cow::Borrowed(without_query);
     };
@@ -246,16 +252,25 @@ pub fn path_of(url: &str) -> Cow<'_, str> {
             Cow::Borrowed(without_query)
         };
     };
+    let path = path_after_authority(after_authority, backslash_is_slash);
+    if !backslash_is_slash || !path.contains('\\') {
+        return Cow::Borrowed(path);
+    }
+    Cow::Owned(path.replace('\\', "/"))
+}
+
+/// The path once an authority has been read: everything from its first
+/// separator, or `/` when the authority ends the string.
+///
+/// For the special schemes a backslash is a separator too, as it is to the
+/// parser; for any other spelling only a slash ends the authority.
+fn path_after_authority(after_authority: &str, backslash_is_slash: bool) -> &str {
     let end = if backslash_is_slash {
         after_authority.find(['/', '\\'])
     } else {
         after_authority.find('/')
     };
-    let path = end.map_or("/", |at| after_authority.get(at..).unwrap_or("/"));
-    if !backslash_is_slash || !path.contains('\\') {
-        return Cow::Borrowed(path);
-    }
-    Cow::Owned(path.replace('\\', "/"))
+    end.map_or("/", |at| after_authority.get(at..).unwrap_or("/"))
 }
 
 /// Whether a URL carries a byte a parser removes before it reads anything:
@@ -321,8 +336,9 @@ fn authority_rest<'a>(scheme: &str, rest: &'a str, backslash_is_slash: bool) -> 
 /// A spelling that needs cleaning — a tab in the scheme, a space at either
 /// end — is a URL to the path reader once cleaned, so the key must not say
 /// path-only for it: the key is the raw spelling, up to the `?`, unfolded.
-/// Only a request spelled the very same way matches it, as the base's raw
-/// compare matched, and one spelled cleanly for another host never does.
+/// Only a request spelled the very same way matches it, as the previous
+/// engine's raw compare matched, and one spelled cleanly for another host
+/// never does.
 /// The decision is made on that pre-query spelling alone, the text the key
 /// covers, as it is made for a recorded path: a space that lives only in the
 /// query is not part of the key and must not turn a foldable request raw.
@@ -365,13 +381,23 @@ pub(crate) fn legacy_key_of(url: &str) -> Option<String> {
     ))
 }
 
-/// The origin of `url` — its scheme and host, with any port — when it has
-/// one, as a lowercase string with the userinfo left out.
+/// The origin of `url` — its scheme and host, with any port but the scheme's
+/// default — when it has one, as a lowercase string with the userinfo left
+/// out.
 ///
 /// The part of a destination a carrier acts on and a cassette may keep. A
 /// userinfo never enters a file, so it is left out here rather than scrubbed
-/// later. `None` for a path-only spelling, which names no host, and for a URL
-/// read as a parser reads it after cleaning.
+/// later. The scheme's default port — `:443` for `https`, `:80` for `http`,
+/// and so on — is dropped, since the carrier treats it as no port at all and
+/// a recording made against `a.example` is a recording made against
+/// `a.example:443`; any other port stays and keeps the destination apart.
+/// For the special schemes a backslash ends the authority as it does to the
+/// parser; for any other scheme it is an ordinary byte, part of a password or
+/// a path, so the authority runs on to the next slash and the userinfo is cut
+/// at its `@` as usual. A host whose port is not a number — what a userinfo
+/// fragment cut short by a backslash looks like — is no destination at all,
+/// so nothing of it is recorded. `None` for a path-only spelling, which names
+/// no host, and for a URL read as a parser reads it after cleaning.
 pub(crate) fn origin_of(url: &str) -> Option<String> {
     let before_query = url.split('?').next().unwrap_or(url);
     let before_query = if needs_cleaning(before_query) {
@@ -383,15 +409,59 @@ pub(crate) fn origin_of(url: &str) -> Option<String> {
     if !is_scheme(scheme) {
         return None;
     }
-    let after_authority = authority_rest(scheme, rest, is_special_scheme(scheme))?;
+    let backslash_is_slash = is_special_scheme(scheme);
+    let after_authority = authority_rest(scheme, rest, backslash_is_slash)?;
     let authority_end = after_authority
-        .find(['/', '#', '\\'])
+        .find(|c| c == '/' || c == '#' || (backslash_is_slash && c == '\\'))
         .unwrap_or(after_authority.len());
     let authority = after_authority.get(..authority_end).unwrap_or("");
     let host = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
-    Some(format!("{}://{host}", scheme.to_ascii_lowercase()).to_ascii_lowercase())
+    let (host, port) = split_host_port(host)?;
+    let port = port.filter(|port| *port != default_port(scheme).unwrap_or(""));
+    let scheme = scheme.to_ascii_lowercase();
+    Some(
+        match port {
+            Some(port) => format!("{scheme}://{host}:{port}"),
+            None => format!("{scheme}://{host}"),
+        }
+        .to_ascii_lowercase(),
+    )
+}
+
+/// `host` split from its port, for an authority read up to its last `@`.
+///
+/// An `IPv6` literal is bracketed, so its colons are the host's own and the
+/// port is what follows the closing bracket; any other host takes everything
+/// after its last colon as the port. A port that is not all digits is no
+/// port — the host is not a destination a carrier could reach — and answers
+/// `None`.
+fn split_host_port(host: &str) -> Option<(&str, Option<&str>)> {
+    if host.starts_with('[') {
+        let close = host.find(']')?;
+        let port = host.get(close..).and_then(|rest| rest.strip_prefix("]:"));
+        return Some((&host[..=close], port));
+    }
+    Some(match host.rsplit_once(':') {
+        Some((host, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => (host, Some(port)),
+        Some((_, _)) => return None,
+        None => (host, None),
+    })
+}
+
+/// The port a scheme means when none is spelled.
+///
+/// The special schemes' registered ports, as a carrier drops them on the way
+/// to the wire. Any other scheme spells every port it means, so it names no
+/// default and none is dropped.
+fn default_port(scheme: &str) -> Option<&'static str> {
+    match scheme.to_ascii_lowercase().as_str() {
+        "https" | "wss" => Some("443"),
+        "http" | "ws" => Some("80"),
+        "ftp" => Some("21"),
+        _ => None,
+    }
 }
 
 /// Whether `scheme` is one a URL parser reads with backslashes as slashes.

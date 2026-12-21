@@ -78,6 +78,7 @@ use loopctl::metrics::{AgentMetrics, MetricsObserver, MetricsRegistry};
 use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::error::OTelSdkResult;
 #[cfg(feature = "logs")]
 use opentelemetry_sdk::logs::{BatchConfigBuilder, BatchLogProcessor, SdkLoggerProvider};
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
@@ -333,9 +334,10 @@ const METRICS_PATH: &str = "/v1/metrics";
 /// The `OTLP`/HTTP path a logs request is delivered at.
 ///
 /// The logs twin of [`TRACES_PATH`]: appended by [`logs_endpoint`] to a
-/// collector base, and stripped again by [`http_endpoint`] when a full logs
-/// URL is re-pathed to another signal. A base that already ends in it is
-/// never doubled.
+/// collector base, never stripped again by [`http_endpoint`]. A base that
+/// ends in it is a collector mounted behind a proxy prefix that happens to
+/// spell a signal path, and stays the base it was for the other signals.
+#[cfg(feature = "logs")]
 const LOGS_PATH: &str = "/v1/logs";
 
 /// The URL traces are delivered to, for a collector base.
@@ -414,7 +416,6 @@ fn http_endpoint(base: &str, signal_path: &str) -> String {
     let root = trimmed
         .strip_suffix(TRACES_PATH)
         .or_else(|| trimmed.strip_suffix(METRICS_PATH))
-        .or_else(|| trimmed.strip_suffix(LOGS_PATH))
         .unwrap_or(trimmed);
     match query {
         Some(query) => format!("{root}{signal_path}?{query}"),
@@ -538,27 +539,38 @@ impl ShutdownGuard {
     /// Force an immediate flush without tearing down (cheap enough for a
     /// periodic ticker).
     ///
+    /// Every installed provider is attempted, whatever an earlier one did.
+    ///
+    /// A failure in the tracer's flush does not skip the logger's or the
+    /// meter's: a host that calls this before exit is asking for every
+    /// signal's checkpoint, and one signal's refusal to drain is no reason
+    /// to withhold another's. The first failure is what the caller hears,
+    /// and the rest are attempted regardless.
+    ///
     /// # Errors
     ///
-    /// [`OtelInstallError::Flush`] when a provider's flush fails.
+    /// [`OtelInstallError::Flush`] for the first provider whose flush
+    /// fails, after every provider has been tried.
     pub fn force_flush(&self) -> Result<(), OtelInstallError> {
+        let mut first: Option<OtelInstallError> = None;
+        let mut attempt = |result: OTelSdkResult| {
+            if let Err(err) = result
+                && first.is_none()
+            {
+                first = Some(OtelInstallError::Flush(err.to_string()));
+            }
+        };
         if let Some(provider) = &self.tracer_provider {
-            provider
-                .force_flush()
-                .map_err(|err| OtelInstallError::Flush(err.to_string()))?;
+            attempt(provider.force_flush());
         }
         #[cfg(feature = "logs")]
         if let Some(logger) = &self.logger_provider {
-            logger
-                .force_flush()
-                .map_err(|err| OtelInstallError::Flush(err.to_string()))?;
+            attempt(logger.force_flush());
         }
         if let Some(meter) = &self.meter_provider {
-            meter
-                .force_flush()
-                .map_err(|err| OtelInstallError::Flush(err.to_string()))?;
+            attempt(meter.force_flush());
         }
-        Ok(())
+        first.map_or(Ok(()), Err)
     }
 }
 
@@ -1621,6 +1633,99 @@ mod tests {
         assert_eq!(
             traces_endpoint("https://col.example.com/otlp/v1/metrics"),
             "https://col.example.com/otlp/v1/traces"
+        );
+    }
+
+    #[cfg(feature = "logs")]
+    /// A log processor whose flush fails, standing for a collector that
+    /// refuses the logs export.
+    #[derive(Debug)]
+    struct RefusingLogProcessor;
+
+    #[cfg(feature = "logs")]
+    impl opentelemetry_sdk::logs::LogProcessor for RefusingLogProcessor {
+        fn emit(
+            &self,
+            _record: &mut opentelemetry_sdk::logs::SdkLogRecord,
+            _scope: &opentelemetry::InstrumentationScope,
+        ) {
+        }
+
+        fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+            Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
+                "the collector refused".to_string(),
+            ))
+        }
+
+        fn shutdown(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "logs")]
+    #[test]
+    fn a_refusing_logger_does_not_cost_the_checked_flush_its_meter_attempt() {
+        // Every installed signal is attempted whatever an earlier one did: a
+        // collector that refuses the logs export costs the caller its logs
+        // checkpoint and nothing else, so the meter is still flushed before
+        // the caller hears of the refusal.
+        use opentelemetry::metrics::MeterProvider as _;
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let meter_provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        meter_provider
+            .meter("probe")
+            .u64_counter("probe.flushes")
+            .build()
+            .add(1, &[]);
+        let guard = ShutdownGuard {
+            tracer_provider: Some(SdkTracerProvider::builder().build()),
+            meter_provider: Some(meter_provider),
+            logger_provider: Some(
+                SdkLoggerProvider::builder()
+                    .with_log_processor(RefusingLogProcessor)
+                    .build(),
+            ),
+            meter: None,
+        };
+        let outcome = guard.force_flush();
+        assert!(
+            matches!(outcome, Err(OtelInstallError::Flush(_))),
+            "the logger's refusal is what the caller hears: {outcome:?}"
+        );
+        let finished = exporter
+            .get_finished_metrics()
+            .expect("the in-memory exporter reads");
+        assert!(
+            !finished.is_empty(),
+            "and the meter was attempted all the same: its counter was exported"
+        );
+    }
+
+    #[cfg(feature = "logs")]
+    #[test]
+    fn a_base_mounted_behind_a_logs_spelled_prefix_keeps_its_prefix() {
+        // A collector behind a proxy whose mount prefix happens to end in a
+        // signal path is a base, as it always was for traces and metrics:
+        // the resolver strips only the suffixes it is about to re-append,
+        // never the logs one, so turning logs on cannot move the other two
+        // signals out of the prefix an operator configured.
+        let mounted = "https://col.example.com/proxy/v1/logs";
+        assert_eq!(
+            traces_endpoint(mounted),
+            "https://col.example.com/proxy/v1/logs/v1/traces",
+            "traces stay under the configured prefix"
+        );
+        assert_eq!(
+            metrics_endpoint(mounted),
+            "https://col.example.com/proxy/v1/logs/v1/metrics",
+            "and so do metrics"
+        );
+        assert_eq!(
+            logs_endpoint(mounted),
+            "https://col.example.com/proxy/v1/logs/v1/logs",
+            "and logs, by the same rule: the base is the base"
         );
     }
 

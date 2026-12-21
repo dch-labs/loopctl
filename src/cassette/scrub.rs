@@ -212,7 +212,9 @@ fn pair_of(header: &Header) -> Pair {
 /// while `%23` — an encoded `#`, the provider's byte — stays where it is.
 /// Before any of that a URL is read as a parser reads it: C0 control bytes and
 /// spaces trimmed from both ends, and tab, line feed, and carriage return
-/// removed everywhere. So ` https://user:pw@host/v1` and
+/// removed everywhere — from the URL up to its `?` alone, since the query is
+/// not the path's and a legacy recording's key is cleaned on that same
+/// boundary. So ` https://user:pw@host/v1` and
 /// `https:\t//user:pw@host/v1` — which a parser sends to `host` with that
 /// userinfo — route on `/v1`, `ht\u{1}tps://user:pw@host/v1` routes on `/`, and
 /// none of them ever routes on its own spelling. A spelling that claims an
@@ -229,14 +231,12 @@ fn pair_of(header: &Header) -> Pair {
 /// URL; keep a legacy fixture apart until compatibility is verified.
 #[must_use]
 pub fn path_of(url: &str) -> Cow<'_, str> {
-    if needs_cleaning(url) {
-        return Cow::Owned(path_of(&cleaned_url(url)).into_owned());
+    let before_query = url.split('?').next().unwrap_or(url);
+    if needs_cleaning(before_query) {
+        return Cow::Owned(path_of(&cleaned_url(before_query)).into_owned());
     }
-    let without_fragment = url.split('#').next().unwrap_or(url);
-    let without_query = without_fragment
-        .split('?')
-        .next()
-        .unwrap_or(without_fragment);
+    let without_fragment = before_query.split('#').next().unwrap_or(before_query);
+    let without_query = without_fragment;
     if let Some(after_authority) = without_query.strip_prefix("//") {
         return Cow::Borrowed(path_after_authority(after_authority, false));
     }

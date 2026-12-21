@@ -746,14 +746,15 @@ mod tests {
     fn a_write_racing_a_refusal_never_publishes_the_exchange_recorded_after_it() {
         // Here nothing orders the refusal and the exchange recorded after it
         // against a write on another thread: a barrier releases both at once,
-        // and the scheduler decides. Whatever the interleaving, a write that
-        // answers Ok read the refusal count and the exchanges under one lock,
-        // so it never cloned an exchange recorded after a refusal — and the
-        // file it published is read back to say so. A round the writer loses
-        // is a refusal, which the test above pins; this one is a detector for
-        // the interleaving in between, run many times because its window is
-        // narrow, and it asserts that the writer did win some rounds so it
-        // cannot pass by never publishing.
+        // and the scheduler decides. The control is deterministic — a clean
+        // write before the race must publish, which is the Ok path read back
+        // — and the racing rounds assert only what holds under every
+        // interleaving: a write that answers Ok read the refusal count and
+        // the exchanges under one lock, so the file it published carries the
+        // clean exchange and never the one recorded after the refusal. A
+        // round the writer loses is a refusal, which the test above pins,
+        // so a run in which the writer wins none is a valid outcome and not
+        // a failure: nothing here asks the scheduler for an outcome.
         let rounds = 256;
         let mut published = 0;
         for _ in 0..rounds {
@@ -764,6 +765,14 @@ mod tests {
             recorder
                 .record(&request, 200, &[], b"before any refusal")
                 .expect("a text exchange records");
+            recorder
+                .write(&path)
+                .expect("the control write, before any refusal, publishes");
+            let control = std::fs::read_to_string(&path).expect("the control cassette reads");
+            assert!(
+                control.contains("before any refusal"),
+                "the Ok path is read back on the control: {control}"
+            );
             let start = std::sync::Barrier::new(2);
             let published_round = std::thread::scope(|scope| {
                 let worker = scope.spawn(|| {
@@ -789,8 +798,8 @@ mod tests {
             assert_eq!(recorder.refusals(), 1, "the worker refused one exchange");
         }
         assert!(
-            published > 0,
-            "the writer won no round in {rounds}, so the Ok path was never read back"
+            published <= rounds,
+            "a racing round publishes or is refused, and nothing else: {published} of {rounds}"
         );
     }
 

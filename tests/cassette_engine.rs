@@ -2070,6 +2070,67 @@ fn test_a_portable_recording_serves_when_the_exact_legacy_recording_cannot_answe
     );
 }
 
+#[test]
+fn test_a_stored_path_beginning_with_two_slashes_is_keyed_as_saved() {
+    // A live URL whose path begins with `//` reads as that path — the
+    // authority ends at the first slash, and the rest is the path, two
+    // slashes and all. Stored, it is a routing key, not a URL: re-reading it
+    // as a scheme-less authority would re-key it under another route, so the
+    // identical request would miss while a request to the shorter path would
+    // be served the wrong recording.
+    let recorder = Recorder::new("openai");
+    recorder
+        .record(
+            &post("https://host//v1/messages", &[], "{}"),
+            200,
+            &[Header::new("content-type", "text/event-stream")],
+            b"doubled",
+        )
+        .expect("a text exchange records");
+    let file = recorder.finish();
+    assert_eq!(
+        file.interactions[0].when.path.as_deref(),
+        Some("//v1/messages"),
+        "the stored path keeps its two slashes"
+    );
+    let index = ReplayIndex::new(file);
+    let headers = [("authorization", "any")];
+    let found = index
+        .find(&post("https://host//v1/messages", &headers, "{}"))
+        .expect("the identical request routes on the key it was saved under");
+    assert_eq!(found.then.body.as_deref(), Some("doubled"));
+    assert_eq!(
+        index.find(&post("https://host/messages", &headers, "{}")),
+        Err(Miss::NoRoute),
+        "and the shorter path it would have been re-keyed to is no route"
+    );
+}
+
+#[test]
+fn test_a_legacy_recording_with_a_trailing_space_in_its_path_still_replays_its_request() {
+    // The legacy key is the saved URL up to the `?`, cleaned on that
+    // boundary; the route must be read on the same boundary. A space at the
+    // end of the path is trailing when the query is split off first, and
+    // trimmed — but interior when the whole URL is cleaned, which keyed the
+    // identical request under another route and hid the legacy exchange
+    // before its key or query was ever compared.
+    let recorded = "- when:\n    method: POST\n    path: \"https://host.example/v1 \"\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: spaced\n";
+    let index = ReplayIndex::new(CassetteFile::parse(recorded, "openai").expect("the text parses"));
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    let found = index
+        .find(&post("https://host.example/v1 ?x=1", &headers, "{}"))
+        .expect("the identical request, space and query included, is a route");
+    assert_eq!(found.then.body.as_deref(), Some("spaced"));
+    assert_eq!(
+        index.find(&post("https://host.example/v1?x=1", &headers, "{}")),
+        Err(Miss::NoRoute),
+        "while the request without the space is a different key, as it was for that recorder"
+    );
+}
+
 /// A bare-sequence rendering of `interactions`, for building an index
 /// without touching the disk.
 ///

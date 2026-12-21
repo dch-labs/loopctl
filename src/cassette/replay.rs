@@ -202,6 +202,23 @@ struct Lookup<'a> {
     origin: Option<&'a str>,
 }
 
+/// The route a recorded path is keyed on.
+///
+/// A recorded path is a routing key, not a URL: it is keyed exactly as the
+/// recording saved it, so a stored `//v1/messages` — what the live reader
+/// made of `https://host//v1/messages` — stays itself, and the identical
+/// request, read the same way, finds it. Only a legacy absolute URL is read
+/// as a URL, to drop its authority and any userinfo in it as the live reader
+/// would; the raw-URL readings that strip a scheme-less `//` authority or
+/// clean whitespace are for live requests alone.
+fn route_key(recorded: &str) -> std::borrow::Cow<'_, str> {
+    if legacy_key_of(recorded).is_some() {
+        path_of(recorded)
+    } else {
+        std::borrow::Cow::Borrowed(recorded)
+    }
+}
+
 /// Where a candidate stands against the others on its route.
 ///
 /// Decided in [`ReplayIndex::candidates`] once the query filter has run, and
@@ -320,7 +337,7 @@ impl ReplayIndex {
             let recorded = interaction.when.path.as_deref().unwrap_or_default();
             let route = Route::of(
                 interaction.when.method.as_deref().unwrap_or_default(),
-                &path_of(recorded),
+                &route_key(recorded),
             );
             routes.entry(route).or_default().push(position);
             legacy_keys.push(interaction.when.path.as_deref().and_then(legacy_key_of));

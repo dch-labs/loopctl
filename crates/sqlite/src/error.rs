@@ -35,6 +35,15 @@ pub enum SqliteMemoryError {
     /// since this store writes only valid values.
     #[error("invalid stored entry: {0}")]
     InvalidEntry(String),
+
+    /// The blocking worker running a database operation did not
+    /// complete.
+    ///
+    /// Database work runs on `tokio::task::spawn_blocking`; this is a
+    /// panic inside that worker or a cancelled task, reported like any
+    /// other store failure rather than poisoning the caller's poll.
+    #[error("the database worker task failed: {0}")]
+    Worker(String),
 }
 
 impl From<SqliteMemoryError> for LoopError {

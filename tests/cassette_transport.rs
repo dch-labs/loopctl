@@ -33,7 +33,9 @@ use std::time::Duration;
 use futures::StreamExt;
 use loopctl::api::error::ApiError;
 use loopctl::cassette::scrub::CASSETTE_KEY;
-use loopctl::cassette::{Recorder, RecordingTransport, ReplayTransport, scan_for_secrets};
+use loopctl::cassette::{
+    Recorder, RecordingTransport, ReplayPolicy, ReplayTransport, scan_for_secrets,
+};
 use loopctl::transport::{
     BodyStream, BoxSendFuture, Chunk, Header, HttpTransport, Method, TransportRequest,
     TransportResponse,
@@ -2495,5 +2497,196 @@ async fn test_bare_loop_runs_offline_against_a_cassette() {
             .output
             .as_deref()
             .is_some_and(|text| !text.is_empty())
+    );
+}
+
+#[tokio::test]
+async fn test_a_response_within_the_recording_cap_records_whole() {
+    let directory = scratch();
+    let path = directory.path().join("openai").join("within-cap.yaml");
+    let chunks = sse_chunks();
+    let total: usize = chunks.iter().map(Vec::len).sum();
+    let recorder = Arc::new(Recorder::new("openai"));
+    let recording = RecordingTransport::new(sse_carrier(sse_chunks()), Arc::clone(&recorder))
+        .with_max_response_bytes(total);
+    let mut response = recording
+        .send(chat_request("{}"))
+        .await
+        .expect("the inner carrier answers");
+    let received = read_body(&mut response).await;
+    assert_eq!(
+        received.len(),
+        total,
+        "the caller still receives every byte within the cap"
+    );
+    assert_eq!(recorder.refusals(), 0, "a body at the cap records whole");
+    recorder.write(&path).expect("a clean cassette writes");
+
+    let replayed = ReplayTransport::from_path(&path).expect("the cassette reads back");
+    let mut served = replayed
+        .send(replay_request("{}"))
+        .await
+        .expect("the recorded request replays");
+    let body = read_body(&mut served).await;
+    assert!(
+        String::from_utf8_lossy(&body).contains("[DONE]"),
+        "the replayed body is the one recorded whole at the cap"
+    );
+}
+
+#[tokio::test]
+async fn test_a_response_past_the_recording_cap_is_refused_while_the_caller_gets_every_chunk() {
+    let chunks = sse_chunks();
+    let total: usize = chunks.iter().map(Vec::len).sum();
+    let cap = total.saturating_sub(1);
+    let recorder = Arc::new(Recorder::new("openai"));
+    let recording = RecordingTransport::new(sse_carrier(sse_chunks()), Arc::clone(&recorder))
+        .with_max_response_bytes(cap);
+    let mut response = recording
+        .send(chat_request("{}"))
+        .await
+        .expect("the inner carrier answers");
+    let mut received = Vec::new();
+    while let Some(chunk) = response.body.next().await {
+        received.push(chunk.expect("every chunk reads"));
+    }
+    assert_eq!(
+        received, chunks,
+        "the caller's stream is untouched by the recording cap"
+    );
+    assert!(
+        recorder.is_empty(),
+        "no truncated exchange is recorded as the whole body"
+    );
+    assert_eq!(
+        recorder.refusals(),
+        1,
+        "the lost exchange is counted as a refusal"
+    );
+    let directory = scratch();
+    let path = directory.path().join("openai").join("over-cap.yaml");
+    assert!(
+        recorder.write(&path).is_err(),
+        "a capture that lost an exchange refuses to publish"
+    );
+    assert!(!path.exists(), "and nothing was written at the path");
+}
+
+#[tokio::test]
+async fn test_sequential_replay_walks_identical_requests_through_the_recorded_sequence() {
+    let directory = scratch();
+    let path = directory.path().join("openai").join("retry-sequence.yaml");
+    let recorder = Recorder::new("openai");
+    let request = chat_request("{}");
+    let json = [Header::new("content-type", "application/json")];
+    recorder
+        .record(&request, 429, &json, br#"{"error":"rate limited"}"#)
+        .expect("the first exchange records");
+    recorder
+        .record(&request, 200, &json, br#"{"ok":true}"#)
+        .expect("the second exchange records");
+    recorder.write(&path).expect("the cassette writes");
+
+    let first_match = ReplayTransport::from_path(&path).expect("the cassette reads back");
+    let mut a = first_match
+        .send(replay_request("{}"))
+        .await
+        .expect("the first call serves");
+    assert_eq!(a.status, 429);
+    read_body(&mut a).await;
+    let mut b = first_match
+        .send(replay_request("{}"))
+        .await
+        .expect("the second call serves");
+    assert_eq!(
+        b.status, 429,
+        "first-match answers every identical request with the first recorded match"
+    );
+    read_body(&mut b).await;
+
+    let sequential = ReplayTransport::from_path(&path)
+        .expect("the cassette reads back")
+        .with_policy(ReplayPolicy::Sequential);
+    let mut first = sequential
+        .send(replay_request("{}"))
+        .await
+        .expect("the recorded 429 serves first");
+    assert_eq!(first.status, 429);
+    read_body(&mut first).await;
+    let mut second = sequential
+        .send(replay_request("{}"))
+        .await
+        .expect("the recorded 200 serves next");
+    assert_eq!(second.status, 200);
+    read_body(&mut second).await;
+    let exhausted = expect_miss(
+        sequential.send(replay_request("{}")).await,
+        "the sequence is spent, so the next identical request misses",
+    );
+    assert!(
+        exhausted.to_string().contains("already been served"),
+        "the miss names the spent sequence: {exhausted}"
+    );
+}
+
+#[test]
+fn test_identical_requests_arriving_together_never_share_one_recorded_answer() {
+    const REQUESTS: usize = 16;
+    const ROUNDS: usize = 200;
+    let directory = scratch();
+    let path = directory.path().join("openai").join("retry-sequence.yaml");
+    let recorder = Recorder::new("openai");
+    let json = [Header::new("content-type", "application/json")];
+    recorder
+        .record(
+            &chat_request("{}"),
+            429,
+            &json,
+            br#"{"error":"rate limited"}"#,
+        )
+        .expect("the first exchange records");
+    recorder
+        .record(&chat_request("{}"), 200, &json, br#"{"ok":true}"#)
+        .expect("the second exchange records");
+    recorder.write(&path).expect("the cassette writes");
+
+    // Each round releases the same number of identical requests at one
+    // barrier against a fresh sequential transport, so they all reach the
+    // match loop together: exactly two of them may be answered, once each.
+    let mut shared_rounds = 0_usize;
+    let mut overserved = Vec::new();
+    for round in 0..ROUNDS {
+        let transport = Arc::new(
+            ReplayTransport::from_path(&path)
+                .expect("the cassette reads back")
+                .with_policy(ReplayPolicy::Sequential),
+        );
+        let barrier = Arc::new(std::sync::Barrier::new(REQUESTS));
+        let handles: Vec<_> = (0..REQUESTS)
+            .map(|_| {
+                let transport = Arc::clone(&transport);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let request = replay_request("{}");
+                    barrier.wait();
+                    futures::executor::block_on(transport.send(request))
+                        .ok()
+                        .map(|response| response.status)
+                })
+            })
+            .collect();
+        let mut served: Vec<u16> = handles
+            .into_iter()
+            .filter_map(|handle| handle.join().expect("a request thread finishes"))
+            .collect();
+        served.sort_unstable();
+        if served != [200, 429] {
+            shared_rounds += 1;
+            overserved.push((round, served));
+        }
+    }
+    assert_eq!(
+        shared_rounds, 0,
+        "each recorded answer goes to exactly one of the {REQUESTS} requests; {shared_rounds} of {ROUNDS} rounds answered more: {overserved:?}"
     );
 }

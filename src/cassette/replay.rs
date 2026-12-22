@@ -16,13 +16,17 @@
 //! it — a carrier that injects the wildcard for every request recorded it,
 //! and a carrier that injects nothing is not drift.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
+use std::sync::Mutex;
 
+use crate::error::recover_guard;
 use crate::transport::{Header, Method, TransportRequest, TransportResponse};
 
 use super::format::{CassetteFile, Interaction, WhenSpec};
-use super::scrub::{legacy_key_of, legacy_query_pairs, origin_of, path_of, query_pairs};
+use super::scrub::{
+    legacy_key_of, legacy_query_pairs, legacy_route, origin_of, path_of, query_pairs,
+};
 
 /// The per-provider contract headers replay asserts are present.
 ///
@@ -107,6 +111,17 @@ pub enum Miss {
     /// A cassette never gains a binary body through this engine, since the
     /// recorder refuses one on the way in.
     BinaryBody,
+    /// In [`ReplayPolicy::Sequential`], every matching interaction has
+    /// already answered one.
+    ///
+    /// The recording holds no further answer for the request: a retry
+    /// beyond what was recorded.
+    SequenceExhausted {
+        /// How many recorded interactions the request matched.
+        ///
+        /// All of them have been served already.
+        candidates: usize,
+    },
 }
 
 impl fmt::Display for Miss {
@@ -130,11 +145,45 @@ impl fmt::Display for Miss {
                 f,
                 "a recorded interaction on this route carries a binary body, which is not replayed"
             ),
+            Self::SequenceExhausted { candidates } => write!(
+                f,
+                "every one of the {candidates} recorded interaction(s) matching the request has already been served"
+            ),
         }
     }
 }
 
 impl std::error::Error for Miss {}
+
+/// How [`ReplayIndex::find`] chooses among interactions that match one
+/// request.
+///
+/// The default is [`FirstMatch`](Self::FirstMatch), the stateless rule a
+/// cassette has always replayed by. [`Sequential`](Self::Sequential) is
+/// opt-in for recordings of a conversation that retried: the *n*th
+/// identical request answers from the *n*th matching interaction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReplayPolicy {
+    /// The first matching interaction answers every request.
+    ///
+    /// Stateless: any number of identical requests gets the same recorded
+    /// response — the first match — so a cassette replays deterministically
+    /// regardless of call count.
+    #[default]
+    FirstMatch,
+    /// Each matching interaction answers once, in match order.
+    ///
+    /// A repeated identical request walks the recorded matches in the order
+    /// the index ranks them — a byte-identical legacy spelling, then a
+    /// folded one, then a path-only portable match, each in file order — so
+    /// a recording of a `429` followed by a `200` for the same request
+    /// replays that sequence, one answer per call. Once every match has been
+    /// served, the next request misses with [`Miss::SequenceExhausted`].
+    ///
+    /// Identical requests that arrive together each take their own match.
+    Sequential,
+}
 
 /// The method spelled as a cassette records and matches it.
 ///
@@ -168,6 +217,14 @@ struct Lookup<'a> {
     /// the authority and the query. That is what lets a cassette replay
     /// wherever it is replayed, and what keeps a userinfo out of a route.
     path: &'a str,
+
+    /// The path a legacy recording of this request would be keyed on.
+    ///
+    /// [`legacy_route`](crate::cassette::scrub::legacy_route)'s reading: the
+    /// URL up to its `?`, cleaned on that boundary, as the previous recorder
+    /// wrote its keys. Consulted beside `path` for the routes a legacy
+    /// recording sits on; equal to `path` for most requests.
+    legacy_path: &'a str,
 
     /// The request's query pairs as this engine reads them.
     ///
@@ -208,12 +265,13 @@ struct Lookup<'a> {
 /// recording saved it, so a stored `//v1/messages` — what the live reader
 /// made of `https://host//v1/messages` — stays itself, and the identical
 /// request, read the same way, finds it. Only a legacy absolute URL is read
-/// as a URL, to drop its authority and any userinfo in it as the live reader
-/// would; the raw-URL readings that strip a scheme-less `//` authority or
-/// clean whitespace are for live requests alone.
+/// as a URL, on the pre-query boundary its own key was written on, to drop
+/// its authority and any userinfo in it; the raw-URL readings that strip a
+/// scheme-less `//` authority or keep an interior space are for live
+/// requests alone.
 fn route_key(recorded: &str) -> std::borrow::Cow<'_, str> {
     if legacy_key_of(recorded).is_some() {
-        path_of(recorded)
+        legacy_route(recorded)
     } else {
         std::borrow::Cow::Borrowed(recorded)
     }
@@ -309,6 +367,22 @@ pub struct ReplayIndex {
     /// two path spellings, or two fragments it told apart stay two routes, and
     /// its query is read the way that recorder read it.
     legacy_keys: Vec<Option<String>>,
+
+    /// How repeated matching requests choose among interactions.
+    ///
+    /// [`ReplayPolicy::FirstMatch`] unless set by
+    /// [`with_policy`](Self::with_policy).
+    policy: ReplayPolicy,
+
+    /// Positions served in [`ReplayPolicy::Sequential`] mode.
+    ///
+    /// A set under a mutex: [`find`](Self::find) takes `&self`, and each
+    /// match records its position so the next identical request moves on to
+    /// the next match. Looking a position up and recording it happen under
+    /// one hold of the mutex, so identical requests that arrive together
+    /// each take a different match — or miss — and never one match twice.
+    /// Empty and never read in the default first-match mode.
+    served: Mutex<HashSet<usize>>,
 }
 
 impl ReplayIndex {
@@ -347,7 +421,23 @@ impl ReplayIndex {
             interactions: file.interactions,
             routes,
             legacy_keys,
+            policy: ReplayPolicy::FirstMatch,
+            served: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// Choose how repeated matching requests pick among interactions.
+    ///
+    /// Builder-style; the default is [`ReplayPolicy::FirstMatch`].
+    /// [`ReplayPolicy::Sequential`] makes each matching interaction answer
+    /// one request, in order, so a recorded retry sequence replays as it
+    /// happened; the served count lives in the index, so one index — or one
+    /// [`ReplayTransport`](crate::cassette::ReplayTransport) — carries its
+    /// place across requests.
+    #[must_use]
+    pub fn with_policy(mut self, policy: ReplayPolicy) -> Self {
+        self.policy = policy;
+        self
     }
 
     /// The provider the cassette names.
@@ -400,28 +490,36 @@ impl ReplayIndex {
     /// route to be told apart on. A bucket with one origin, or none, asks
     /// nothing.
     ///
-    /// Deduplicated, since the four lookups can hand back one position twice.
-    /// Only the query filter narrows the list; headers and body are judged
-    /// per candidate in [`find`](Self::find).
+    /// Deduplicated, since the lookups can hand back one position twice. The
+    /// wildcard lookups run once, on the live path; the legacy lookups add the
+    /// routes a legacy recording of this request sits on when they differ
+    /// from the live ones. Only the query filter narrows the list; headers
+    /// and body are judged per candidate in [`find`](Self::find).
     fn candidates(&self, request: &Lookup<'_>) -> Vec<usize> {
         let Lookup {
             method,
             path,
+            legacy_path,
             query,
             legacy_query,
             key: request_key,
             spelling: request_spelling,
             origin: request_origin,
         } = *request;
-        let exact = self.routes.get(&Route::of(method, path));
-        let any_method = self.routes.get(&Route::of("", path));
-        let any_path = self.routes.get(&Route::of(method, ""));
-        let anything = self.routes.get(&Route::of("", ""));
+        let mut buckets = vec![
+            self.routes.get(&Route::of(method, path)),
+            self.routes.get(&Route::of("", path)),
+            self.routes.get(&Route::of(method, "")),
+            self.routes.get(&Route::of("", "")),
+        ];
+        if legacy_path != path {
+            buckets.extend([
+                self.routes.get(&Route::of(method, legacy_path)),
+                self.routes.get(&Route::of("", legacy_path)),
+            ]);
+        }
         let mut routed: Vec<(usize, bool)> = Vec::new();
-        for bucket in [exact, any_method, any_path, anything]
-            .into_iter()
-            .flatten()
-        {
+        for bucket in buckets.into_iter().flatten() {
             let origin_bound = self.holds_several_origins(bucket);
             routed.extend(bucket.iter().map(|position| (*position, origin_bound)));
         }
@@ -507,15 +605,19 @@ impl ReplayIndex {
     /// [`Miss::HeaderMissing`] when a contract header is absent;
     /// [`Miss::HeaderMismatch`] when a recorded allowlist header differs;
     /// [`Miss::BodyMismatch`] when the recorded headers match but the body
-    /// does not.
+    /// does not; [`Miss::SequenceExhausted`] in
+    /// [`ReplayPolicy::Sequential`] when every matching interaction has
+    /// already been served.
     pub fn find(&self, request: &TransportRequest) -> Result<&Interaction, Miss> {
         let method = method_name(request.method);
         let path = path_of(&request.url);
         let query = query_pairs(&request.url);
         let legacy = legacy_query_pairs(&request.url);
+        let legacy_path = legacy_route(&request.url);
         let candidates = self.candidates(&Lookup {
             method,
             path: &path,
+            legacy_path: &legacy_path,
             query: &query,
             legacy_query: &legacy,
             key: legacy_key_of(&request.url).as_deref(),
@@ -534,6 +636,7 @@ impl ReplayIndex {
         let mut header_missed: Option<String> = None;
         let mut binary_skipped = 0_usize;
         let mut considered = 0_usize;
+        let mut served_matches = 0_usize;
         for position in &candidates {
             let Some(interaction) = self.interactions.get(*position) else {
                 continue;
@@ -543,13 +646,28 @@ impl ReplayIndex {
                 continue;
             }
             considered = considered.saturating_add(1);
-            match first_header_mismatch(&interaction.when, request) {
-                Some(name) => header_missed = header_missed.or(Some(name)),
-                None if recorded_body_matches(interaction, &request.body) => {
-                    return Ok(interaction);
+            let matching_header = first_header_mismatch(&interaction.when, request);
+            let matches =
+                matching_header.is_none() && recorded_body_matches(interaction, &request.body);
+            if matches && self.policy == ReplayPolicy::Sequential {
+                let mut served = recover_guard(self.served.lock());
+                if served.contains(position) {
+                    served_matches = served_matches.saturating_add(1);
+                    continue;
                 }
+                served.insert(*position);
+                return Ok(interaction);
+            }
+            match matching_header {
+                Some(name) => header_missed = header_missed.or(Some(name)),
+                None if matches => return Ok(interaction),
                 None => body_blocked = body_blocked.saturating_add(1),
             }
+        }
+        if served_matches > 0 {
+            return Err(Miss::SequenceExhausted {
+                candidates: served_matches,
+            });
         }
         if body_blocked > 0 {
             return Err(Miss::BodyMismatch {

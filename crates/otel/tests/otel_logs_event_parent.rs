@@ -1,6 +1,7 @@
 //! A log record is filed under the span the event names as its parent, not
-//! under whichever span happens to be entered when it is emitted — and an
-//! explicit root is filed under no span at all.
+//! under whichever span happens to be entered when it is emitted — whether
+//! that parent was ever entered or only created — and an explicit root is
+//! filed under no span at all.
 //!
 //! One `install` per binary: the global subscriber is set once per process.
 
@@ -72,17 +73,24 @@ fn test_a_log_record_is_filed_under_the_span_the_event_names() {
 
     let entered = tracing::info_span!(target: "loopctl", "logs-entered");
     let named = tracing::info_span!(target: "loopctl", "logs-named-parent");
+    let never_entered = tracing::info_span!(target: "loopctl", "logs-unentered-parent");
     let in_entered = entered.enter();
     {
         let in_named = named.enter();
         drop(in_named);
     }
     tracing::info!(target: "loopctl", parent: &named, "to the named parent");
+    tracing::info!(
+        target: "loopctl",
+        parent: &never_entered,
+        "to the parent that was never entered"
+    );
     tracing::info!(target: "loopctl", parent: None, "to no span at all");
     tracing::info!(target: "loopctl", "contextual, so to the entered span");
     drop(in_entered);
     drop(entered);
     drop(named);
+    drop(never_entered);
     drop(guard);
 
     let traces = take_path(&receiver, &mut unclaimed, "/v1/traces");
@@ -90,6 +98,7 @@ fn test_a_log_record_is_filed_under_the_span_the_event_names() {
     let ids = span_ids(&spans);
     let entered = ids["logs-entered"];
     let named = ids["logs-named-parent"];
+    let never_entered = ids["logs-unentered-parent"];
     assert_ne!(
         entered.1, named.1,
         "the two spans are distinct in the export"
@@ -102,6 +111,15 @@ fn test_a_log_record_is_filed_under_the_span_the_event_names() {
         (to_named.trace_id.as_slice(), to_named.span_id.as_slice()),
         named,
         "a record goes under the span the event named, not the entered one"
+    );
+    let to_unentered = record(&logs, "to the parent that was never entered");
+    assert_eq!(
+        (
+            to_unentered.trace_id.as_slice(),
+            to_unentered.span_id.as_slice()
+        ),
+        never_entered,
+        "a parent only created, never entered, still lends its context: the span bridge holds it"
     );
     let to_none = record(&logs, "to no span at all");
     assert!(

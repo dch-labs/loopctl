@@ -212,9 +212,10 @@ fn pair_of(header: &Header) -> Pair {
 /// while `%23` — an encoded `#`, the provider's byte — stays where it is.
 /// Before any of that a URL is read as a parser reads it: C0 control bytes and
 /// spaces trimmed from both ends, and tab, line feed, and carriage return
-/// removed everywhere — from the URL up to its `?` alone, since the query is
-/// not the path's and a legacy recording's key is cleaned on that same
-/// boundary. So ` https://user:pw@host/v1` and
+/// removed everywhere. A byte the parser keeps is kept here too — a space
+/// before the `?` is interior to the URL, so it stays in the path the
+/// carrier acted on, and two paths the carrier tells apart stay two routes.
+/// So ` https://user:pw@host/v1` and
 /// `https:\t//user:pw@host/v1` — which a parser sends to `host` with that
 /// userinfo — route on `/v1`, `ht\u{1}tps://user:pw@host/v1` routes on `/`, and
 /// none of them ever routes on its own spelling. A spelling that claims an
@@ -231,12 +232,14 @@ fn pair_of(header: &Header) -> Pair {
 /// URL; keep a legacy fixture apart until compatibility is verified.
 #[must_use]
 pub fn path_of(url: &str) -> Cow<'_, str> {
-    let before_query = url.split('?').next().unwrap_or(url);
-    if needs_cleaning(before_query) {
-        return Cow::Owned(path_of(&cleaned_url(before_query)).into_owned());
+    if needs_cleaning(url) {
+        return Cow::Owned(path_of(&cleaned_url(url)).into_owned());
     }
-    let without_fragment = before_query.split('#').next().unwrap_or(before_query);
-    let without_query = without_fragment;
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
     if let Some(after_authority) = without_query.strip_prefix("//") {
         return Cow::Borrowed(path_after_authority(after_authority, false));
     }
@@ -263,7 +266,9 @@ pub fn path_of(url: &str) -> Cow<'_, str> {
 /// separator, or `/` when the authority ends the string.
 ///
 /// For the special schemes a backslash is a separator too, as it is to the
-/// parser; for any other spelling only a slash ends the authority.
+/// parser; for any other spelling only a slash ends the authority. The
+/// authority itself is never returned, so a userinfo it carried stays out of
+/// the result the same way the path reader's other branches keep it out.
 fn path_after_authority(after_authority: &str, backslash_is_slash: bool) -> &str {
     let end = if backslash_is_slash {
         after_authority.find(['/', '\\'])
@@ -271,6 +276,20 @@ fn path_after_authority(after_authority: &str, backslash_is_slash: bool) -> &str
         after_authority.find('/')
     };
     end.map_or("/", |at| after_authority.get(at..).unwrap_or("/"))
+}
+
+/// The route a legacy recording is keyed on, and a legacy request is looked
+/// up by: the URL up to its `?`, read as a path.
+///
+/// The previous recorder wrote its key as the URL up to the `?`, so that is
+/// the text [`path_of`] reads for it — a space at the end of the path is
+/// trailing there, and trimmed as [`legacy_key_of`] trims it for the key, so
+/// the stored and the live side of a legacy lookup agree. The live path
+/// reader reads the whole URL instead and keeps the space, since that is the
+/// byte the carrier acted on; the two readings are kept apart so each stays
+/// true to its own input.
+pub(crate) fn legacy_route(url: &str) -> Cow<'_, str> {
+    path_of(url.split('?').next().unwrap_or(url))
 }
 
 /// Whether a URL carries a byte a parser removes before it reads anything:

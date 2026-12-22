@@ -687,3 +687,53 @@ async fn a_count_error_reads_as_zero_with_the_entry_table_gone() {
     drop(saboteur);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_busy_database_does_not_block_the_current_thread_executor() {
+    let dir = temp_dir("busy-heartbeat");
+    let path = dir.join("memory.db");
+    let store = std::sync::Arc::new(SqliteMemoryStore::open(&path).unwrap());
+
+    // Hold the write lock from another connection so the store's write
+    // waits out the busy timeout, then release it from a thread that is
+    // not the single runtime worker.
+    let blocker = rusqlite::Connection::open(&path).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        blocker.execute_batch("ROLLBACK").unwrap();
+    });
+
+    let writer_store = std::sync::Arc::clone(&store);
+    let writer = tokio::spawn(async move {
+        writer_store
+            .store(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "waits on the busy timeout",
+            ))
+            .await
+    });
+
+    // Heartbeat on this current-thread runtime while the write waits:
+    // each yield hands the executor to the writer task, which must wait
+    // off the runtime. A store that locked and waited inside its poll
+    // would freeze this loop until the lock released (one beat).
+    let mut beats: u64 = 0;
+    while !writer.is_finished() {
+        beats += 1;
+        tokio::task::yield_now().await;
+    }
+
+    writer.await.unwrap().unwrap();
+    release.join().unwrap();
+    assert!(
+        beats > 100,
+        "the executor kept running tasks while the write waited on the database ({beats} beats)"
+    );
+    assert_eq!(
+        store.len(),
+        1,
+        "the write committed once the lock was released"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

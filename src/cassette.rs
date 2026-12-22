@@ -69,7 +69,7 @@ pub use format::{CassetteError, CassetteFile, FORMAT_VERSION};
 #[cfg(feature = "cassette")]
 pub use record::Recorder;
 #[cfg(feature = "cassette")]
-pub use replay::{Miss, ReplayIndex};
+pub use replay::{Miss, ReplayIndex, ReplayPolicy};
 #[cfg(feature = "cassette")]
 pub use scrub::{CASSETTE_KEY, scan_for_secrets};
 #[cfg(feature = "cassette")]

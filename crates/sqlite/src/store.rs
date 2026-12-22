@@ -3,15 +3,17 @@
 //! [`SqliteMemoryStore`] persists each
 //! [`MemoryEntry`](loopctl::memory::MemoryEntry) as a row in a local
 //! SQLite database (WAL mode, `rusqlite` with the `bundled` feature so
-//! no system SQLite is required) and retrieves by loading every entry
-//! and ranking it in Rust with the shared
-//! [`score_entry`](loopctl::memory::score::score_entry) — the same
-//! entries match, in the same order with the same tie-breaking, as the
-//! other backends. An FTS5 index is maintained on every write; see
-//! [`schema`](crate::schema) for its role.
+//! no system SQLite is required) and retrieves by reading every entry in
+//! rowid order and ranking it in Rust with the shared
+//! [`score_entry`](loopctl::memory::score::score_entry), keeping only the
+//! best `limit` in memory — the same entries match, in the same order with
+//! the same tie-breaking, as the other backends. An FTS5 index is
+//! maintained on every write; see [`schema`](crate::schema) for its role.
 //!
 //! Add `loopctl-sqlite` as a direct dependency; do not enable any
-//! feature on `loopctl` itself.
+//! feature on `loopctl` itself. The store's async methods run their
+//! database work on tokio's blocking pool, so poll them inside a tokio
+//! runtime.
 
 use crate::error::SqliteMemoryError;
 use crate::schema::{CREATE_CORE_TABLE, CREATE_FTS_TABLE, CREATE_STAMPS_TABLE};
@@ -21,11 +23,11 @@ use loopctl::memory::consolidate::{ConsolidationConfig, consolidate_entries};
 use loopctl::memory::entry::{ConsolidationStats, MemoryCategory, MemoryEntry};
 use loopctl::memory::score::score_entry;
 use rusqlite::{Connection, params};
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -39,13 +41,23 @@ use uuid::Uuid;
 ///
 /// # Retrieval shape
 ///
-/// Retrieval loads every entry and ranks it with the shared
-/// [`score_entry`](loopctl::memory::score::score_entry) — the same
-/// results, ordering, and tie-breaking as the flat backends (loading in
-/// rowid order matches their insertion-order stable sort, so even
-/// baseline ties deliver identically). The FTS5 index is maintained on
-/// every write but not consulted by retrieval: ranking every entry is
-/// what guarantees the cross-backend parity contract.
+/// Retrieval reads every entry in rowid order and ranks it with the shared
+/// [`score_entry`](loopctl::memory::score::score_entry), keeping only the
+/// best `limit` in memory — the same results, ordering, and tie-breaking
+/// as the flat backends (reading in rowid order matches their
+/// insertion-order stable sort, so even baseline ties deliver identically).
+/// The FTS5 index is maintained on every write but not consulted by
+/// retrieval: ranking every entry is what guarantees the cross-backend
+/// parity contract.
+///
+/// # Runtime
+///
+/// `store`, `retrieve`, and `consolidate` run their database work on
+/// tokio's blocking pool, so the futures they hand back must be polled
+/// inside a tokio runtime, as the example does; outside one the first
+/// poll panics, since the pool has no thread to hand the work to. `len`
+/// is synchronous and takes the connection directly, like the
+/// constructors.
 ///
 /// # Example
 ///
@@ -69,7 +81,11 @@ pub struct SqliteMemoryStore {
     /// what makes the store shareable. It is the only lock the store
     /// holds — access stamps live in the database itself, shared with
     /// every other store on the same file.
-    conn: Mutex<Connection>,
+    ///
+    /// Shared behind an `Arc` so each database operation can move a
+    /// handle onto the blocking pool rather than locking on the
+    /// runtime thread that is polling the future.
+    conn: Arc<Mutex<Connection>>,
 
     /// The configuration driving this store's consolidation pass.
     ///
@@ -208,7 +224,7 @@ impl SqliteMemoryStore {
     /// everything after it is this one path.
     fn from_connection(conn: Connection) -> Self {
         Self {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
             consolidation: ConsolidationConfig::default(),
         }
     }
@@ -240,6 +256,93 @@ impl SqliteMemoryStore {
         Ok(())
     }
 
+    /// Run a synchronous database operation on the blocking pool.
+    ///
+    /// SQLite calls here block: they take the connection mutex, wait
+    /// out the busy timeout against a competing writer, and touch the
+    /// filesystem. Doing that inside a polled future stalls a runtime
+    /// worker (and every task sharing it); handing the closure to
+    /// `tokio::task::spawn_blocking` keeps the executor free while the
+    /// operation waits.
+    ///
+    /// # Errors
+    ///
+    /// The closure's own failure, or the worker task's (a panic inside
+    /// it, or cancellation), which surfaces as
+    /// [`SqliteMemoryError::Worker`] rather than a panicking poll.
+    ///
+    /// # Panics
+    ///
+    /// Outside a tokio runtime: `spawn_blocking` has no pool to hand the
+    /// closure to. The store's methods are therefore polled inside one, as
+    /// the type's doc states.
+    async fn run_blocking<T, F>(conn: Arc<Mutex<Connection>>, work: F) -> Result<T, LoopError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, SqliteMemoryError> + Send + 'static,
+    {
+        tokio::task::spawn_blocking(move || {
+            let mut guard = recover_guard(conn.lock());
+            work(&mut guard)
+        })
+        .await
+        .map_err(|error| LoopError::from(SqliteMemoryError::Worker(error.to_string())))?
+        .map_err(LoopError::from)
+    }
+
+    /// Score every stored entry and keep only the best `limit`.
+    ///
+    /// Streams the table in rowid (insertion) order, decoding and
+    /// scoring one row at a time, and keeps a bounded heap of the best
+    /// candidates instead of materializing the whole table. Ordering is
+    /// identical to the flat backends' stable descending sort — equal
+    /// scores keep rowid order — so the cross-backend ranking contract
+    /// holds while memory beyond the result set stays O(`limit`).
+    ///
+    /// # Errors
+    ///
+    /// The SELECT fails, or any stored row does not decode into a valid
+    /// entry (the first malformed row wins, whether or not it would
+    /// have ranked).
+    fn top_entries(
+        conn: &Connection,
+        trimmed: &str,
+        words: &[&str],
+        limit: usize,
+    ) -> Result<Vec<(bool, MemoryEntry)>, SqliteMemoryError> {
+        let sql = format!("SELECT {ENTRY_COLUMNS} FROM memory_entries ORDER BY rowid");
+        let mut statement = conn.prepare(&sql).map_err(SqliteMemoryError::from)?;
+        let mut rows = statement.query([]).map_err(SqliteMemoryError::from)?;
+        let mut heap: BinaryHeap<Ranked> = BinaryHeap::new();
+        let mut order: usize = 0;
+        while let Some(row) = rows.next().map_err(SqliteMemoryError::from)? {
+            let raw = read_entry_row(row).map_err(SqliteMemoryError::from)?;
+            let entry = decode_entry(&raw)?;
+            let (score, matched) = score_entry(&entry, trimmed, words);
+            heap.push(Ranked {
+                score,
+                order,
+                matched,
+                entry,
+            });
+            if heap.len() > limit {
+                heap.pop();
+            }
+            order = order.saturating_add(1);
+        }
+        let mut ranked: Vec<Ranked> = heap.into_vec();
+        ranked.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.order.cmp(&b.order))
+        });
+        Ok(ranked
+            .into_iter()
+            .map(|candidate| (candidate.matched, candidate.entry))
+            .collect())
+    }
+
     /// Load every entry, in insertion (rowid) order.
     ///
     /// Insertion order is what the flat backends' stable sort ties break
@@ -266,17 +369,17 @@ impl SqliteMemoryStore {
     /// the database, stamps are visible to every `SqliteMemoryStore` on
     /// the same file and survive a process restart.
     ///
+    /// Takes the connection the caller holds inside its blocking
+    /// operation; no lock is taken here, so the stamps land in the same
+    /// checkout as the read that chose them.
+    ///
     /// # Errors
     ///
     /// The upsert statement fails.
-    fn record_access_stamps(
-        conn: &Mutex<Connection>,
-        ids: &[Uuid],
-    ) -> Result<(), SqliteMemoryError> {
+    fn record_access_stamps(conn: &Connection, ids: &[Uuid]) -> Result<(), SqliteMemoryError> {
         if ids.is_empty() {
             return Ok(());
         }
-        let conn = recover_guard(conn.lock());
         let mut statement = conn
             .prepare(
                 "INSERT INTO access_stamps (id, stamped_at) VALUES (?1, ?2) \
@@ -375,6 +478,76 @@ impl SqliteMemoryStore {
         )
         .map_err(SqliteMemoryError::from)?;
         Ok(())
+    }
+}
+
+/// One scored candidate in the streaming top-K heap.
+///
+/// The `Ord` is inverted for `BinaryHeap`: the greatest value is the
+/// *worst* candidate — lowest score, and on a tied score the later
+/// rowid — so `Heap::pop` drops exactly the candidate a bounded top-K
+/// cannot keep. Ties break on rowid order, matching the stable sort of
+/// the flat backends.
+struct Ranked {
+    /// Composite relevance from the shared scorer, a dimensionless `f32`.
+    ///
+    /// Read once per row by [`score_entry`]; compared first by [`Ord`],
+    /// where a lower score is the worse candidate.
+    score: f32,
+
+    /// Position in rowid (insertion) order, zero-based.
+    ///
+    /// Counted as the rows stream in; it breaks a tied score the way the
+    /// flat backends' stable sort does, the earlier row ranking first.
+    order: usize,
+
+    /// Whether the entry matched the query terms, for the access stamp.
+    ///
+    /// Carried out beside the entry so `retrieve` stamps exactly the
+    /// delivered entries that matched, as the flat backends do.
+    matched: bool,
+
+    /// The decoded entry itself.
+    ///
+    /// Returned to the caller as read from the row; nothing about it is
+    /// rewritten on the way through the heap.
+    entry: MemoryEntry,
+}
+
+impl PartialEq for Ranked {
+    /// Equal exactly when `cmp` orders them equal.
+    ///
+    /// Derived from [`Ord`] rather than from the fields, so the two
+    /// orderings cannot disagree on a tied score.
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for Ranked {}
+
+impl Ord for Ranked {
+    /// Order worse candidates greater so the heap's top is the one to
+    /// evict.
+    ///
+    /// A lower score is worse, and an equal score is worse the later its
+    /// rowid — the same tie the flat backends' stable sort breaks.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .score
+            .partial_cmp(&self.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| self.order.cmp(&other.order))
+    }
+}
+
+impl PartialOrd for Ranked {
+    /// The [`Ord`] ordering, total as far as the score allows.
+    ///
+    /// Always `Some`: where the scores cannot be ordered the comparison
+    /// falls back to rowid order, so the heap never sees an unordered pair.
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -512,71 +685,67 @@ impl LoopMemory for SqliteMemoryStore {
     /// Upsert the entry and its full-text row in one transaction.
     ///
     /// Both writes commit or roll back together, so the index can never
-    /// reference a row the table does not hold.
+    /// reference a row the table does not hold. The transaction runs on
+    /// the blocking pool (`run_blocking`), so waiting on the connection or
+    /// a competing writer's lock never parks the executor that polled this
+    /// future.
     fn store(
         &self,
         entry: MemoryEntry,
     ) -> Pin<Box<dyn Future<Output = Result<(), LoopError>> + Send + '_>> {
+        let conn = Arc::clone(&self.conn);
         Box::pin(async move {
-            let mut conn = recover_guard(self.conn.lock());
-            let tx = conn
-                .transaction()
-                .map_err(SqliteMemoryError::from)
-                .map_err(LoopError::from)?;
-            Self::insert_entry(&tx, &entry)?;
-            tx.commit().map_err(SqliteMemoryError::from)?;
-            Ok(())
+            Self::run_blocking(conn, move |conn| {
+                let tx = conn.transaction().map_err(SqliteMemoryError::from)?;
+                Self::insert_entry(&tx, &entry)?;
+                tx.commit().map_err(SqliteMemoryError::from)?;
+                Ok(())
+            })
+            .await
         })
     }
 
-    /// Rank the whole store with the shared scorer, identical to the
-    /// flat backends.
+    /// Rank the store with the shared scorer, streaming the best
+    /// `limit` — identical to the flat backends.
     ///
-    /// Loads every entry in rowid order, scores each with
-    /// [`score_entry`](loopctl::memory::score::score_entry), sorts by
-    /// descending composite score, and takes `limit` — so results,
-    /// ordering, and tie-breaking all match
+    /// Scores each entry with
+    /// [`score_entry`](loopctl::memory::score::score_entry) as it is
+    /// read in rowid order and keeps only the best `limit` candidates
+    /// (memory beyond the results is O(`limit`), not O(entries)); the
+    /// kept candidates are ordered by descending composite score, with
+    /// equal scores in rowid order. Results, ordering, and tie-breaking
+    /// therefore match
     /// [`InMemoryStore`](loopctl::memory::builtin::InMemoryStore)
     /// (and, under loopctl's `file_memory` feature,
     /// `FileMemoryStore`) — then stamps the access log for delivered
-    /// query-matched entries.
+    /// query-matched entries. Reading, scoring, and stamping all run on
+    /// the blocking pool (`run_blocking`), so a busy database never parks
+    /// an executor worker.
     fn retrieve<'a>(
         &'a self,
         query: &'a str,
         limit: usize,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<MemoryEntry>, LoopError>> + Send + 'a>> {
         let query = query.to_string();
+        let conn = Arc::clone(&self.conn);
         Box::pin(async move {
             let query_lower = query.to_lowercase();
             let trimmed = query_lower.trim().to_string();
             let words: Vec<String> = query_lower.split_whitespace().map(str::to_string).collect();
-            let entries = {
-                let conn = recover_guard(self.conn.lock());
-                Self::load_all_entries(&conn)?
-            };
-            let word_refs: Vec<&str> = words.iter().map(String::as_str).collect();
-            let mut scored: Vec<(f32, bool, MemoryEntry)> = entries
-                .into_iter()
-                .map(|entry| {
-                    let (score, matched) = score_entry(&entry, &trimmed, &word_refs);
-                    (score, matched, entry)
-                })
-                .collect();
-            scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-            let selected: Vec<(bool, MemoryEntry)> = scored
-                .into_iter()
-                .take(limit)
-                .map(|(_, matched, entry)| (matched, entry))
-                .collect();
-            let stamped: Vec<Uuid> = selected
-                .iter()
-                .filter(|(matched, _)| *matched)
-                .map(|(_, entry)| entry.id)
-                .collect();
-            if let Err(error) = Self::record_access_stamps(&self.conn, &stamped) {
-                tracing::warn!(%error, "recording access stamps failed; best-effort");
-            }
-            Ok(selected.into_iter().map(|(_, entry)| entry).collect())
+            Self::run_blocking(conn, move |conn| {
+                let word_refs: Vec<&str> = words.iter().map(String::as_str).collect();
+                let selected = Self::top_entries(conn, &trimmed, &word_refs, limit)?;
+                let stamped: Vec<Uuid> = selected
+                    .iter()
+                    .filter(|(matched, _)| *matched)
+                    .map(|(_, entry)| entry.id)
+                    .collect();
+                if let Err(error) = Self::record_access_stamps(conn, &stamped) {
+                    tracing::warn!(%error, "recording access stamps failed; best-effort");
+                }
+                Ok(selected.into_iter().map(|(_, entry)| entry).collect())
+            })
+            .await
         })
     }
 
@@ -595,36 +764,39 @@ impl LoopMemory for SqliteMemoryStore {
     /// either precedes this pass's snapshot or fails its write upgrade,
     /// so a stamp can never be lost to a retrieve racing this pass — it
     /// is either folded here or survives as a row for the next pass.
+    /// The transaction runs on the blocking pool (`run_blocking`), so the
+    /// executor stays free while it holds the connection.
     fn consolidate(
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<ConsolidationStats, LoopError>> + Send + '_>> {
+        let conn = Arc::clone(&self.conn);
+        let consolidation = self.consolidation.clone();
         Box::pin(async move {
-            let now = SystemTime::now();
-            let mut conn = recover_guard(self.conn.lock());
-            let tx = conn
-                .transaction()
-                .map_err(SqliteMemoryError::from)
-                .map_err(LoopError::from)?;
-            let mut entries = Self::load_all_entries(&tx)?;
-            let stamps = Self::load_access_stamps(&tx)?;
-            for entry in &mut entries {
-                if let Some(stamp) = stamps.get(&entry.id) {
-                    entry.last_accessed = entry.last_accessed.max(Some(*stamp));
-                    entry.access_count = entry.access_count.saturating_add(1);
+            Self::run_blocking(conn, move |conn| {
+                let now = SystemTime::now();
+                let tx = conn.transaction().map_err(SqliteMemoryError::from)?;
+                let mut entries = Self::load_all_entries(&tx)?;
+                let stamps = Self::load_access_stamps(&tx)?;
+                for entry in &mut entries {
+                    if let Some(stamp) = stamps.get(&entry.id) {
+                        entry.last_accessed = entry.last_accessed.max(Some(*stamp));
+                        entry.access_count = entry.access_count.saturating_add(1);
+                    }
                 }
-            }
-            tx.execute("DELETE FROM access_stamps", [])
-                .map_err(SqliteMemoryError::from)?;
-            let stats = consolidate_entries(&mut entries, &self.consolidation, now);
-            tx.execute("DELETE FROM memory_entries", [])
-                .map_err(SqliteMemoryError::from)?;
-            tx.execute("DELETE FROM memory_fts", [])
-                .map_err(SqliteMemoryError::from)?;
-            for entry in &entries {
-                Self::insert_entry(&tx, entry)?;
-            }
-            tx.commit().map_err(SqliteMemoryError::from)?;
-            Ok(stats)
+                tx.execute("DELETE FROM access_stamps", [])
+                    .map_err(SqliteMemoryError::from)?;
+                let stats = consolidate_entries(&mut entries, &consolidation, now);
+                tx.execute("DELETE FROM memory_entries", [])
+                    .map_err(SqliteMemoryError::from)?;
+                tx.execute("DELETE FROM memory_fts", [])
+                    .map_err(SqliteMemoryError::from)?;
+                for entry in &entries {
+                    Self::insert_entry(&tx, entry)?;
+                }
+                tx.commit().map_err(SqliteMemoryError::from)?;
+                Ok(stats)
+            })
+            .await
         })
     }
 

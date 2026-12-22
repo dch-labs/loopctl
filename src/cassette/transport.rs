@@ -34,7 +34,7 @@ use crate::transport::{BoxSendFuture, Chunk, HttpTransport, TransportRequest, Tr
 use super::MODE_ENV;
 use super::format::{CassetteError, CassetteFile, Pair, WhenSpec, directory_provider};
 use super::record::Recorder;
-use super::replay::{Miss, ReplayIndex, method_name};
+use super::replay::{Miss, ReplayIndex, ReplayPolicy, method_name};
 use super::scrub::{
     keep_request_headers, keep_response_header_pairs, origin_of, path_of, query_pairs,
     scrubbed_query,
@@ -104,6 +104,21 @@ impl ReplayTransport {
     pub fn cassette_name(&self) -> &str {
         &self.cassette_name
     }
+
+    /// Choose how repeated matching requests pick among interactions.
+    ///
+    /// Builder-style; see [`ReplayPolicy`] and the policy's own doc for
+    /// the order a sequence walks.
+    /// [`FirstMatch`](super::replay::ReplayPolicy::FirstMatch) — the
+    /// default — answers every identical request with the first recorded
+    /// match; [`Sequential`](super::replay::ReplayPolicy::Sequential)
+    /// walks the matching recordings in match order, one per request, so a
+    /// recorded retry sequence replays as it happened.
+    #[must_use]
+    pub fn with_policy(mut self, policy: ReplayPolicy) -> Self {
+        self.index = self.index.with_policy(policy);
+        self
+    }
 }
 
 impl HttpTransport for ReplayTransport {
@@ -153,6 +168,16 @@ pub struct RecordingTransport {
     /// last of them. A transport built with [`new`](Self::new) carries one
     /// without a path, so it never writes on its own.
     flush: Arc<Flush>,
+
+    /// Most response bytes one exchange may buffer for its recording.
+    ///
+    /// `None` — the default — records every response whole. A body that
+    /// grows past this cap stops being buffered: the exchange is refused
+    /// (so a capture that lost one is never published as the whole) and
+    /// announced on stderr, while the caller keeps receiving every chunk.
+    /// Set by
+    /// [`with_max_response_bytes`](Self::with_max_response_bytes).
+    max_response_bytes: Option<usize>,
 }
 
 impl RecordingTransport {
@@ -167,7 +192,23 @@ impl RecordingTransport {
         Self {
             inner,
             flush: Arc::new(Flush::new(recorder, None)),
+            max_response_bytes: None,
         }
+    }
+
+    /// Cap how many response bytes one exchange buffers for recording.
+    ///
+    /// Builder-style; `None` — the default — records responses whole.
+    /// When a body grows past `max_bytes`, the exchange stops being
+    /// buffered and is refused like a binary body: the capture is
+    /// incomplete, so a cassette is never published with the truncated
+    /// body standing in for the whole, and a drop-time write says so on
+    /// stderr. The live response is untouched — every chunk still
+    /// reaches the caller, and the recording only stops growing.
+    #[must_use]
+    pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_response_bytes = Some(max_bytes);
+        self
     }
 
     /// Forward through `inner`, recording into a fresh [`Recorder`] for the
@@ -224,6 +265,7 @@ impl RecordingTransport {
                 Arc::new(Recorder::new(directory_provider(&bound))),
                 Some(bound),
             )),
+            max_response_bytes: None,
         }
     }
 
@@ -252,6 +294,7 @@ impl HttpTransport for RecordingTransport {
         let request_body = request.body.clone();
         let mut slot = self.flush.body_opened();
         let inner = Arc::clone(&self.inner);
+        let max_response_bytes = self.max_response_bytes;
         Box::pin(async move {
             slot.polled = true;
             let TransportResponse {
@@ -279,6 +322,8 @@ impl HttpTransport for RecordingTransport {
                 slot,
                 buffer: Vec::new(),
                 recorded: false,
+                max_response_bytes,
+                overflowed: false,
             });
             Ok(TransportResponse {
                 status,
@@ -362,8 +407,10 @@ struct FlushState {
     /// finds nothing to do.
     ///
     /// Set under the state lock by the one release that writes and read first
-    /// by every release after it: a transport's drop and a body's drop can both
-    /// land here, and only one of them writes.
+    /// by every release after it, so a transport's drop and a body's drop can
+    /// both land here and only one of them writes. Nothing clears it again: a
+    /// body can no longer open once the transport is gone, so the one write is
+    /// the last.
     written: bool,
 }
 
@@ -677,6 +724,19 @@ struct TeeBody {
     /// A body that ends normally is recorded on its last poll, so a caller
     /// that drops it afterwards changes nothing.
     recorded: bool,
+
+    /// The recording cap this body was handed, if any.
+    ///
+    /// Carried from the transport's
+    /// [`RecordingTransport::with_max_response_bytes`].
+    max_response_bytes: Option<usize>,
+
+    /// Whether the body outgrew `max_response_bytes` before it ended.
+    ///
+    /// Once set, the buffer stops growing, the recorder has been told the
+    /// capture lost this exchange, and `record` becomes a no-op — so the
+    /// truncated prefix is never recorded as the whole body.
+    overflowed: bool,
 }
 
 impl TeeBody {
@@ -691,6 +751,9 @@ impl TeeBody {
             return;
         }
         self.recorded = true;
+        if self.overflowed {
+            return;
+        }
         let when = self.head.clone();
         if let Err(error) = self.slot.flush.recorder.record_exchange(
             when,
@@ -714,7 +777,19 @@ impl Stream for TeeBody {
         let this = self.get_mut();
         match this.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(chunk))) => {
-                this.buffer.extend_from_slice(&chunk);
+                if !this.overflowed
+                    && let Some(limit) = this.max_response_bytes
+                    && this.buffer.len().saturating_add(chunk.len()) > limit
+                {
+                    this.overflowed = true;
+                    this.buffer.clear();
+                    this.buffer.shrink_to_fit();
+                    this.slot.flush.recorder.refuse_exchange();
+                    announce(format_args!("{RESPONSE_LIMIT_NOTICE} ({limit} bytes)"));
+                }
+                if !this.overflowed {
+                    this.buffer.extend_from_slice(&chunk);
+                }
                 Poll::Ready(Some(Ok(chunk)))
             }
             Poll::Ready(Some(Err(error))) => {
@@ -786,6 +861,13 @@ impl Drop for SendSlot {
 /// would never have logged.
 const MID_BODY_FAILURE_NOTICE: &str =
     "cassette: an exchange was not recorded: the carrier failed mid-body";
+
+/// The notice for an exchange whose response outgrew the recording cap.
+///
+/// The caller still received the whole response: only the recording was
+/// dropped, so the notice names the cap and nothing else.
+const RESPONSE_LIMIT_NOTICE: &str =
+    "cassette: an exchange was not recorded: the response passed the recording limit";
 
 /// The host's switch between record, replay, and no cassette.
 ///
@@ -907,7 +989,8 @@ fn miss_message(request: &TransportRequest, cassette_name: &str, miss: &Miss) ->
 ///
 /// The [`Miss`] itself is spelled out after the request, so the kind stays
 /// short enough to grep for.
-/// Four kinds, one per way a request can miss.
+/// One kind per way a request can miss, including running out of a
+/// sequential replay's recorded matches.
 fn miss_kind(miss: &Miss) -> &'static str {
     match miss {
         Miss::NoRoute => "no route",
@@ -915,6 +998,7 @@ fn miss_kind(miss: &Miss) -> &'static str {
         Miss::HeaderMismatch { .. } => "header mismatch",
         Miss::BodyMismatch { .. } => "body mismatch",
         Miss::BinaryBody => "binary body",
+        Miss::SequenceExhausted { .. } => "sequence exhausted",
     }
 }
 
@@ -1003,6 +1087,16 @@ mod tests {
             MID_BODY_FAILURE_NOTICE.contains("was not recorded")
                 && !MID_BODY_FAILURE_NOTICE.contains('{'),
             "the notice says an exchange went unrecorded and has no slot for the carrier's error: {MID_BODY_FAILURE_NOTICE}"
+        );
+    }
+
+    #[test]
+    fn a_response_limit_notice_names_the_limit_and_no_request_detail() {
+        assert!(
+            RESPONSE_LIMIT_NOTICE.contains("was not recorded")
+                && RESPONSE_LIMIT_NOTICE.contains("recording limit")
+                && !RESPONSE_LIMIT_NOTICE.contains('{'),
+            "the notice says an exchange went unrecorded at the recording limit and has no slot for anything the host sent: {RESPONSE_LIMIT_NOTICE}"
         );
     }
 

@@ -2131,6 +2131,42 @@ fn test_a_legacy_recording_with_a_trailing_space_in_its_path_still_replays_its_r
     );
 }
 
+#[test]
+fn test_a_space_before_the_query_stays_in_a_new_recordings_path() {
+    // A byte the carrier keeps, the path keeps: a space just before the `?`
+    // is interior to the URL the carrier acted on, so a new recording's
+    // route holds it and a request without it is another route. Only a
+    // legacy recording, whose key the previous recorder wrote up to the `?`,
+    // is read on that boundary — the two readers want opposite things, and
+    // the legacy one no longer decides for the live one.
+    let recorder = Recorder::new("openai");
+    recorder
+        .record(
+            &post("https://host/v1 ?x=1", &[], "{}"),
+            200,
+            &[Header::new("content-type", "text/event-stream")],
+            b"spaced",
+        )
+        .expect("a text exchange records");
+    let file = recorder.finish();
+    assert_eq!(
+        file.interactions[0].when.path.as_deref(),
+        Some("/v1 "),
+        "the recorded path keeps the space the carrier saw"
+    );
+    let index = ReplayIndex::new(file);
+    let headers = [("authorization", "any")];
+    let found = index
+        .find(&post("https://host/v1 ?x=1", &headers, "{}"))
+        .expect("the identical request, space and query included, is a route");
+    assert_eq!(found.then.body.as_deref(), Some("spaced"));
+    assert_eq!(
+        index.find(&post("https://host/v1?x=1", &headers, "{}")),
+        Err(Miss::NoRoute),
+        "and the request without the space is another route, not served the first one's response"
+    );
+}
+
 /// A bare-sequence rendering of `interactions`, for building an index
 /// without touching the disk.
 ///

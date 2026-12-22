@@ -11,9 +11,9 @@
 //! maintained on every write; see [`schema`](crate::schema) for its role.
 //!
 //! Add `loopctl-sqlite` as a direct dependency; do not enable any
-//! feature on `loopctl` itself. The store's async methods run their
-//! database work on tokio's blocking pool, so poll them inside a tokio
-//! runtime.
+//! feature on `loopctl` itself. Inside a tokio runtime the store's async
+//! methods run their database work on the blocking pool; outside one they
+//! run on the polling thread, as they always did.
 
 use crate::error::SqliteMemoryError;
 use crate::schema::{CREATE_CORE_TABLE, CREATE_FTS_TABLE, CREATE_STAMPS_TABLE};
@@ -22,7 +22,7 @@ use loopctl::memory::LoopMemory;
 use loopctl::memory::consolidate::{ConsolidationConfig, consolidate_entries};
 use loopctl::memory::entry::{ConsolidationStats, MemoryCategory, MemoryEntry};
 use loopctl::memory::score::score_entry;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use std::collections::{BinaryHeap, HashMap};
 use std::future::Future;
 use std::path::Path;
@@ -58,13 +58,24 @@ use uuid::Uuid;
 /// inside a tokio runtime, as the example does; outside one the first
 /// poll panics, since the pool has no thread to hand the work to. `len`
 /// is synchronous and takes the connection directly, like the
-/// constructors. An operation whose future is dropped before its worker
-/// takes the connection never runs, so a caller that times out and
-/// writes a replacement under the same id is not overwritten by the
-/// abandoned write; one that had already started completes, exactly as
-/// it did when the whole write ran inside a single poll. The caller's
-/// tracing dispatcher travels with the work, so a scoped subscriber on
-/// the polling thread still receives what an operation logs.
+/// constructors. Outside a tokio runtime the work runs on the polling
+/// thread instead, as it did before the offload, so a host on its own
+/// executor keeps the backend.
+///
+/// A write never commits once its caller has abandoned its future. The
+/// abandonment is a flag the awaiting side sets on drop; the worker reads
+/// it under the connection, and the work reads it again once it holds the
+/// database's write lock — so a replacement made through *any* connection
+/// on the file, this store's or a separately opened one's, either
+/// committed before the abandoned write took the lock (and the write sees
+/// the flag) or waits for that lock (and commits after a write that was
+/// not yet abandoned). A write that already held the lock when its caller
+/// let go completes, exactly as it did when the whole write ran inside a
+/// single poll. A retrieval follows the same rule for its access stamps:
+/// abandoned before they take the lock, it counts no access. The caller's
+/// tracing dispatcher and current span travel with the work, so a scoped
+/// subscriber on the polling thread still receives what an operation
+/// logs, filed under the span the caller was in.
 ///
 /// # Example
 ///
@@ -263,44 +274,45 @@ impl SqliteMemoryStore {
         Ok(())
     }
 
-    /// Run a synchronous database operation on the blocking pool.
+    /// Run a synchronous database operation off the polling thread.
     ///
     /// SQLite calls here block: they take the connection mutex, wait
     /// out the busy timeout against a competing writer, and touch the
     /// filesystem. Doing that inside a polled future stalls a runtime
-    /// worker (and every task sharing it); handing the closure to
-    /// `tokio::task::spawn_blocking` keeps the executor free while the
-    /// operation waits.
+    /// worker (and every task sharing it); inside a tokio runtime the
+    /// closure goes to `tokio::task::spawn_blocking`, which keeps the
+    /// executor free while the operation waits. Outside one it runs on
+    /// the polling thread, as it did before the offload, rather than
+    /// panicking for want of a pool.
     ///
-    /// The caller's tracing dispatcher travels with the closure, so a
-    /// scoped subscriber on the polling thread still receives what the
-    /// operation logs. An operation whose caller drops its future before
-    /// the worker takes the connection never runs: the awaiting side sets
-    /// a flag on drop, the worker reads it under the connection lock, and
-    /// a write that had already started completes as it would have inside
-    /// one poll. The contract is documented on the store.
+    /// The caller's tracing dispatcher and current span travel with the
+    /// closure, so a scoped subscriber on the polling thread still
+    /// receives what the operation logs, filed under the span the caller
+    /// was in. An operation whose caller drops its future before the
+    /// worker takes the connection never runs: the awaiting side sets a
+    /// flag on drop, the worker reads it under the connection lock and
+    /// hands it to the work, which reads it again once it holds the
+    /// database's write lock — the fence that reaches a replacement made
+    /// through any other connection on the file. The contract is
+    /// documented on the store.
     ///
     /// # Errors
     ///
     /// The closure's own failure, or the worker task's (a panic inside
     /// it, or cancellation), which surfaces as
     /// [`SqliteMemoryError::Worker`] rather than a panicking poll.
-    ///
-    /// # Panics
-    ///
-    /// Outside a tokio runtime: `spawn_blocking` has no pool to hand the
-    /// closure to. The store's methods are therefore polled inside one, as
-    /// the type's doc states.
     async fn run_blocking<T, F>(conn: Arc<Mutex<Connection>>, work: F) -> Result<T, LoopError>
     where
         T: Send + 'static,
-        F: FnOnce(&mut Connection) -> Result<T, SqliteMemoryError> + Send + 'static,
+        F: FnOnce(&mut Connection, &AtomicBool) -> Result<T, SqliteMemoryError> + Send + 'static,
     {
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let span = tracing::Span::current();
         let abandoned = Arc::new(AtomicBool::new(false));
         let seen_by_worker = Arc::clone(&abandoned);
-        let worker = tokio::task::spawn_blocking(move || {
+        let run = move || {
             tracing::dispatcher::with_default(&dispatch, move || {
+                let _in_the_callers_span = span.enter();
                 let mut guard = recover_guard(conn.lock());
                 if seen_by_worker.load(Ordering::Acquire) {
                     tracing::debug!(
@@ -309,14 +321,57 @@ impl SqliteMemoryStore {
                     );
                     return Err(SqliteMemoryError::Worker(ABANDONED_OPERATION.into()));
                 }
-                work(&mut guard)
+                work(&mut guard, &seen_by_worker)
             })
-        });
+        };
         let _on_drop = Abandoned(abandoned);
-        worker
-            .await
-            .map_err(|error| LoopError::from(SqliteMemoryError::Worker(error.to_string())))?
-            .map_err(LoopError::from)
+        let result = match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => runtime
+                .spawn_blocking(run)
+                .await
+                .map_err(|error| LoopError::from(SqliteMemoryError::Worker(error.to_string())))?,
+            Err(_) => run(),
+        };
+        result.map_err(LoopError::from)
+    }
+
+    /// The error an operation reports when its caller abandoned it before
+    /// it took the database's write lock.
+    ///
+    /// Shared by the write paths, which all run their check at that one
+    /// point; the retrieval's stamps are best-effort and decline silently.
+    fn abandoned_before_write_lock() -> SqliteMemoryError {
+        tracing::debug!(
+            target: "loopctl_sqlite",
+            "a store write was abandoned before it took the database's write lock"
+        );
+        SqliteMemoryError::Worker(ABANDONED_OPERATION.into())
+    }
+
+    /// Take the database's write lock for a write, or `None` once the
+    /// operation's caller has abandoned it meanwhile.
+    ///
+    /// `BEGIN IMMEDIATE` is the lock: a competing writer on any connection
+    /// waits here, and the flag is read only once the lock is this
+    /// transaction's, so a replacement either committed before (and the
+    /// flag is set) or waits behind a write that was not yet abandoned.
+    /// The transaction drops open, rolled back, when the flag is set.
+    ///
+    /// # Errors
+    ///
+    /// The `BEGIN IMMEDIATE` fails.
+    fn write_lock_or_abandoned<'a>(
+        conn: &'a mut Connection,
+        abandoned: &AtomicBool,
+    ) -> Result<Option<rusqlite::Transaction<'a>>, SqliteMemoryError> {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(SqliteMemoryError::from)?;
+        if abandoned.load(Ordering::Acquire) {
+            drop(tx);
+            return Ok(None);
+        }
+        Ok(Some(tx))
     }
 
     /// Score every stored entry and keep only the best `limit`.
@@ -400,28 +455,44 @@ impl SqliteMemoryStore {
     ///
     /// Takes the connection the caller holds inside its blocking
     /// operation; no lock is taken here, so the stamps land in the same
-    /// checkout as the read that chose them.
+    /// checkout as the read that chose them. They take the database's
+    /// write lock first, and a retrieval its caller abandoned while it
+    /// waited for that lock writes none: an access nobody received is
+    /// not an access.
     ///
     /// # Errors
     ///
-    /// The upsert statement fails.
-    fn record_access_stamps(conn: &Connection, ids: &[Uuid]) -> Result<(), SqliteMemoryError> {
+    /// The transaction or the upsert statement fails.
+    fn record_access_stamps(
+        conn: &mut Connection,
+        ids: &[Uuid],
+        abandoned: &AtomicBool,
+    ) -> Result<(), SqliteMemoryError> {
         if ids.is_empty() {
             return Ok(());
         }
-        let mut statement = conn
-            .prepare(
-                "INSERT INTO access_stamps (id, stamped_at) VALUES (?1, ?2) \
-                 ON CONFLICT(id) DO UPDATE SET stamped_at = max(stamped_at, excluded.stamped_at)",
-            )
-            .map_err(SqliteMemoryError::from)?;
+        let Some(tx) = Self::write_lock_or_abandoned(conn, abandoned)? else {
+            tracing::debug!(
+                target: "loopctl_sqlite",
+                "a retrieval was abandoned before its access stamps took the write lock"
+            );
+            return Ok(());
+        };
         let now = time_to_millis(SystemTime::now());
-        for id in ids {
-            statement
-                .execute(params![id.to_string(), now])
+        {
+            let mut statement = tx
+                .prepare(
+                    "INSERT INTO access_stamps (id, stamped_at) VALUES (?1, ?2) \
+                     ON CONFLICT(id) DO UPDATE SET stamped_at = max(stamped_at, excluded.stamped_at)",
+                )
                 .map_err(SqliteMemoryError::from)?;
+            for id in ids {
+                statement
+                    .execute(params![id.to_string(), now])
+                    .map_err(SqliteMemoryError::from)?;
+            }
         }
-        Ok(())
+        tx.commit().map_err(SqliteMemoryError::from)
     }
 
     /// Load all pending access stamps within the consolidation transaction.
@@ -736,18 +807,22 @@ impl LoopMemory for SqliteMemoryStore {
     /// Upsert the entry and its full-text row in one transaction.
     ///
     /// Both writes commit or roll back together, so the index can never
-    /// reference a row the table does not hold. The transaction runs on
-    /// the blocking pool (`run_blocking`), so waiting on the connection or
-    /// a competing writer's lock never parks the executor that polled this
-    /// future.
+    /// reference a row the table does not hold. The transaction takes the
+    /// database's write lock up front and reads the abandonment flag only
+    /// then, so a write whose caller let go while it waited for that lock
+    /// never commits; the transaction runs off the polling thread
+    /// (`run_blocking`), so waiting on the connection or a competing
+    /// writer's lock never parks the executor that polled this future.
     fn store(
         &self,
         entry: MemoryEntry,
     ) -> Pin<Box<dyn Future<Output = Result<(), LoopError>> + Send + '_>> {
         let conn = Arc::clone(&self.conn);
         Box::pin(async move {
-            Self::run_blocking(conn, move |conn| {
-                let tx = conn.transaction().map_err(SqliteMemoryError::from)?;
+            Self::run_blocking(conn, move |conn, abandoned| {
+                let Some(tx) = Self::write_lock_or_abandoned(conn, abandoned)? else {
+                    return Err(Self::abandoned_before_write_lock());
+                };
                 Self::insert_entry(&tx, &entry)?;
                 tx.commit().map_err(SqliteMemoryError::from)?;
                 Ok(())
@@ -769,9 +844,11 @@ impl LoopMemory for SqliteMemoryStore {
     /// [`InMemoryStore`](loopctl::memory::builtin::InMemoryStore)
     /// (and, under loopctl's `file_memory` feature,
     /// `FileMemoryStore`) — then stamps the access log for delivered
-    /// query-matched entries. Reading, scoring, and stamping all run on
-    /// the blocking pool (`run_blocking`), so a busy database never parks
-    /// an executor worker.
+    /// query-matched entries — unless the caller abandoned the retrieval
+    /// before the stamps took the write lock, in which case none are
+    /// written. Reading, scoring, and stamping all run off the polling
+    /// thread (`run_blocking`), so a busy database never parks an executor
+    /// worker.
     fn retrieve<'a>(
         &'a self,
         query: &'a str,
@@ -783,7 +860,7 @@ impl LoopMemory for SqliteMemoryStore {
             let query_lower = query.to_lowercase();
             let trimmed = query_lower.trim().to_string();
             let words: Vec<String> = query_lower.split_whitespace().map(str::to_string).collect();
-            Self::run_blocking(conn, move |conn| {
+            Self::run_blocking(conn, move |conn, abandoned| {
                 let word_refs: Vec<&str> = words.iter().map(String::as_str).collect();
                 let selected = Self::top_entries(conn, &trimmed, &word_refs, limit)?;
                 let stamped: Vec<Uuid> = selected
@@ -791,7 +868,7 @@ impl LoopMemory for SqliteMemoryStore {
                     .filter(|(matched, _)| *matched)
                     .map(|(_, entry)| entry.id)
                     .collect();
-                if let Err(error) = Self::record_access_stamps(conn, &stamped) {
+                if let Err(error) = Self::record_access_stamps(conn, &stamped, abandoned) {
                     tracing::warn!(%error, "recording access stamps failed; best-effort");
                 }
                 Ok(selected.into_iter().map(|(_, entry)| entry).collect())
@@ -811,21 +888,25 @@ impl LoopMemory for SqliteMemoryStore {
     /// — the same decay, merge, and prune pass every backend runs — and
     /// rewrites the table and the full-text index in the same
     /// transaction, so pruned entries stay gone after a restart. The
-    /// transaction opens before any read: a concurrent writer's commit
-    /// either precedes this pass's snapshot or fails its write upgrade,
-    /// so a stamp can never be lost to a retrieve racing this pass — it
-    /// is either folded here or survives as a row for the next pass.
-    /// The transaction runs on the blocking pool (`run_blocking`), so the
-    /// executor stays free while it holds the connection.
+    /// transaction takes the database's write lock before any read: a
+    /// concurrent writer's commit either precedes this pass or follows
+    /// it, so a stamp can never be lost to a retrieve racing this pass —
+    /// it is either folded here or survives as a row for the next pass.
+    /// A pass whose caller abandoned it while it waited for that lock
+    /// rewrites nothing. The transaction runs off the polling thread
+    /// (`run_blocking`), so the executor stays free while it holds the
+    /// connection.
     fn consolidate(
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<ConsolidationStats, LoopError>> + Send + '_>> {
         let conn = Arc::clone(&self.conn);
         let consolidation = self.consolidation.clone();
         Box::pin(async move {
-            Self::run_blocking(conn, move |conn| {
+            Self::run_blocking(conn, move |conn, abandoned| {
                 let now = SystemTime::now();
-                let tx = conn.transaction().map_err(SqliteMemoryError::from)?;
+                let Some(tx) = Self::write_lock_or_abandoned(conn, abandoned)? else {
+                    return Err(Self::abandoned_before_write_lock());
+                };
                 let mut entries = Self::load_all_entries(&tx)?;
                 let stamps = Self::load_access_stamps(&tx)?;
                 for entry in &mut entries {
@@ -879,9 +960,10 @@ mod tests {
         decode_entry, millis_to_time, time_to_millis,
     };
     use crate::error::SqliteMemoryError;
-    use loopctl::memory::MemoryCategory;
+    use loopctl::memory::{LoopMemory, MemoryCategory, MemoryEntry};
     use std::future::Future;
     use std::time::{Duration, UNIX_EPOCH};
+    use tracing_subscriber::layer::SubscriberExt;
 
     fn valid_row() -> EntryRow {
         EntryRow {
@@ -1057,6 +1139,61 @@ mod tests {
         fn exit(&self, _id: &tracing::span::Id) {}
     }
 
+    /// The text of an event's `message` field, if it carries one.
+    fn message_of(event: &tracing::Event<'_>) -> Option<String> {
+        struct Keep(Option<String>);
+        impl tracing::field::Visit for Keep {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "message" {
+                    self.0 = Some(value.to_string());
+                }
+            }
+
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = Some(format!("{value:?}"));
+                }
+            }
+        }
+        let mut keep = Keep(None);
+        event.record(&mut keep);
+        keep.0
+    }
+
+    /// A layer that keeps, for every event, the span entered on its thread
+    /// when it fired beside the message.
+    #[derive(Clone, Default)]
+    struct Spanned(std::sync::Arc<std::sync::Mutex<KeptEvents>>);
+
+    /// What [`Spanned`] keeps: each event's `(entered span's name, message)`.
+    type KeptEvents = Vec<(Option<String>, String)>;
+
+    impl<S> tracing_subscriber::Layer<S> for Spanned
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if let Some(message) = message_of(event) {
+                let span = ctx.lookup_current().map(|span| span.name().to_string());
+                self.0.lock().unwrap().push((span, message));
+            }
+        }
+    }
+
+    /// A fresh directory and the database path inside it.
+    fn scratch_dir(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("loopctl-sqlite-unit-{}-{tag}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("memory.db");
+        (dir, path)
+    }
+
     #[test]
     fn an_operation_abandoned_before_its_worker_takes_the_connection_never_runs() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1071,7 +1208,7 @@ mod tests {
             runtime.block_on(async {
                 let mut write = std::pin::pin!(SqliteMemoryStore::run_blocking(
                     std::sync::Arc::clone(&store.conn),
-                    move |_conn| {
+                    move |_conn, _abandoned| {
                         ran_tx.send(()).expect("the test is still listening");
                         Ok(())
                     },
@@ -1107,5 +1244,144 @@ mod tests {
             ran_rx.try_recv().is_err(),
             "the abandoned operation's work never ran"
         );
+    }
+
+    #[test]
+    fn a_store_polled_outside_any_tokio_runtime_runs_its_work_on_the_polling_thread() {
+        let store = SqliteMemoryStore::in_memory().unwrap();
+        let mut write = std::pin::pin!(store.store(MemoryEntry::new(
+            MemoryCategory::Fact,
+            "polled with no runtime behind it",
+        )));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            matches!(write.as_mut().poll(&mut cx), std::task::Poll::Ready(Ok(()))),
+            "with no runtime entered the write runs to completion inside its poll, as it did before the offload"
+        );
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn a_write_abandoned_while_it_waits_for_the_write_lock_never_commits_whatever_another_store_wrote()
+     {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (dir, path) = scratch_dir("abandoned-write-lock");
+        let store = SqliteMemoryStore::open(&path).unwrap();
+        let other = SqliteMemoryStore::open(&path).unwrap();
+        let entry = MemoryEntry::new(MemoryCategory::Fact, "the write its caller abandons");
+        let id = entry.id;
+        // The bootstrap's own writes (the full-text shadow tables) are this
+        // connection's baseline; the abandoned write must add nothing to it.
+        let before = store.conn.lock().unwrap().total_changes();
+        let saboteur = rusqlite::Connection::open(&path).unwrap();
+        saboteur.execute_batch("BEGIN IMMEDIATE").unwrap();
+        runtime.block_on(async {
+            let mut write = std::pin::pin!(store.store(entry));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(
+                write.as_mut().poll(&mut cx).is_pending(),
+                "the first poll hands the write off and answers at once"
+            );
+            // The worker has passed the connection check by now and is
+            // waiting for the write lock the saboteur holds; its caller
+            // then gives up on it, and the lock is released.
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        saboteur.execute_batch("ROLLBACK").unwrap();
+        drop(store.conn.lock().unwrap());
+        let changes = store.conn.lock().unwrap().total_changes();
+        assert_eq!(
+            changes, before,
+            "a write its caller abandoned while it waited for the write lock never commits"
+        );
+
+        let mut replacement = MemoryEntry::new(MemoryCategory::Fact, "the replacement");
+        replacement.id = id;
+        runtime.block_on(other.store(replacement)).unwrap();
+        let kept = runtime.block_on(store.retrieve("replacement", 5)).unwrap();
+        assert_eq!(
+            kept.len(),
+            1,
+            "the replacement written through a separately opened store is the row that remains: {kept:?}"
+        );
+        assert_eq!(kept[0].memory, "the replacement");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_retrieval_abandoned_while_it_waits_for_the_write_lock_counts_no_access() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (dir, path) = scratch_dir("abandoned-stamps");
+        let store = SqliteMemoryStore::open(&path).unwrap();
+        runtime
+            .block_on(store.store(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "an entry the query word reaches",
+            )))
+            .unwrap();
+        let saboteur = rusqlite::Connection::open(&path).unwrap();
+        saboteur.execute_batch("BEGIN IMMEDIATE").unwrap();
+        runtime.block_on(async {
+            let mut read = std::pin::pin!(store.retrieve("reaches", 5));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(read.as_mut().poll(&mut cx).is_pending());
+            // The worker has read the entries by now and is waiting for
+            // the write lock to stamp them; its caller then gives up on
+            // it, and the lock is released.
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        saboteur.execute_batch("ROLLBACK").unwrap();
+        drop(store.conn.lock().unwrap());
+        let stamps: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM access_stamps", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            stamps, 0,
+            "an access nobody received is not an access: the abandoned retrieval left no stamps"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_warning_from_the_worker_is_filed_under_the_span_its_caller_was_in() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (dir, path) = scratch_dir("spanned-warning");
+        let store = SqliteMemoryStore::open(&path).unwrap();
+        runtime
+            .block_on(store.store(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "an entry the query word reaches",
+            )))
+            .unwrap();
+        let saboteur = rusqlite::Connection::open(&path).unwrap();
+        saboteur.execute_batch("DROP TABLE access_stamps").unwrap();
+        let seen = Spanned::default();
+        let subscriber = tracing_subscriber::Registry::default().with(seen.clone());
+        {
+            let _scoped = tracing::subscriber::set_default(subscriber);
+            let span = tracing::info_span!(target: "loopctl_sqlite", "the_callers_span");
+            let _in = span.enter();
+            runtime.block_on(store.retrieve("reaches", 5)).unwrap();
+        }
+        let events = seen.0.lock().unwrap();
+        let warning = events
+            .iter()
+            .find(|(_, message)| message.contains("recording access stamps failed"))
+            .expect("the worker's warning reached the caller's subscriber");
+        assert_eq!(
+            warning.0.as_deref(),
+            Some("the_callers_span"),
+            "filed under the span the caller was in on the polling thread"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

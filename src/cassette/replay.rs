@@ -169,7 +169,11 @@ pub enum ReplayPolicy {
     ///
     /// Stateless: any number of identical requests gets the same recorded
     /// response — the first match — so a cassette replays deterministically
-    /// regardless of call count.
+    /// regardless of call count. Matches are ranked before file order — a
+    /// byte-identical legacy spelling, then a folded one, then a path-only
+    /// or wildcard recording — so a legacy fixture whose first file-order
+    /// match was a wildcard answers from a matching absolute recording
+    /// later in the file, where the previous engine served the wildcard.
     #[default]
     FirstMatch,
     /// Each matching interaction answers once, in match order.

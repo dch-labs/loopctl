@@ -1732,6 +1732,38 @@ fn test_a_wildcard_recording_stays_a_candidate_under_an_exact_legacy_match() {
 }
 
 #[test]
+fn test_a_wildcard_recording_first_in_the_file_yields_to_a_matching_absolute_recording_later() {
+    // The shape a version-1 fixture can carry: a wildcard recording and,
+    // later in the file, an absolute one that also matches the request. The
+    // previous engine served the first match in file order — the wildcard.
+    // The default policy ranks a matching absolute recording ahead of a
+    // wildcard whichever comes first in the file, and the wildcard still
+    // serves what the absolute one cannot.
+    let fixture = "- when:\n    method: POST\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: wildcard\n- when:\n    method: POST\n    path: https://example.test/v1\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: absolute\n";
+    let index = ReplayIndex::new(CassetteFile::parse(fixture, "openai").expect("the text parses"));
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    let found = index
+        .find(&post("https://example.test/v1", &headers, "{}"))
+        .expect("both recordings match the request");
+    assert_eq!(
+        found.then.body.as_deref(),
+        Some("absolute"),
+        "the matching absolute recording answers, though the wildcard came first in the file"
+    );
+    let found = index
+        .find(&post("https://other.example/v2", &headers, "{}"))
+        .expect("only the wildcard matches this one");
+    assert_eq!(
+        found.then.body.as_deref(),
+        Some("wildcard"),
+        "and the wildcard still serves what the absolute one cannot"
+    );
+}
+
+#[test]
 fn test_a_legacy_key_keeps_the_raw_spelling_of_a_url_that_needs_cleaning() {
     // The path reader reads a URL as a parser does — a tab in the scheme, a
     // space at either end, removed — so `ht\ttps://host-a.example/v1` routes

@@ -20,6 +20,7 @@ uuid = "1"
 
 [dev-dependencies]
 loopctl = { path = "../..", version = "=0.7.0", features = ["file_memory"] }
+tracing-subscriber = { version = "0.3.22", default-features = false, features = ["registry", "std"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros"] }
 

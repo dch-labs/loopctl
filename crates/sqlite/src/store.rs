@@ -27,6 +27,7 @@ use std::collections::{BinaryHeap, HashMap};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -57,7 +58,13 @@ use uuid::Uuid;
 /// inside a tokio runtime, as the example does; outside one the first
 /// poll panics, since the pool has no thread to hand the work to. `len`
 /// is synchronous and takes the connection directly, like the
-/// constructors.
+/// constructors. An operation whose future is dropped before its worker
+/// takes the connection never runs, so a caller that times out and
+/// writes a replacement under the same id is not overwritten by the
+/// abandoned write; one that had already started completes, exactly as
+/// it did when the whole write ran inside a single poll. The caller's
+/// tracing dispatcher travels with the work, so a scoped subscriber on
+/// the polling thread still receives what an operation logs.
 ///
 /// # Example
 ///
@@ -265,6 +272,14 @@ impl SqliteMemoryStore {
     /// `tokio::task::spawn_blocking` keeps the executor free while the
     /// operation waits.
     ///
+    /// The caller's tracing dispatcher travels with the closure, so a
+    /// scoped subscriber on the polling thread still receives what the
+    /// operation logs. An operation whose caller drops its future before
+    /// the worker takes the connection never runs: the awaiting side sets
+    /// a flag on drop, the worker reads it under the connection lock, and
+    /// a write that had already started completes as it would have inside
+    /// one poll. The contract is documented on the store.
+    ///
     /// # Errors
     ///
     /// The closure's own failure, or the worker task's (a panic inside
@@ -281,13 +296,27 @@ impl SqliteMemoryStore {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, SqliteMemoryError> + Send + 'static,
     {
-        tokio::task::spawn_blocking(move || {
-            let mut guard = recover_guard(conn.lock());
-            work(&mut guard)
-        })
-        .await
-        .map_err(|error| LoopError::from(SqliteMemoryError::Worker(error.to_string())))?
-        .map_err(LoopError::from)
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let seen_by_worker = Arc::clone(&abandoned);
+        let worker = tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&dispatch, move || {
+                let mut guard = recover_guard(conn.lock());
+                if seen_by_worker.load(Ordering::Acquire) {
+                    tracing::debug!(
+                        target: "loopctl_sqlite",
+                        "a store operation was abandoned before it took the connection"
+                    );
+                    return Err(SqliteMemoryError::Worker(ABANDONED_OPERATION.into()));
+                }
+                work(&mut guard)
+            })
+        });
+        let _on_drop = Abandoned(abandoned);
+        worker
+            .await
+            .map_err(|error| LoopError::from(SqliteMemoryError::Worker(error.to_string())))?
+            .map_err(LoopError::from)
     }
 
     /// Score every stored entry and keep only the best `limit`.
@@ -548,6 +577,28 @@ impl PartialOrd for Ranked {
     /// falls back to rowid order, so the heap never sees an unordered pair.
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+/// The text an operation abandoned before it started reports.
+///
+/// Nobody reads it — the caller that would have is gone — so it names the
+/// one thing that happened and nothing about the operation itself.
+const ABANDONED_OPERATION: &str = "the caller dropped the operation before it took the connection";
+
+/// Marks a store operation abandoned when its caller drops the future.
+///
+/// Alive for exactly as long as the awaiting side of
+/// [`run_blocking`](SqliteMemoryStore::run_blocking): dropped when the
+/// future completes, which is harmless, and dropped when the caller
+/// abandons it, which is the case the flag exists for. The worker reads
+/// the flag once it holds the connection, so an operation that already
+/// started is never cut short.
+struct Abandoned(Arc<AtomicBool>);
+
+impl Drop for Abandoned {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -824,11 +875,12 @@ impl LoopMemory for SqliteMemoryStore {
 #[cfg(test)]
 mod tests {
     use super::{
-        EntryRow, access_count_column, category_from_name, category_name, decode_entry,
-        millis_to_time, time_to_millis,
+        EntryRow, SqliteMemoryStore, access_count_column, category_from_name, category_name,
+        decode_entry, millis_to_time, time_to_millis,
     };
     use crate::error::SqliteMemoryError;
     use loopctl::memory::MemoryCategory;
+    use std::future::Future;
     use std::time::{Duration, UNIX_EPOCH};
 
     fn valid_row() -> EntryRow {
@@ -954,6 +1006,106 @@ mod tests {
             i64::MAX,
             "a count past the column's width saturates at the ceiling — \
             never panics, never truncates"
+        );
+    }
+
+    /// A subscriber that keeps the message of every event it is given.
+    #[derive(Clone, Default)]
+    struct Messages(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Messages {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _id: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _id: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Keep(Option<String>);
+            impl tracing::field::Visit for Keep {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    if field.name() == "message" {
+                        self.0 = Some(value.to_string());
+                    }
+                }
+
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0 = Some(format!("{value:?}"));
+                    }
+                }
+            }
+            let mut keep = Keep(None);
+            event.record(&mut keep);
+            if let Some(message) = keep.0 {
+                self.0.lock().unwrap().push(message);
+            }
+        }
+
+        fn enter(&self, _id: &tracing::span::Id) {}
+
+        fn exit(&self, _id: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn an_operation_abandoned_before_its_worker_takes_the_connection_never_runs() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let store = SqliteMemoryStore::in_memory().unwrap();
+        let held = store.conn.lock().unwrap();
+        let (ran_tx, ran_rx) = std::sync::mpsc::channel::<()>();
+        let messages = Messages::default();
+        {
+            let _scoped = tracing::subscriber::set_default(messages.clone());
+            runtime.block_on(async {
+                let mut write = std::pin::pin!(SqliteMemoryStore::run_blocking(
+                    std::sync::Arc::clone(&store.conn),
+                    move |_conn| {
+                        ran_tx.send(()).expect("the test is still listening");
+                        Ok(())
+                    },
+                ));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(
+                    write.as_mut().poll(&mut cx).is_pending(),
+                    "the first poll hands the work off and answers at once"
+                );
+            });
+        }
+        drop(held);
+        // The worker takes the connection, finds the operation abandoned —
+        // its future went with the block above — and says so through the
+        // dispatcher its caller had: the notice is the positive signal,
+        // since "the work never ran" cannot be waited for.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !messages
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|message| message.contains("abandoned"))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the worker never declined the abandoned operation; it ran the work: {}",
+                ran_rx.try_recv().is_ok()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            ran_rx.try_recv().is_err(),
+            "the abandoned operation's work never ran"
         );
     }
 }

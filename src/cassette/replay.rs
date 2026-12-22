@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::error::recover_guard;
 use crate::transport::{Header, Method, TransportRequest, TransportResponse};
@@ -181,7 +181,9 @@ pub enum ReplayPolicy {
     /// replays that sequence, one answer per call. Once every match has been
     /// served, the next request misses with [`Miss::SequenceExhausted`].
     ///
-    /// Identical requests that arrive together each take their own match.
+    /// Identical requests that arrive together each take their own match,
+    /// and an answer is spent only once its send is polled — one dropped
+    /// before that gives the answer back.
     Sequential,
 }
 
@@ -381,8 +383,10 @@ pub struct ReplayIndex {
     /// the next match. Looking a position up and recording it happen under
     /// one hold of the mutex, so identical requests that arrive together
     /// each take a different match — or miss — and never one match twice.
-    /// Empty and never read in the default first-match mode.
-    served: Mutex<HashSet<usize>>,
+    /// Shared with the replay transport, whose unpolled sends give the
+    /// positions they took back ([`Unspent`]). Empty and never read in the
+    /// default first-match mode.
+    served: Arc<Mutex<HashSet<usize>>>,
 }
 
 impl ReplayIndex {
@@ -422,7 +426,7 @@ impl ReplayIndex {
             routes,
             legacy_keys,
             policy: ReplayPolicy::FirstMatch,
-            served: Mutex::new(HashSet::new()),
+            served: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -493,8 +497,11 @@ impl ReplayIndex {
     /// Deduplicated, since the lookups can hand back one position twice. The
     /// wildcard lookups run once, on the live path; the legacy lookups add the
     /// routes a legacy recording of this request sits on when they differ
-    /// from the live ones. Only the query filter narrows the list; headers
-    /// and body are judged per candidate in [`find`](Self::find).
+    /// from the live ones — and bring only legacy recordings, since a
+    /// portable recording whose path equals the legacy reading is another
+    /// route, not a fallback for this request. Only the query filter
+    /// narrows the list; headers and body are judged per candidate in
+    /// [`find`](Self::find).
     fn candidates(&self, request: &Lookup<'_>) -> Vec<usize> {
         let Lookup {
             method,
@@ -506,22 +513,39 @@ impl ReplayIndex {
             spelling: request_spelling,
             origin: request_origin,
         } = *request;
-        let mut buckets = vec![
+        let mut routed: Vec<(usize, bool)> = Vec::new();
+        for bucket in [
             self.routes.get(&Route::of(method, path)),
             self.routes.get(&Route::of("", path)),
             self.routes.get(&Route::of(method, "")),
             self.routes.get(&Route::of("", "")),
-        ];
-        if legacy_path != path {
-            buckets.extend([
-                self.routes.get(&Route::of(method, legacy_path)),
-                self.routes.get(&Route::of("", legacy_path)),
-            ]);
-        }
-        let mut routed: Vec<(usize, bool)> = Vec::new();
-        for bucket in buckets.into_iter().flatten() {
+        ]
+        .into_iter()
+        .flatten()
+        {
             let origin_bound = self.holds_several_origins(bucket);
             routed.extend(bucket.iter().map(|position| (*position, origin_bound)));
+        }
+        if legacy_path != path {
+            for bucket in [
+                self.routes.get(&Route::of(method, legacy_path)),
+                self.routes.get(&Route::of("", legacy_path)),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let origin_bound = self.holds_several_origins(bucket);
+                routed.extend(
+                    bucket
+                        .iter()
+                        .filter(|position| {
+                            self.legacy_keys
+                                .get(**position)
+                                .is_some_and(Option::is_some)
+                        })
+                        .map(|position| (*position, origin_bound)),
+                );
+            }
         }
         routed.sort_unstable();
         let mut merged: Vec<(usize, bool)> = Vec::with_capacity(routed.len());
@@ -609,6 +633,24 @@ impl ReplayIndex {
     /// [`ReplayPolicy::Sequential`] when every matching interaction has
     /// already been served.
     pub fn find(&self, request: &TransportRequest) -> Result<&Interaction, Miss> {
+        self.find_spending(request)
+            .map(|(interaction, _)| interaction)
+    }
+
+    /// The answer for `request`, and the sequence position it took.
+    ///
+    /// [`find`](Self::find) without the position: under
+    /// [`ReplayPolicy::Sequential`] a match marks its position served under
+    /// the same hold that found it, and the replay transport wraps that
+    /// position in an [`Unspent`] so a send nobody polls gives it back.
+    ///
+    /// # Errors
+    ///
+    /// As [`find`](Self::find).
+    pub(crate) fn find_spending(
+        &self,
+        request: &TransportRequest,
+    ) -> Result<(&Interaction, Option<usize>), Miss> {
         let method = method_name(request.method);
         let path = path_of(&request.url);
         let query = query_pairs(&request.url);
@@ -656,11 +698,11 @@ impl ReplayIndex {
                     continue;
                 }
                 served.insert(*position);
-                return Ok(interaction);
+                return Ok((interaction, Some(*position)));
             }
             match matching_header {
                 Some(name) => header_missed = header_missed.or(Some(name)),
-                None if matches => return Ok(interaction),
+                None if matches => return Ok((interaction, None)),
                 None => body_blocked = body_blocked.saturating_add(1),
             }
         }
@@ -705,6 +747,60 @@ impl ReplayIndex {
             .as_deref()
             .map_or_else(Vec::new, |text| text.as_bytes().to_vec());
         TransportResponse::from_bytes(interaction.then.status.unwrap_or(200), headers, body)
+    }
+
+    /// A guard that gives `position` back unless the send that took it is
+    /// polled.
+    ///
+    /// The replay transport asks for one right after
+    /// [`find_spending`](Self::find_spending) hands back a position, and
+    /// keeps it inside the response future it returns.
+    pub(crate) fn unspent(&self, position: usize) -> Unspent {
+        Unspent {
+            served: Arc::clone(&self.served),
+            position: Some(position),
+        }
+    }
+}
+
+/// A sequence position a replay send took and may yet give back.
+///
+/// The replay transport creates one for every position a
+/// [`Sequential`](ReplayPolicy::Sequential) match marks served, and
+/// disarms it on the send's first poll: from then on the answer counts as
+/// served, whatever the caller does with it. A send dropped before that
+/// poll never showed the answer to anyone, so dropping the guard puts the
+/// position back — the replay side of the recording transport's rule that
+/// a never-polled send releases its slot.
+pub(crate) struct Unspent {
+    /// The served set the position came out of, shared with the index.
+    ///
+    /// A handle rather than a borrow, since the guard outlives the `send`
+    /// that made it and may drop on another thread.
+    served: Arc<Mutex<HashSet<usize>>>,
+
+    /// The position to give back on drop, `None` once disarmed.
+    ///
+    /// Cleared by [`spent`](Self::spent) on the send's first poll; while it
+    /// is set, the answer has not been shown to anyone.
+    position: Option<usize>,
+}
+
+impl Unspent {
+    /// Keep the position spent: the send is being polled.
+    ///
+    /// Consumes the guard, so the poll cannot be followed by a drop that
+    /// returns what was just served.
+    pub(crate) fn spent(mut self) {
+        self.position = None;
+    }
+}
+
+impl Drop for Unspent {
+    fn drop(&mut self) {
+        if let Some(position) = self.position.take() {
+            recover_guard(self.served.lock()).remove(&position);
+        }
     }
 }
 

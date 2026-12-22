@@ -689,19 +689,24 @@ async fn a_count_error_reads_as_zero_with_the_entry_table_gone() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_busy_database_does_not_block_the_current_thread_executor() {
-    let dir = temp_dir("busy-heartbeat");
+async fn a_locked_database_never_holds_the_thread_polling_a_store_write() {
+    let dir = temp_dir("busy-handshake");
     let path = dir.join("memory.db");
     let store = std::sync::Arc::new(SqliteMemoryStore::open(&path).unwrap());
 
-    // Hold the write lock from another connection so the store's write
-    // waits out the busy timeout, then release it from a thread that is
-    // not the single runtime worker.
+    // A second connection holds the write lock until the test has seen the
+    // writer polled once and found it still pending. A store that waited
+    // inside that poll could never signal, so the holder also stops on a
+    // watchdog, and that case fails on the assertion below instead of
+    // hanging.
     let blocker = rusqlite::Connection::open(&path).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (polled_tx, polled_rx) = std::sync::mpsc::channel::<()>();
     let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(250));
+        let handshake = polled_rx.recv_timeout(Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(100));
         blocker.execute_batch("ROLLBACK").unwrap();
+        handshake
     });
 
     let writer_store = std::sync::Arc::clone(&store);
@@ -709,31 +714,108 @@ async fn a_busy_database_does_not_block_the_current_thread_executor() {
         writer_store
             .store(MemoryEntry::new(
                 MemoryCategory::Fact,
-                "waits on the busy timeout",
+                "waits for the lock another connection holds",
             ))
             .await
     });
 
-    // Heartbeat on this current-thread runtime while the write waits:
-    // each yield hands the executor to the writer task, which must wait
-    // off the runtime. A store that locked and waited inside its poll
-    // would freeze this loop until the lock released (one beat).
-    let mut beats: u64 = 0;
-    while !writer.is_finished() {
-        beats += 1;
-        tokio::task::yield_now().await;
-    }
-
-    writer.await.unwrap().unwrap();
-    release.join().unwrap();
+    tokio::task::yield_now().await;
     assert!(
-        beats > 100,
-        "the executor kept running tasks while the write waited on the database ({beats} beats)"
+        !writer.is_finished(),
+        "the first poll answered while the lock was still held: the store waited for the database inside its poll"
+    );
+    polled_tx
+        .send(())
+        .expect("the holder still waits for the handshake");
+    writer.await.unwrap().unwrap();
+    assert!(
+        release.join().unwrap().is_ok(),
+        "the holder released on the handshake, not on the watchdog"
     );
     assert_eq!(
         store.len(),
         1,
         "the write committed once the lock was released"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A subscriber that keeps the message of every event it is given.
+#[derive(Clone, Default)]
+struct Messages(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Messages {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _id: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _id: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Keep(Option<String>);
+        impl tracing::field::Visit for Keep {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "message" {
+                    self.0 = Some(value.to_string());
+                }
+            }
+
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = Some(format!("{value:?}"));
+                }
+            }
+        }
+        let mut keep = Keep(None);
+        event.record(&mut keep);
+        if let Some(message) = keep.0 {
+            self.0.lock().unwrap().push(message);
+        }
+    }
+
+    fn enter(&self, _id: &tracing::span::Id) {}
+
+    fn exit(&self, _id: &tracing::span::Id) {}
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_warning_raised_inside_the_blocking_worker_reaches_a_scoped_subscriber() {
+    let dir = temp_dir("scoped-subscriber");
+    let path = dir.join("memory.db");
+    let store = SqliteMemoryStore::open(&path).unwrap();
+    store
+        .store(MemoryEntry::new(
+            MemoryCategory::Fact,
+            "an entry the query word reaches",
+        ))
+        .await
+        .unwrap();
+    // The access-stamp write is the operation's own warning path: with the
+    // table gone, a retrieve that matches the entry tries to stamp, fails,
+    // and says so — from the worker thread.
+    let saboteur = rusqlite::Connection::open(&path).unwrap();
+    saboteur.execute_batch("DROP TABLE access_stamps").unwrap();
+
+    let messages = Messages::default();
+    {
+        let _scoped = tracing::subscriber::set_default(messages.clone());
+        store.retrieve("reaches", 5).await.unwrap();
+    }
+    assert!(
+        messages
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|message| message.contains("recording access stamps failed")),
+        "the worker's warning reaches the scoped subscriber on the thread that polled: {:?}",
+        messages.0
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -2167,6 +2167,30 @@ fn test_a_space_before_the_query_stays_in_a_new_recordings_path() {
     );
 }
 
+#[test]
+fn test_a_space_before_the_query_does_not_reach_a_clean_recordings_route() {
+    // The mirror of the pin above. Read on the legacy boundary, a spaced
+    // request's path is the clean route's — and a portable recording of
+    // that route is another route, not a fallback for this one. Only a
+    // legacy recording is reached through the legacy boundary.
+    let recorder = Recorder::new("openai");
+    recorder
+        .record(
+            &post("https://host/v1?x=1", &[], "{}"),
+            200,
+            &[Header::new("content-type", "text/event-stream")],
+            b"clean",
+        )
+        .expect("a text exchange records");
+    let index = ReplayIndex::new(recorder.finish());
+    let headers = [("authorization", "any")];
+    assert_eq!(
+        index.find(&post("https://host/v1 ?x=1", &headers, "{}")),
+        Err(Miss::NoRoute),
+        "the spaced request is not served the clean route's response"
+    );
+}
+
 /// A bare-sequence rendering of `interactions`, for building an index
 /// without touching the disk.
 ///

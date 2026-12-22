@@ -141,6 +141,48 @@ impl HttpTransport for FailingCarrier {
     }
 }
 
+/// A carrier whose body is the given chunks and one failure, the failure
+/// first or last as `error_first` says.
+///
+/// Both orders of a cap overflow against a carrier error are one lost
+/// exchange each, so a pin needs a carrier that can produce either.
+#[derive(Debug)]
+struct ItemsCarrier {
+    /// The chunks that arrive, besides the failure.
+    chunks: Vec<Vec<u8>>,
+
+    /// Whether the failure comes before the chunks rather than after them.
+    error_first: bool,
+}
+
+impl HttpTransport for ItemsCarrier {
+    fn send(
+        &self,
+        _request: TransportRequest,
+    ) -> BoxSendFuture<Result<TransportResponse, ApiError>> {
+        let failure = Err(ApiError::http("the carrier failed mid-body"));
+        let mut items: Vec<Result<Chunk, ApiError>> =
+            self.chunks.iter().map(|chunk| Ok(chunk.clone())).collect();
+        if self.error_first {
+            items.insert(0, failure);
+        } else {
+            items.push(failure);
+        }
+        let body: BodyStream = Box::pin(futures::stream::iter(items));
+        Box::pin(async move {
+            Ok(TransportResponse {
+                status: 200,
+                headers: vec![Header::new("content-type", "text/event-stream")],
+                body,
+            })
+        })
+    }
+
+    fn name(&self) -> &'static str {
+        "items"
+    }
+}
+
 /// A carrier that answers only once its gate lets a send through.
 ///
 /// Holds a response back so a test can drop the transport while a send is
@@ -2688,5 +2730,105 @@ fn test_identical_requests_arriving_together_never_share_one_recorded_answer() {
     assert_eq!(
         shared_rounds, 0,
         "each recorded answer goes to exactly one of the {REQUESTS} requests; {shared_rounds} of {ROUNDS} rounds answered more: {overserved:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_an_exchange_that_overflows_the_cap_and_then_fails_is_refused_once() {
+    let recorder = Arc::new(Recorder::new("openai"));
+    let failing: Arc<dyn HttpTransport> = Arc::new(FailingCarrier {
+        chunks: sse_chunks()[..1].to_vec(),
+    });
+    let recording =
+        RecordingTransport::new(failing, Arc::clone(&recorder)).with_max_response_bytes(0);
+    let mut response = recording
+        .send(chat_request("{}"))
+        .await
+        .expect("the carrier answers its head");
+    while let Some(_item) = response.body.next().await {}
+    assert_eq!(
+        recorder.refusals(),
+        1,
+        "the cap and the carrier's failure lost one exchange between them, so they count once"
+    );
+}
+
+#[tokio::test]
+async fn test_an_exchange_that_fails_and_then_overflows_the_cap_is_refused_once() {
+    let recorder = Arc::new(Recorder::new("openai"));
+    let failing: Arc<dyn HttpTransport> = Arc::new(ItemsCarrier {
+        chunks: sse_chunks()[..1].to_vec(),
+        error_first: true,
+    });
+    let recording =
+        RecordingTransport::new(failing, Arc::clone(&recorder)).with_max_response_bytes(0);
+    let mut response = recording
+        .send(chat_request("{}"))
+        .await
+        .expect("the carrier answers its head");
+    let mut seen = Vec::new();
+    while let Some(item) = response.body.next().await {
+        seen.push(item.err().map(|_| "error").unwrap_or("chunk"));
+    }
+    assert_eq!(
+        seen,
+        ["error", "chunk"],
+        "the failure and the chunk still reach the caller, in order"
+    );
+    assert_eq!(
+        recorder.refusals(),
+        1,
+        "whichever comes first, the cap and the carrier's failure count once"
+    );
+}
+
+#[tokio::test]
+async fn test_an_unpolled_replay_answer_is_not_spent() {
+    let directory = scratch();
+    let path = directory.path().join("openai").join("retry-sequence.yaml");
+    let recorder = Recorder::new("openai");
+    let json = [Header::new("content-type", "application/json")];
+    recorder
+        .record(
+            &chat_request("{}"),
+            429,
+            &json,
+            br#"{"error":"rate limited"}"#,
+        )
+        .expect("the first exchange records");
+    recorder
+        .record(&chat_request("{}"), 200, &json, br#"{"ok":true}"#)
+        .expect("the second exchange records");
+    recorder.write(&path).expect("the cassette writes");
+    let sequential = ReplayTransport::from_path(&path)
+        .expect("the cassette reads back")
+        .with_policy(ReplayPolicy::Sequential);
+
+    // Like a never-polled send on the recording side, a replay nobody
+    // polls has served nothing: the answer it took goes back to the
+    // sequence when the future is dropped.
+    drop(sequential.send(replay_request("{}")));
+    let mut first = sequential
+        .send(replay_request("{}"))
+        .await
+        .expect("the next send serves");
+    assert_eq!(
+        first.status, 429,
+        "the dropped send did not spend the first answer"
+    );
+    read_body(&mut first).await;
+    let mut second = sequential
+        .send(replay_request("{}"))
+        .await
+        .expect("the second call serves");
+    assert_eq!(second.status, 200, "and the sequence goes on from there");
+    read_body(&mut second).await;
+    let exhausted = expect_miss(
+        sequential.send(replay_request("{}")).await,
+        "the sequence is spent, so the next identical request misses",
+    );
+    assert!(
+        exhausted.to_string().contains("already been served"),
+        "the miss names the spent sequence: {exhausted}"
     );
 }

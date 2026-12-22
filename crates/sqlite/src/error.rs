@@ -40,8 +40,11 @@ pub enum SqliteMemoryError {
     /// complete.
     ///
     /// Database work runs on `tokio::task::spawn_blocking`; this is a
-    /// panic inside that worker or a cancelled task, reported like any
-    /// other store failure rather than poisoning the caller's poll.
+    /// panic inside that worker, a task the runtime cancelled, or an
+    /// operation its caller abandoned before it took the connection —
+    /// reported like any other store failure rather than poisoning the
+    /// caller's poll. An abandoned operation's result is never observed,
+    /// since the caller that would have read it is gone.
     #[error("the database worker task failed: {0}")]
     Worker(String),
 }

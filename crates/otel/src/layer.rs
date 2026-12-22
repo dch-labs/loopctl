@@ -329,43 +329,6 @@ fn string_attr(attrs: &[KeyValue], key: &str) -> Option<String> {
         })
 }
 
-/// The `OTel` context a log record for `event` is filed under.
-///
-/// The appender fills a record's trace context from the ambient `OTel`
-/// context, which span activation sets to whatever span is entered — so
-/// an event that names another span as its parent would be filed under
-/// the entered one, and an explicit root under a span it renounced. The
-/// event's own parent decides instead: a named parent's context, read
-/// from the span bridge through the registry that holds the span, entered
-/// or not; an empty context for an explicit `parent: None`; and the
-/// ambient one for a contextual event, which is the entered span's by
-/// definition. A named parent the registry no longer holds reads as no
-/// context rather than as the entered span's.
-/// Whichever context is chosen carries the ambient telemetry suppression
-/// with it, as the ambient one would have: the appender and the `SDK`
-/// read that flag off the attached context, so a replacement context
-/// without it would export a record the suppressed scope meant to drop.
-#[cfg(feature = "logs")]
-fn event_context(event: &tracing::Event<'_>) -> opentelemetry::Context {
-    let suppressed = opentelemetry::Context::is_current_telemetry_suppressed();
-    let context = if event.is_root() {
-        opentelemetry::Context::new()
-    } else {
-        match event.parent() {
-            Some(id) => tracing::dispatcher::get_default(|dispatch| {
-                tracing_opentelemetry::get_otel_context(id, dispatch)
-            })
-            .unwrap_or_else(opentelemetry::Context::new),
-            None => opentelemetry::Context::current(),
-        }
-    };
-    if suppressed {
-        context.with_telemetry_suppressed()
-    } else {
-        context
-    }
-}
-
 /// Whether an event belongs to the metrics path rather than to tracing.
 ///
 /// Events on `loopctl::metrics` are the signals the metric pipeline
@@ -458,6 +421,17 @@ pub struct OtelTracingLayer {
     /// `AlreadyShutdown`, which would read as a teardown that failed when it
     /// had succeeded.
     teardown: Arc<std::sync::Mutex<Option<Result<(), crate::OtelInstallError>>>>,
+
+    /// The dispatcher this layer is registered with, held weakly.
+    ///
+    /// A layer callback already runs inside that dispatcher's own
+    /// `get_default`, and a nested `get_default` answers `Dispatch::none`
+    /// once any scoped dispatcher has been set in the process — so the
+    /// ambient lookup cannot reach the registry the bridge keeps its span
+    /// contexts in. [`Layer::on_register_dispatch`] hands the layer its
+    /// dispatcher when the host composes it; the handle is weak, so the
+    /// layer never keeps the subscriber alive. `None` until then.
+    registered: std::sync::Mutex<Option<tracing::dispatcher::WeakDispatch>>,
 }
 
 #[cfg(feature = "logs")]
@@ -503,6 +477,7 @@ impl OtelTracingLayer {
             #[cfg(feature = "logs")]
             logger_provider: None,
             teardown: Arc::new(std::sync::Mutex::new(None)),
+            registered: std::sync::Mutex::new(None),
         }
     }
 
@@ -554,6 +529,70 @@ impl OtelTracingLayer {
         Self {
             stamper: Some(Arc::new(stamper)),
             ..self
+        }
+    }
+
+    /// The dispatcher this layer is registered with, if still alive.
+    ///
+    /// Upgraded from the weak handle [`Layer::on_register_dispatch`] kept;
+    /// `None` before the registration and once the subscriber is gone.
+    fn registered_dispatch(&self) -> Option<tracing::Dispatch> {
+        let kept = self
+            .registered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.as_ref()
+            .and_then(tracing::dispatcher::WeakDispatch::upgrade)
+    }
+
+    /// The `OTel` context of span `id`, read through the span bridge.
+    ///
+    /// Resolved through the dispatcher this layer is registered with: a
+    /// layer callback runs inside that dispatcher's `get_default`, whose
+    /// nested call answers `Dispatch::none` under a scoped subscriber, so
+    /// the ambient dispatcher would hand the bridge no registry and no
+    /// context — a named parent's ids went missing that way. The ambient
+    /// one stands in only when the layer was never registered with a
+    /// dispatcher, or that one is gone.
+    fn span_context(&self, id: &tracing::span::Id) -> Option<opentelemetry::Context> {
+        let dispatch = self
+            .registered_dispatch()
+            .unwrap_or_else(|| tracing::dispatcher::get_default(Clone::clone));
+        tracing_opentelemetry::get_otel_context(id, &dispatch)
+    }
+
+    /// The `OTel` context a log record for `event` is filed under.
+    ///
+    /// The appender fills a record's trace context from the ambient `OTel`
+    /// context, which span activation sets to whatever span is entered — so
+    /// an event that names another span as its parent would be filed under
+    /// the entered one, and an explicit root under a span it renounced. The
+    /// event's own parent decides instead: a named parent's context, read
+    /// through [`span_context`](Self::span_context), entered or not; an
+    /// empty context for an explicit `parent: None`; and the ambient one
+    /// for a contextual event, which is the entered span's by definition.
+    /// A named parent the registry no longer holds reads as no context
+    /// rather than as the entered span's.
+    ///
+    /// Whichever context is chosen carries the ambient telemetry suppression
+    /// with it, as the ambient one would have: the appender and the `SDK`
+    /// read that flag off the attached context, so a replacement context
+    /// without it would export a record the suppressed scope meant to drop.
+    #[cfg(feature = "logs")]
+    fn event_context(&self, event: &tracing::Event<'_>) -> opentelemetry::Context {
+        let suppressed = opentelemetry::Context::is_current_telemetry_suppressed();
+        let context = if event.is_root() {
+            opentelemetry::Context::new()
+        } else {
+            match event.parent() {
+                Some(id) => self.span_context(id).unwrap_or_default(),
+                None => opentelemetry::Context::current(),
+            }
+        };
+        if suppressed {
+            context.with_telemetry_suppressed()
+        } else {
+            context
         }
     }
 
@@ -675,24 +714,22 @@ impl OtelTracingLayer {
         if !probe.0 {
             return;
         }
-        tracing::dispatcher::get_default(|dispatch| {
-            let Some(otel_cx) = tracing_opentelemetry::get_otel_context(id, dispatch) else {
-                return;
-            };
-            let otel_span = otel_cx.span();
-            if let Some(observer) = &stamper.observer {
-                for kv in bounded_run_attributes(&observer.snapshot()) {
-                    otel_span.set_attribute(kv);
-                }
+        let Some(otel_cx) = self.span_context(id) else {
+            return;
+        };
+        let otel_span = otel_cx.span();
+        if let Some(observer) = &stamper.observer {
+            for kv in bounded_run_attributes(&observer.snapshot()) {
+                otel_span.set_attribute(kv);
             }
-            if stamper.span_attributes
-                && let Some(registry) = &stamper.registry
-            {
-                for kv in bounded_registry_attributes(&registry.snapshot()) {
-                    otel_span.set_attribute(kv);
-                }
+        }
+        if stamper.span_attributes
+            && let Some(registry) = &stamper.registry
+        {
+            for kv in bounded_registry_attributes(&registry.snapshot()) {
+                otel_span.set_attribute(kv);
             }
-        });
+        }
     }
 }
 
@@ -728,6 +765,14 @@ impl tracing::field::Visit for OutcomeProbe {
 }
 
 impl Layer<Registry> for OtelTracingLayer {
+    fn on_register_dispatch(&self, subscriber: &tracing::Dispatch) {
+        let mut kept = self
+            .registered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *kept = Some(subscriber.downgrade());
+    }
+
     fn on_new_span(
         &self,
         attrs: &Attributes<'_>,
@@ -761,7 +806,7 @@ impl Layer<Registry> for OtelTracingLayer {
         }
         #[cfg(feature = "logs")]
         if let Some(logs) = &self.logs {
-            let _context = event_context(event).attach();
+            let _context = self.event_context(event).attach();
             logs.on_event(event, ctx.clone());
         }
         self.inner.on_event(event, ctx);

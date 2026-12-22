@@ -167,8 +167,9 @@ struct CacheKey {
 /// The map is bounded independently of the TTL: lazy expiry only frees
 /// a key someone looks up again, so a session that calls a tool with
 /// many distinct inputs would otherwise retain every result it ever
-/// produced. At capacity, each new insert evicts the entry with the
-/// earliest `turn_number` (then the earliest insertion).
+/// produced. At capacity, each new insert drops the entries a turn reset
+/// has already expired, then evicts the entry with the earliest
+/// `turn_number` (then the earliest insertion) of those that remain.
 ///
 /// Set a smaller cap with
 /// [`MemoizingMiddleware::with_max_entries`] when one entry is large
@@ -193,8 +194,8 @@ struct CacheEntry {
     /// [`is_expired`]: a current turn that moved backwards reads as
     /// expired, so a fresh run resetting its counter cannot make an
     /// old entry look fresh. Stale entries are evicted lazily on
-    /// lookup and, independently of age, the oldest goes first when
-    /// the cache trims to capacity.
+    /// lookup and, at the cap, the ones a reset expired go first and
+    /// the oldest of the rest after them.
     turn_inserted: usize,
 
     /// Paths the original call touched, per the `PathExtractor`.
@@ -283,8 +284,9 @@ impl Default for CacheState {
 /// of the TTL. Lazy TTL expiry only frees a key that is looked up
 /// again, so a long session calling a tool with many distinct inputs
 /// would otherwise retain every result it ever stored; when an insert
-/// would exceed the cap, the oldest entry (earliest `turn_number`,
-/// then earliest insertion) is evicted instead. Pair a tighter
+/// would exceed the cap, the entries a turn reset has already expired
+/// are dropped first and then the oldest entry (earliest `turn_number`,
+/// then earliest insertion) is evicted. Pair a tighter
 /// `ttl_turns` with [`with_max_entries`](Self::with_max_entries) when
 /// the cached results are large.
 ///
@@ -361,14 +363,15 @@ impl MemoizingMiddleware {
     /// Builder-style; the default is [`DEFAULT_MAX_ENTRIES`]. The cap
     /// is clamped to at least one — a cache that can hold nothing
     /// would only pay the bookkeeping. When an insert pushes the
-    /// count past the cap, the entry with the earliest `turn_number`
-    /// (then the earliest insertion) is removed until the cap holds;
-    /// an existing cache is trimmed the same way when the cap is set.
+    /// count past the cap, the entries a turn reset has already expired
+    /// go first, then the entry with the earliest `turn_number` (then the
+    /// earliest insertion) is removed until the cap holds; an existing
+    /// cache is trimmed by age when the cap is set.
     #[must_use]
     pub fn with_max_entries(mut self, max_entries: usize) -> Self {
         let state = crate::error::recover_guard(self.cache.get_mut());
         state.max_entries = max_entries.max(1);
-        trim_to_capacity(state);
+        trim_to_capacity(state, None);
         self
     }
 }
@@ -501,10 +504,19 @@ fn record_cache_miss(is_memoized: bool) {
 /// age of zero, so a result stored on a previous run's later turn was
 /// served as fresh until the new count climbed past it.
 fn is_expired(current_turn: usize, inserted_at: usize, ttl_turns: u32) -> bool {
-    match current_turn.checked_sub(inserted_at) {
-        None => true,
-        Some(age) => age >= ttl_turns as usize,
-    }
+    predates_turn_reset(current_turn, inserted_at)
+        || current_turn.saturating_sub(inserted_at) >= ttl_turns as usize
+}
+
+/// Whether `inserted_at` lies beyond the current turn, as it does once a
+/// fresh run has restarted the turn counter.
+///
+/// The condition [`is_expired`] reads as expiry and the capacity eviction
+/// reads as dead weight: such an entry's turn is in the previous run's
+/// numbering, so it never becomes fresh again and never deserves to
+/// outlive a live entry at the cap.
+fn predates_turn_reset(current_turn: usize, inserted_at: usize) -> bool {
+    current_turn < inserted_at
 }
 
 /// Look up a key in the cache, returning a cloned entry only if it
@@ -563,7 +575,7 @@ fn insert(
             seq,
         },
     );
-    trim_to_capacity(&mut guard);
+    trim_to_capacity(&mut guard, Some(turn_inserted));
     true
 }
 
@@ -572,8 +584,20 @@ fn insert(
 /// "Oldest" is the smallest `(turn_number, insertion sequence)` pair:
 /// TTL expiry is lazy and only touches a key someone looks up again, so
 /// without this bound every distinct input ever seen would stay
-/// allocated for the life of the middleware.
-fn trim_to_capacity(state: &mut CacheState) {
+/// allocated for the life of the middleware. Given the current turn, the
+/// entries a turn reset already expired are dropped first: their turns
+/// belong to the previous run's numbering, so after the counter restarted
+/// they sort *after* every fresh entry, and the fresh one would otherwise
+/// be the victim of its own insert, over and over, until the counter
+/// caught up.
+fn trim_to_capacity(state: &mut CacheState, current_turn: Option<usize>) {
+    if let Some(current_turn) = current_turn
+        && state.entries.len() > state.max_entries
+    {
+        state
+            .entries
+            .retain(|_, entry| !predates_turn_reset(current_turn, entry.turn_inserted));
+    }
     while state.entries.len() > state.max_entries {
         let Some(victim) = state
             .entries
@@ -1921,5 +1945,28 @@ mod tests {
             "the backwards turn count expires the old entry"
         );
         assert!(!fresh.output.to_string().contains("[cached]"));
+    }
+
+    #[tokio::test]
+    async fn after_a_turn_reset_a_fresh_entry_replaces_the_expired_one_instead_of_itself() {
+        let mw = make_middleware(Arc::new(PathFromInput), 10).with_max_entries(1);
+        let (pipeline, calls) = pipeline(mw, ToolContent::from_string("file contents"), false);
+        let mut ctx = ctx_for("Read", serde_json::json!({"path": "a.rs"}), 5);
+        pipeline.dispatch(&mut ctx).await;
+
+        // A new run restarts the turn counter at zero. The turn-5 entry is
+        // expired from here on, but only a lookup of its own key would have
+        // noticed — so the eviction has to see it too, or the fresh entry
+        // sorts "older" than it and evicts itself on every insert.
+        let mut ctx = ctx_for("Read", serde_json::json!({"path": "b.rs"}), 0);
+        pipeline.dispatch(&mut ctx).await;
+        let mut ctx = ctx_for("Read", serde_json::json!({"path": "b.rs"}), 0);
+        let again = pipeline.dispatch(&mut ctx).await;
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the second read of b.rs is served from the cache: a.rs went, not b.rs"
+        );
+        assert!(again.output.to_string().contains("[cached]"));
     }
 }

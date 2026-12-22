@@ -126,15 +126,28 @@ impl HttpTransport for ReplayTransport {
         &self,
         request: TransportRequest,
     ) -> BoxSendFuture<Result<TransportResponse, ApiError>> {
-        let result = match self.index.find(&request) {
-            Ok(interaction) => Ok(ReplayIndex::serve(interaction)),
+        let result = match self.index.find_spending(&request) {
+            Ok((interaction, spent)) => {
+                let unspent = spent.map(|position| self.index.unspent(position));
+                Ok((ReplayIndex::serve(interaction), unspent))
+            }
             Err(miss) => Err(ApiError::config(miss_message(
                 &request,
                 &self.cassette_name,
                 &miss,
             ))),
         };
-        Box::pin(async move { result })
+        Box::pin(async move {
+            match result {
+                Ok((response, unspent)) => {
+                    if let Some(unspent) = unspent {
+                        unspent.spent();
+                    }
+                    Ok(response)
+                }
+                Err(error) => Err(error),
+            }
+        })
     }
 
     fn name(&self) -> &'static str {
@@ -324,6 +337,7 @@ impl HttpTransport for RecordingTransport {
                 recorded: false,
                 max_response_bytes,
                 overflowed: false,
+                refused: false,
             });
             Ok(TransportResponse {
                 status,
@@ -737,9 +751,28 @@ struct TeeBody {
     /// capture lost this exchange, and `record` becomes a no-op — so the
     /// truncated prefix is never recorded as the whole body.
     overflowed: bool,
+
+    /// Whether this exchange was already counted as lost.
+    ///
+    /// The cap and a carrier failure can both befall one exchange, in
+    /// either order; the recorder counts the exchange once, through
+    /// [`refuse_once`](Self::refuse_once), whichever came first.
+    refused: bool,
 }
 
 impl TeeBody {
+    /// Count this exchange as lost, once, whichever event lost it.
+    ///
+    /// The cap and a carrier failure each announce their own notice
+    /// afterwards; only the first of them reaches the recorder, so a
+    /// capture that lost one exchange reports one refusal.
+    fn refuse_once(&mut self) {
+        if !self.refused {
+            self.refused = true;
+            self.slot.flush.recorder.refuse_exchange();
+        }
+    }
+
     /// Hand the exchange to the recorder with whatever body was read.
     ///
     /// Once per body: the first of an end or a drop records, the second finds
@@ -784,7 +817,7 @@ impl Stream for TeeBody {
                     this.overflowed = true;
                     this.buffer.clear();
                     this.buffer.shrink_to_fit();
-                    this.slot.flush.recorder.refuse_exchange();
+                    this.refuse_once();
                     announce(format_args!("{RESPONSE_LIMIT_NOTICE} ({limit} bytes)"));
                 }
                 if !this.overflowed {
@@ -795,7 +828,7 @@ impl Stream for TeeBody {
             Poll::Ready(Some(Err(error))) => {
                 if !this.recorded {
                     this.recorded = true;
-                    this.slot.flush.recorder.refuse_exchange();
+                    this.refuse_once();
                     announce(format_args!("{MID_BODY_FAILURE_NOTICE}"));
                 }
                 Poll::Ready(Some(Err(error)))

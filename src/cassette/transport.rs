@@ -285,6 +285,15 @@ impl RecordingTransport {
     ///
     /// The session holds every completed exchange in memory until that
     /// write; the type's doc says what that costs and how a cap bounds it.
+    ///
+    /// Retirement assumes this session is the only writer at `path` while it
+    /// runs. It checks what sits there, reads it, and removes it through
+    /// three separate path operations, so a concurrent local writer could
+    /// swap the entry between them — a FIFO where the cassette was would
+    /// hold the drop-time removal, and a different file would be unlinked
+    /// unexamined. Nothing here coordinates writers at a destination: a host
+    /// that may have one gives each recording session a path of its own,
+    /// which the paragraph above already asks for the write's sake.
     #[must_use]
     pub fn to_file(inner: Arc<dyn HttpTransport>, path: impl AsRef<Path>) -> Self {
         let path = path.as_ref();
@@ -629,6 +638,14 @@ impl fmt::Display for Earlier {
 /// cassette and it can be removed, and saying so either way. The outcome
 /// rides into the drop-time notice, which never claims a removal that did not
 /// happen.
+///
+/// The three steps are three path operations, each resolving `path` afresh,
+/// so the guarantee holds under one precondition: no other writer replaces
+/// the entry while the retirement runs. A swap between the type check and
+/// the read could put a pipe where a regular file was checked, and a swap
+/// before the removal could unlink a file nobody examined. Opening once
+/// would not close the second gap — comparing identity before unlinking
+/// still leaves a race — so the precondition is stated rather than chased.
 fn retire_earlier(path: &Path) -> Earlier {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_file() => {}

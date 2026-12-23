@@ -75,12 +75,16 @@ use http::header::{HeaderName, HeaderValue};
 use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
 
 use loopctl::metrics::{AgentMetrics, MetricsObserver, MetricsRegistry};
+#[cfg(feature = "logs")]
+use opentelemetry::logs::{LogRecord as _, Logger as _, LoggerProvider as _};
 use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::error::OTelSdkResult;
 #[cfg(feature = "logs")]
-use opentelemetry_sdk::logs::{BatchConfigBuilder, BatchLogProcessor, SdkLoggerProvider};
+use opentelemetry_sdk::logs::{
+    BatchConfigBuilder, BatchLogProcessor, LogProcessor, SdkLogRecord, SdkLoggerProvider,
+};
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
 #[cfg(feature = "grpc")]
@@ -203,6 +207,16 @@ pub struct OtelConfig {
     /// `span_id`, which is what a trace view's logs query keys on. Requires
     /// the crate's `logs` feature; a host that leaves this `None` builds no
     /// pipeline and sends no logs, exactly as before the field existed.
+    ///
+    /// Enabling it opens a second egress path for event content: the bridge
+    /// hands every admitted event to the logs pipeline, its fields as the
+    /// record's attributes and its message as the record's body, where
+    /// before only spans left the process. `withheld_fields` is honoured on
+    /// both paths alike — a named field is dropped from a log record's
+    /// attributes as it is from a span's — but the message is the body, not
+    /// an attribute, and cannot be withheld by name: a host that relies on
+    /// the list keeps sensitive content out of event messages, or filters
+    /// those events at its subscriber, which is the host's own filter.
     #[cfg(feature = "logs")]
     pub logs: Option<LogsExport>,
 
@@ -256,6 +270,10 @@ pub struct OtelConfig {
     /// usage, and conversation id. Clear the list to export the turn
     /// input, which is what this bridge did before the field existed; add
     /// a name to withhold more. An empty or whitespace-only name is ignored.
+    /// With `logs` enabled the same name is dropped from every
+    /// exported log record's attributes — the event's fields — while an
+    /// event's message is the record's body, not an attribute, and stays the
+    /// host's to keep clean.
     ///
     /// The content switches are a second door for the same text: with
     /// [`loopctl::tracing_spans::set_turn_content_capture`] on, a turn span
@@ -828,23 +846,133 @@ fn build_log_provider(config: &OtelConfig) -> Result<Option<SdkLoggerProvider>, 
         return Ok(None);
     }
     let exporter = build_log_exporter(config)?;
-    let processor = BatchLogProcessor::builder(exporter)
+    let batch = BatchLogProcessor::builder(exporter)
         .with_batch_config(
             BatchConfigBuilder::default()
                 .with_scheduled_delay(LOGS_BATCH_INTERVAL)
                 .build(),
         )
         .build();
-    Ok(Some(
-        SdkLoggerProvider::builder()
-            .with_log_processor(processor)
-            .with_resource(
-                Resource::builder()
-                    .with_service_name(config.service_name.clone())
-                    .build(),
-            )
-            .build(),
-    ))
+    let records = Arc::new(std::sync::OnceLock::new());
+    let processor = WithholdingLogs {
+        batch,
+        withheld: config.withheld_fields.clone(),
+        records: Arc::clone(&records),
+    };
+    let provider = SdkLoggerProvider::builder()
+        .with_log_processor(processor)
+        .with_resource(
+            Resource::builder()
+                .with_service_name(config.service_name.clone())
+                .build(),
+        )
+        .build();
+    drop(records.set(provider.clone()));
+    Ok(Some(provider))
+}
+
+#[cfg(feature = "logs")]
+/// The log pipeline's half of [`OtelConfig::withheld_fields`].
+///
+/// The span exporter drops every attribute named in `withheld_fields` from
+/// a span; without this processor the same names would leave the process as
+/// log-record attributes through the bridge, a second egress path the list
+/// did not govern. A record carrying one is rebuilt with every other field
+/// copied and the named attributes left out, and the batch processor
+/// receives the copy; a record carrying none goes through as it is. The body
+/// is never touched: a message is not an attribute and cannot be withheld by
+/// name, which [`OtelConfig::logs`] states as the host's own responsibility.
+///
+/// The provider hands it the batch's resource through `set_resource` before
+/// boxing it, so the batch is owned here and every provider call is
+/// forwarded; the handle filtered records are built through is shared with
+/// the build, which sets it once the provider exists — the SDK offers no
+/// public record constructor, so a filtered copy is made through a logger of
+/// the provider it will be exported from.
+#[derive(Debug)]
+struct WithholdingLogs {
+    /// The batch processor every record, filtered or not, ends in.
+    ///
+    /// Owned, since the provider configures it through this processor
+    /// before boxing the chain; forwarded to on every call.
+    batch: BatchLogProcessor,
+
+    /// The names withheld, matched against each attribute's key exactly as
+    /// the span exporter matches them.
+    ///
+    /// An empty list forwards every record untouched, so a host that
+    /// withholds nothing pays one `is_empty` per record and no rebuild.
+    withheld: Vec<String>,
+
+    /// The provider filtered records are built through, set by the build
+    /// once the provider exists.
+    ///
+    /// Shared with the build, which outlives the processor's construction by
+    /// a moment; empty only in that moment, during which nothing can be
+    /// emitted, and a record arriving with it empty is dropped rather than
+    /// exported unfiltered.
+    records: Arc<std::sync::OnceLock<SdkLoggerProvider>>,
+}
+
+#[cfg(feature = "logs")]
+impl LogProcessor for WithholdingLogs {
+    fn emit(&self, data: &mut SdkLogRecord, instrumentation: &opentelemetry::InstrumentationScope) {
+        let carries_withheld = data
+            .attributes_iter()
+            .any(|(key, _)| self.withheld.iter().any(|name| name == key.as_str()));
+        if !carries_withheld {
+            self.batch.emit(data, instrumentation);
+            return;
+        }
+        let Some(provider) = self.records.get() else {
+            return;
+        };
+        let mut filtered = provider
+            .logger_with_scope(instrumentation.clone())
+            .create_log_record();
+        if let Some(name) = data.event_name() {
+            filtered.set_event_name(name);
+        }
+        if let Some(target) = data.target() {
+            filtered.set_target(target.clone());
+        }
+        if let Some(timestamp) = data.timestamp() {
+            filtered.set_timestamp(timestamp);
+        }
+        if let Some(timestamp) = data.observed_timestamp() {
+            filtered.set_observed_timestamp(timestamp);
+        }
+        if let Some(text) = data.severity_text() {
+            filtered.set_severity_text(text);
+        }
+        if let Some(number) = data.severity_number() {
+            filtered.set_severity_number(number);
+        }
+        if let Some(body) = data.body() {
+            filtered.set_body(body.clone());
+        }
+        if let Some(context) = data.trace_context() {
+            filtered.set_trace_context(context.trace_id, context.span_id, context.trace_flags);
+        }
+        filtered.add_attributes(
+            data.attributes_iter()
+                .filter(|(key, _)| !self.withheld.iter().any(|name| name == key.as_str()))
+                .cloned(),
+        );
+        self.batch.emit(&mut filtered, instrumentation);
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.batch.set_resource(resource);
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.batch.force_flush()
+    }
+
+    fn shutdown_with_timeout(&self, timeout: std::time::Duration) -> OTelSdkResult {
+        self.batch.shutdown_with_timeout(timeout)
+    }
 }
 
 /// Construct the log exporter for the configured transport — the

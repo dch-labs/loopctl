@@ -79,10 +79,18 @@ use uuid::Uuid;
 /// Nothing, on its own. A store attempt whose future was dropped before
 /// the write-lock check left the database untouched; one dropped after it
 /// committed — and from the awaiting side the two look the same. A timed-out
-/// store is therefore *indeterminate*: read the entry back, or let the next
-/// write upsert over whatever landed, before treating the timeout as a
-/// failed write. A timed-out retrieval or consolidation either completed or
-/// changed nothing; a consolidation's outcome is in its commit event.
+/// store is therefore *indeterminate*, and a read-back settles it only
+/// behind a completion boundary: an awaited `retrieve`, `store`, or `len`
+/// through this same store, which takes the connection the worker holds
+/// until it has committed or declined, so the answer arrives after the
+/// write's outcome is fixed. A read through a separately opened store is no
+/// boundary — in WAL mode it does not wait for this store's open
+/// transaction, and can answer "nothing there" while the write is still
+/// about to land — and must never be read as proof that the write failed.
+/// The alternative needs no read: the next write under the same id upserts
+/// over whatever landed. A timed-out retrieval or consolidation either
+/// completed or changed nothing; a consolidation's outcome is in its commit
+/// event.
 ///
 /// # Example
 ///
@@ -1558,5 +1566,58 @@ mod tests {
             1,
             "a caller that dropped after the check finds the write landed — the timeout was indeterminate, not a failure"
         );
+    }
+
+    #[test]
+    fn a_read_back_through_the_same_store_waits_for_the_timed_out_write_to_settle() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (dir, path) = scratch_dir("read-back-boundary");
+        let store = SqliteMemoryStore::open(&path).unwrap();
+        let before = store.conn.lock().unwrap().total_changes();
+        let saboteur = rusqlite::Connection::open(&path).unwrap();
+        saboteur.execute_batch("BEGIN IMMEDIATE").unwrap();
+        runtime.block_on(async {
+            let mut write = std::pin::pin!(store.store(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "the write that times out",
+            )));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(write.as_mut().poll(&mut cx).is_pending());
+            wait_until_the_worker_holds(&store.conn);
+        });
+        // The read-back starts at once, through the same store. Its worker
+        // cannot take the connection the write's worker holds — which it
+        // holds until it has committed or declined, and cannot while the
+        // competing writer holds the database — so the answer cannot arrive
+        // before the write's outcome is fixed.
+        let mut read = std::pin::pin!(store.retrieve("times out", 5));
+        // Polled inside the runtime's context, so the read takes the
+        // blocking pool like any other; outside one it would run inline.
+        let (first, second) = runtime.block_on(async {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let first = read.as_mut().poll(&mut cx).is_pending();
+            std::thread::sleep(Duration::from_millis(50));
+            (first, read.as_mut().poll(&mut cx).is_pending())
+        });
+        assert!(first, "the read-back is held behind the write's worker");
+        assert!(
+            second,
+            "and still is while the competing writer holds the database"
+        );
+        saboteur.execute_batch("ROLLBACK").unwrap();
+        let outcome = runtime.block_on(read);
+        assert_eq!(
+            outcome.unwrap().len(),
+            0,
+            "the answer arrives once the worker declined the abandoned write: nothing was written"
+        );
+        assert_eq!(
+            store.conn.lock().unwrap().total_changes(),
+            before,
+            "and the database agrees"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

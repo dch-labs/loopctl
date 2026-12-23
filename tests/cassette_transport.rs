@@ -2832,3 +2832,48 @@ async fn test_an_unpolled_replay_answer_is_not_spent() {
         "the miss names the spent sequence: {exhausted}"
     );
 }
+
+#[tokio::test]
+async fn test_an_overlapping_send_polled_after_its_sibling_is_dropped_gets_the_restored_answer() {
+    let directory = scratch();
+    let path = directory.path().join("openai").join("one-answer.yaml");
+    let recorder = Recorder::new("openai");
+    let json = [Header::new("content-type", "application/json")];
+    recorder
+        .record(
+            &chat_request("{}"),
+            429,
+            &json,
+            br#"{"error":"rate limited"}"#,
+        )
+        .expect("the only exchange records");
+    recorder.write(&path).expect("the cassette writes");
+    let sequential = ReplayTransport::from_path(&path)
+        .expect("the cassette reads back")
+        .with_policy(ReplayPolicy::Sequential);
+
+    // A send takes its answer when it is polled, not when it is prepared.
+    // With one recorded answer, a second send prepared while the first
+    // exists has nothing left to take; were its miss fixed at construction
+    // it would report exhaustion for good, even after the first was dropped
+    // unpolled and the answer was never taken by anyone.
+    let first = sequential.send(replay_request("{}"));
+    let second = sequential.send(replay_request("{}"));
+    drop(first);
+    let mut answer = second
+        .await
+        .expect("the second send serves once the first is gone");
+    assert_eq!(
+        answer.status, 429,
+        "the lookup happened on the first poll, so the answer the dropped send never took is still there"
+    );
+    read_body(&mut answer).await;
+    let exhausted = expect_miss(
+        sequential.send(replay_request("{}")).await,
+        "the sequence is spent, so the next identical request misses",
+    );
+    assert!(
+        exhausted.to_string().contains("already been served"),
+        "the miss names the spent sequence: {exhausted}"
+    );
+}

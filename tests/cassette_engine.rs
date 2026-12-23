@@ -1764,6 +1764,57 @@ fn test_a_wildcard_recording_first_in_the_file_yields_to_a_matching_absolute_rec
 }
 
 #[test]
+fn test_two_origins_on_one_path_under_different_methods_are_told_apart() {
+    // The recorder saves method, path, and origin. Judged per method-and-path
+    // bucket, two hosts reached on one path by different methods made two
+    // single-origin routes — each "portable", so a request to the host that
+    // never served that method got the other host's recording. The question
+    // is about the path: two origins anywhere on it are two destinations.
+    let recorder = Recorder::new("openai");
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    let get = |host: &str| {
+        TransportRequest::get(
+            format!("https://{host}/v1"),
+            vec![Header::new("authorization", "any")],
+        )
+    };
+    let response = [Header::new("content-type", "application/json")];
+    recorder
+        .record(&get("a.test"), 200, &response, b"get from a")
+        .expect("a text exchange records");
+    recorder
+        .record(
+            &post("https://b.test/v1", &headers, "{}"),
+            200,
+            &response,
+            b"post from b",
+        )
+        .expect("a text exchange records");
+    let index = ReplayIndex::new(recorder.finish());
+    let found = index
+        .find(&get("a.test"))
+        .expect("GET /v1 was recorded against a.test");
+    assert_eq!(found.then.body.as_deref(), Some("get from a"));
+    assert_eq!(
+        index.find(&get("b.test")),
+        Err(Miss::NoRoute),
+        "GET /v1 was never recorded against b.test: a.test's recording is another destination's answer"
+    );
+    let found = index
+        .find(&post("https://b.test/v1", &headers, "{}"))
+        .expect("POST /v1 was recorded against b.test");
+    assert_eq!(found.then.body.as_deref(), Some("post from b"));
+    assert_eq!(
+        index.find(&post("https://a.test/v1", &headers, "{}")),
+        Err(Miss::NoRoute),
+        "POST /v1 was never recorded against a.test"
+    );
+}
+
+#[test]
 fn test_a_legacy_key_keeps_the_raw_spelling_of_a_url_that_needs_cleaning() {
     // The path reader reads a URL as a parser does — a tab in the scheme, a
     // space at either end, removed — so `ht\ttps://host-a.example/v1` routes

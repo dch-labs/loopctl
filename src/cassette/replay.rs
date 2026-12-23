@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use crate::error::recover_guard;
 use crate::transport::{Header, Method, TransportRequest, TransportResponse};
@@ -186,8 +186,10 @@ pub enum ReplayPolicy {
     /// served, the next request misses with [`Miss::SequenceExhausted`].
     ///
     /// Identical requests that arrive together each take their own match,
-    /// and an answer is spent only once its send is polled — one dropped
-    /// before that gives the answer back.
+    /// and an answer is taken when its send is first polled: one dropped
+    /// before that takes none, and one issued while a sibling held the
+    /// last answer finds that answer again once the sibling is dropped
+    /// unpolled.
     Sequential,
 }
 
@@ -363,6 +365,15 @@ pub struct ReplayIndex {
     /// decides a replay.
     routes: BTreeMap<Route, Vec<usize>>,
 
+    /// The origins recorded on each path, across every method.
+    ///
+    /// The index the origin filter reads: two hosts recorded on one path
+    /// are two destinations even when each was reached with a different
+    /// method, so every bucket on that path — a wildcard's included — asks
+    /// a recording's origin to equal the request's. A path recorded against
+    /// one host only, or none, asks nothing.
+    path_origins: BTreeMap<String, BTreeSet<String>>,
+
     /// Each interaction's legacy key, for a recording spelled as an
     /// absolute URL.
     ///
@@ -387,10 +398,10 @@ pub struct ReplayIndex {
     /// the next match. Looking a position up and recording it happen under
     /// one hold of the mutex, so identical requests that arrive together
     /// each take a different match — or miss — and never one match twice.
-    /// Shared with the replay transport, whose unpolled sends give the
-    /// positions they took back ([`Unspent`]). Empty and never read in the
-    /// default first-match mode.
-    served: Arc<Mutex<HashSet<usize>>>,
+    /// The replay transport looks a request up on the send's first poll,
+    /// never before, so a send nobody polls takes no position at all.
+    /// Empty and never read in the default first-match mode.
+    served: Mutex<HashSet<usize>>,
 }
 
 impl ReplayIndex {
@@ -414,12 +425,20 @@ impl ReplayIndex {
     #[must_use]
     pub fn new(file: CassetteFile) -> Self {
         let mut routes: BTreeMap<Route, Vec<usize>> = BTreeMap::new();
+        let mut path_origins: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut legacy_keys = Vec::with_capacity(file.interactions.len());
         for (position, interaction) in file.interactions.iter().enumerate() {
             let recorded = interaction.when.path.as_deref().unwrap_or_default();
+            let routed_path = route_key(recorded);
+            if let Some(origin) = interaction.when.origin.as_deref() {
+                path_origins
+                    .entry(routed_path.to_string())
+                    .or_default()
+                    .insert(origin.to_string());
+            }
             let route = Route::of(
                 interaction.when.method.as_deref().unwrap_or_default(),
-                &route_key(recorded),
+                &routed_path,
             );
             routes.entry(route).or_default().push(position);
             legacy_keys.push(interaction.when.path.as_deref().and_then(legacy_key_of));
@@ -428,9 +447,10 @@ impl ReplayIndex {
             provider: file.provider,
             interactions: file.interactions,
             routes,
+            path_origins,
             legacy_keys,
             policy: ReplayPolicy::FirstMatch,
-            served: Arc::new(Mutex::new(HashSet::new())),
+            served: Mutex::new(HashSet::new()),
         }
     }
 
@@ -489,14 +509,15 @@ impl ReplayIndex {
     /// wildcard recording serves when it cannot — a legacy recording whose
     /// query or body fails suppresses nothing.
     ///
-    /// A route bucket that holds recordings of more than one origin — a
-    /// capture that spoke to two hosts on one path — requires a recording's
-    /// origin to equal the request's, so each host is served its own
-    /// response; a recording that kept no origin stays eligible. The bucket
-    /// is judged alone: a single-host route beside a wildcard recorded
-    /// against another host stays portable, since the two never shared a
-    /// route to be told apart on. A bucket with one origin, or none, asks
-    /// nothing.
+    /// A path that holds recordings of more than one origin — a capture
+    /// that spoke to two hosts on one path, whatever the method each was
+    /// reached with — requires a recording's origin to equal the request's,
+    /// so each host is served its own response; a recording that kept no
+    /// origin stays eligible. The path is judged, not the method-and-path
+    /// bucket: two hosts recorded on one path under different methods are
+    /// two destinations, and a request to one is not answered from the
+    /// other's recording. A path recorded against one host only stays
+    /// portable, whatever another path or a wildcard recorded.
     ///
     /// Deduplicated, since the lookups can hand back one position twice. The
     /// wildcard lookups run once, on the live path; the legacy lookups add the
@@ -518,6 +539,7 @@ impl ReplayIndex {
             origin: request_origin,
         } = *request;
         let mut routed: Vec<(usize, bool)> = Vec::new();
+        let origin_bound = self.holds_several_origins(path);
         for bucket in [
             self.routes.get(&Route::of(method, path)),
             self.routes.get(&Route::of("", path)),
@@ -527,10 +549,10 @@ impl ReplayIndex {
         .into_iter()
         .flatten()
         {
-            let origin_bound = self.holds_several_origins(bucket);
             routed.extend(bucket.iter().map(|position| (*position, origin_bound)));
         }
         if legacy_path != path {
+            let origin_bound = self.holds_several_origins(legacy_path);
             for bucket in [
                 self.routes.get(&Route::of(method, legacy_path)),
                 self.routes.get(&Route::of("", legacy_path)),
@@ -538,7 +560,6 @@ impl ReplayIndex {
             .into_iter()
             .flatten()
             {
-                let origin_bound = self.holds_several_origins(bucket);
                 routed.extend(
                     bucket
                         .iter()
@@ -597,19 +618,18 @@ impl ReplayIndex {
         ranked.into_iter().map(|(_, position)| position).collect()
     }
 
-    /// Whether a route bucket holds recordings of more than one origin.
+    /// Whether `path` holds recordings of more than one origin.
     ///
-    /// Asked of each bucket alone, before the four lookups are combined. A
-    /// route that recorded one host stays portable whatever another route
-    /// beside it recorded, since origins are only told apart where more than
-    /// one was recorded on the same route.
-    fn holds_several_origins(&self, bucket: &[usize]) -> bool {
-        let origins: BTreeSet<&str> = bucket
-            .iter()
-            .filter_map(|position| self.interactions.get(*position))
-            .filter_map(|interaction| interaction.when.origin.as_deref())
-            .collect();
-        origins.len() > 1
+    /// Read off the per-path index built with the routes, across every
+    /// method the path was recorded with: origins are told apart where more
+    /// than one was recorded on the requested path, so two hosts reached on
+    /// one path by different methods are two destinations, while a path
+    /// recorded against one host only stays portable whatever another path
+    /// recorded.
+    fn holds_several_origins(&self, path: &str) -> bool {
+        self.path_origins
+            .get(path)
+            .is_some_and(|origins| origins.len() > 1)
     }
 
     /// The interaction `request` replays against.
@@ -637,24 +657,23 @@ impl ReplayIndex {
     /// [`ReplayPolicy::Sequential`] when every matching interaction has
     /// already been served.
     pub fn find(&self, request: &TransportRequest) -> Result<&Interaction, Miss> {
-        self.find_spending(request)
-            .map(|(interaction, _)| interaction)
+        self.find_under(request, self.policy)
     }
 
-    /// The answer for `request`, and the sequence position it took.
+    /// [`find`](Self::find) under `policy` rather than the index's own.
     ///
-    /// [`find`](Self::find) without the position: under
-    /// [`ReplayPolicy::Sequential`] a match marks its position served under
-    /// the same hold that found it, and the replay transport wraps that
-    /// position in an [`Unspent`] so a send nobody polls gives it back.
+    /// For the replay transport, whose policy lives on the transport and
+    /// whose lookup happens on a send's first poll; the answer and the
+    /// errors are the same.
     ///
     /// # Errors
     ///
     /// As [`find`](Self::find).
-    pub(crate) fn find_spending(
+    pub(crate) fn find_under(
         &self,
         request: &TransportRequest,
-    ) -> Result<(&Interaction, Option<usize>), Miss> {
+        policy: ReplayPolicy,
+    ) -> Result<&Interaction, Miss> {
         let method = method_name(request.method);
         let path = path_of(&request.url);
         let query = query_pairs(&request.url);
@@ -695,18 +714,18 @@ impl ReplayIndex {
             let matching_header = first_header_mismatch(&interaction.when, request);
             let matches =
                 matching_header.is_none() && recorded_body_matches(interaction, &request.body);
-            if matches && self.policy == ReplayPolicy::Sequential {
+            if matches && policy == ReplayPolicy::Sequential {
                 let mut served = recover_guard(self.served.lock());
                 if served.contains(position) {
                     served_matches = served_matches.saturating_add(1);
                     continue;
                 }
                 served.insert(*position);
-                return Ok((interaction, Some(*position)));
+                return Ok(interaction);
             }
             match matching_header {
                 Some(name) => header_missed = header_missed.or(Some(name)),
-                None if matches => return Ok((interaction, None)),
+                None if matches => return Ok(interaction),
                 None => body_blocked = body_blocked.saturating_add(1),
             }
         }
@@ -751,60 +770,6 @@ impl ReplayIndex {
             .as_deref()
             .map_or_else(Vec::new, |text| text.as_bytes().to_vec());
         TransportResponse::from_bytes(interaction.then.status.unwrap_or(200), headers, body)
-    }
-
-    /// A guard that gives `position` back unless the send that took it is
-    /// polled.
-    ///
-    /// The replay transport asks for one right after
-    /// [`find_spending`](Self::find_spending) hands back a position, and
-    /// keeps it inside the response future it returns.
-    pub(crate) fn unspent(&self, position: usize) -> Unspent {
-        Unspent {
-            served: Arc::clone(&self.served),
-            position: Some(position),
-        }
-    }
-}
-
-/// A sequence position a replay send took and may yet give back.
-///
-/// The replay transport creates one for every position a
-/// [`Sequential`](ReplayPolicy::Sequential) match marks served, and
-/// disarms it on the send's first poll: from then on the answer counts as
-/// served, whatever the caller does with it. A send dropped before that
-/// poll never showed the answer to anyone, so dropping the guard puts the
-/// position back — the replay side of the recording transport's rule that
-/// a never-polled send releases its slot.
-pub(crate) struct Unspent {
-    /// The served set the position came out of, shared with the index.
-    ///
-    /// A handle rather than a borrow, since the guard outlives the `send`
-    /// that made it and may drop on another thread.
-    served: Arc<Mutex<HashSet<usize>>>,
-
-    /// The position to give back on drop, `None` once disarmed.
-    ///
-    /// Cleared by [`spent`](Self::spent) on the send's first poll; while it
-    /// is set, the answer has not been shown to anyone.
-    position: Option<usize>,
-}
-
-impl Unspent {
-    /// Keep the position spent: the send is being polled.
-    ///
-    /// Consumes the guard, so the poll cannot be followed by a drop that
-    /// returns what was just served.
-    pub(crate) fn spent(mut self) {
-        self.position = None;
-    }
-}
-
-impl Drop for Unspent {
-    fn drop(&mut self) {
-        if let Some(position) = self.position.take() {
-            recover_guard(self.served.lock()).remove(&position);
-        }
     }
 }
 

@@ -53,14 +53,11 @@ use uuid::Uuid;
 ///
 /// # Runtime
 ///
-/// `store`, `retrieve`, and `consolidate` run their database work on
-/// tokio's blocking pool, so the futures they hand back must be polled
-/// inside a tokio runtime, as the example does; outside one the first
-/// poll panics, since the pool has no thread to hand the work to. `len`
-/// is synchronous and takes the connection directly, like the
-/// constructors. Outside a tokio runtime the work runs on the polling
-/// thread instead, as it did before the offload, so a host on its own
-/// executor keeps the backend.
+/// `store`, `retrieve`, and `consolidate` run their database work off the
+/// polling thread: inside a tokio runtime on its blocking pool, outside
+/// one on the polling thread itself, as they always did — a host on its
+/// own executor keeps the backend. `len` is synchronous and takes the
+/// connection directly, like the constructors.
 ///
 /// A write never commits once its caller has abandoned its future. The
 /// abandonment is a flag the awaiting side sets on drop; the worker reads
@@ -893,9 +890,15 @@ impl LoopMemory for SqliteMemoryStore {
     /// it, so a stamp can never be lost to a retrieve racing this pass —
     /// it is either folded here or survives as a row for the next pass.
     /// A pass whose caller abandoned it while it waited for that lock
-    /// rewrites nothing. The transaction runs off the polling thread
-    /// (`run_blocking`), so the executor stays free while it holds the
-    /// connection.
+    /// rewrites nothing. One whose caller drops its future *after* the
+    /// lock was taken still commits — its prunes and merges are durable —
+    /// and its statistics reach that caller no more; no call retrieves
+    /// them afterwards, so a host that needs them keeps the future until
+    /// it answers. The outcome stays observable either way: the pass logs
+    /// its statistics under target `loopctl_sqlite` when it commits,
+    /// through the caller's dispatcher. The transaction runs off the
+    /// polling thread (`run_blocking`), so the executor stays free while
+    /// it holds the connection.
     fn consolidate(
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<ConsolidationStats, LoopError>> + Send + '_>> {
@@ -926,6 +929,14 @@ impl LoopMemory for SqliteMemoryStore {
                     Self::insert_entry(&tx, entry)?;
                 }
                 tx.commit().map_err(SqliteMemoryError::from)?;
+                tracing::debug!(
+                    target: "loopctl_sqlite",
+                    entries_before = stats.entries_before,
+                    entries_after = stats.entries_after,
+                    pruned = stats.pruned,
+                    merged = stats.merged,
+                    "consolidation pass committed"
+                );
                 Ok(stats)
             })
             .await
@@ -1184,6 +1195,76 @@ mod tests {
         }
     }
 
+    /// Wait, bounded, until a store's worker holds its connection.
+    ///
+    /// The worker takes the connection before either abandonment check, so
+    /// a test that means to trip the second one — the write-lock-time
+    /// check — waits for this and only then drops the future and releases
+    /// the competing writer: with the flag still unset, a worker holding
+    /// the connection has passed the first check by construction, and no
+    /// scheduling delay can hand the test the first fence instead.
+    fn wait_until_the_worker_holds(conn: &std::sync::Mutex<rusqlite::Connection>) {
+        let deadline = std::time::Instant::now()
+            .checked_add(Duration::from_secs(3))
+            .expect("three seconds fit on the clock");
+        while let Ok(_free) = conn.try_lock() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the worker never took the connection"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A layer that keeps every field of every event, as `(name, value)`.
+    #[derive(Clone, Default)]
+    struct Fields(std::sync::Arc<std::sync::Mutex<Vec<FieldList>>>);
+
+    /// What [`Fields`] keeps for one event: every field, rendered.
+    type FieldList = Vec<(String, String)>;
+
+    impl<S> tracing_subscriber::Layer<S> for Fields
+    where
+        S: tracing::Subscriber,
+    {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Keep(FieldList);
+            impl tracing::field::Visit for Keep {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    self.0.push((field.name().to_string(), value.to_string()));
+                }
+
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0
+                        .push((field.name().to_string(), format!("{value:?}")));
+                }
+
+                fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                    self.0.push((field.name().to_string(), value.to_string()));
+                }
+
+                fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+                    self.0.push((field.name().to_string(), value.to_string()));
+                }
+
+                fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+                    self.0.push((field.name().to_string(), value.to_string()));
+                }
+            }
+            let mut keep = Keep(Vec::new());
+            event.record(&mut keep);
+            self.0.lock().unwrap().push(keep.0);
+        }
+    }
+
     /// A fresh directory and the database path inside it.
     fn scratch_dir(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
         let dir =
@@ -1284,10 +1365,12 @@ mod tests {
                 write.as_mut().poll(&mut cx).is_pending(),
                 "the first poll hands the write off and answers at once"
             );
-            // The worker has passed the connection check by now and is
-            // waiting for the write lock the saboteur holds; its caller
-            // then gives up on it, and the lock is released.
-            std::thread::sleep(Duration::from_millis(50));
+            // The worker holds the connection — so it has passed the
+            // connection-time check, since the flag is not set yet — and
+            // is waiting for the write lock the saboteur holds. Its caller
+            // then gives up on it, and the lock is released: only the
+            // write-lock-time check stands between the flag and the commit.
+            wait_until_the_worker_holds(&store.conn);
         });
         saboteur.execute_batch("ROLLBACK").unwrap();
         drop(store.conn.lock().unwrap());
@@ -1329,10 +1412,11 @@ mod tests {
             let mut read = std::pin::pin!(store.retrieve("reaches", 5));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(read.as_mut().poll(&mut cx).is_pending());
-            // The worker has read the entries by now and is waiting for
-            // the write lock to stamp them; its caller then gives up on
-            // it, and the lock is released.
-            std::thread::sleep(Duration::from_millis(50));
+            // As below: the worker holds the connection with the flag
+            // still unset, so it has passed the connection-time check, and
+            // waits for the write lock to stamp; only the write-lock-time
+            // check can still see the flag its caller is about to set.
+            wait_until_the_worker_holds(&store.conn);
         });
         saboteur.execute_batch("ROLLBACK").unwrap();
         drop(store.conn.lock().unwrap());
@@ -1382,6 +1466,52 @@ mod tests {
             Some("the_callers_span"),
             "filed under the span the caller was in on the polling thread"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_consolidation_pass_reports_its_statistics_when_it_commits() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (dir, path) = scratch_dir("consolidation-outcome");
+        let store = SqliteMemoryStore::open(&path).unwrap();
+        for text in [
+            "the first entry a consolidation pass will see",
+            "the second entry a consolidation pass will see",
+        ] {
+            runtime
+                .block_on(store.store(MemoryEntry::new(MemoryCategory::Fact, text)))
+                .unwrap();
+        }
+        let seen = Fields::default();
+        let stats = {
+            let _scoped = tracing::subscriber::set_default(
+                tracing_subscriber::Registry::default().with(seen.clone()),
+            );
+            runtime.block_on(store.consolidate()).unwrap()
+        };
+        let events = seen.0.lock().unwrap();
+        let committed = events
+            .iter()
+            .find(|fields| {
+                fields.contains(&(
+                    "message".to_string(),
+                    "consolidation pass committed".to_string(),
+                ))
+            })
+            .unwrap_or_else(|| panic!("no commit event reached the subscriber: {events:?}"));
+        for (name, value) in [
+            ("entries_before", stats.entries_before),
+            ("entries_after", stats.entries_after),
+            ("pruned", stats.pruned),
+            ("merged", stats.merged),
+        ] {
+            assert!(
+                committed.contains(&(name.to_string(), value.to_string())),
+                "{name} rides the commit event: {committed:?}"
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

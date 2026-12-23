@@ -52,8 +52,16 @@ pub struct ReplayTransport {
     ///
     /// Built once from the file; a request never touches the disk again.
     /// A hit is served from the indexed interaction, a miss from the index's
-    /// own naming of what the request lacked.
-    index: ReplayIndex,
+    /// own naming of what the request lacked. Shared with the response
+    /// futures, which do the lookup on their first poll.
+    index: Arc<ReplayIndex>,
+
+    /// How repeated matching requests pick among interactions.
+    ///
+    /// [`FirstMatch`](super::replay::ReplayPolicy::FirstMatch) unless set by
+    /// [`with_policy`](Self::with_policy); read at each lookup, since the
+    /// index is shared and the policy is the transport's.
+    policy: ReplayPolicy,
 
     /// The `provider/scenario` a miss reports.
     ///
@@ -90,7 +98,8 @@ impl ReplayTransport {
     #[must_use]
     pub fn from_file(file: CassetteFile, cassette_name: impl Into<String>) -> Self {
         Self {
-            index: ReplayIndex::new(file),
+            index: Arc::new(ReplayIndex::new(file)),
+            policy: ReplayPolicy::FirstMatch,
             cassette_name: cassette_name.into(),
         }
     }
@@ -116,7 +125,7 @@ impl ReplayTransport {
     /// recorded retry sequence replays as it happened.
     #[must_use]
     pub fn with_policy(mut self, policy: ReplayPolicy) -> Self {
-        self.index = self.index.with_policy(policy);
+        self.policy = policy;
         self
     }
 }
@@ -126,26 +135,17 @@ impl HttpTransport for ReplayTransport {
         &self,
         request: TransportRequest,
     ) -> BoxSendFuture<Result<TransportResponse, ApiError>> {
-        let result = match self.index.find_spending(&request) {
-            Ok((interaction, spent)) => {
-                let unspent = spent.map(|position| self.index.unspent(position));
-                Ok((ReplayIndex::serve(interaction), unspent))
-            }
-            Err(miss) => Err(ApiError::config(miss_message(
-                &request,
-                &self.cassette_name,
-                &miss,
-            ))),
-        };
+        let index = Arc::clone(&self.index);
+        let policy = self.policy;
+        let cassette_name = self.cassette_name.clone();
         Box::pin(async move {
-            match result {
-                Ok((response, unspent)) => {
-                    if let Some(unspent) = unspent {
-                        unspent.spent();
-                    }
-                    Ok(response)
-                }
-                Err(error) => Err(error),
+            match index.find_under(&request, policy) {
+                Ok(interaction) => Ok(ReplayIndex::serve(interaction)),
+                Err(miss) => Err(ApiError::config(miss_message(
+                    &request,
+                    &cassette_name,
+                    &miss,
+                ))),
             }
         })
     }

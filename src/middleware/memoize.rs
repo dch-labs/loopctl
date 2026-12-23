@@ -318,6 +318,19 @@ impl Default for CacheState {
 /// `ttl_turns` with [`with_max_entries`](Self::with_max_entries) when
 /// the cached results are large.
 ///
+/// # One turn counter
+///
+/// The cache reads the turn every dispatch reports, and takes a lower turn
+/// than the last one for a fresh run's restart: such an entry is expired
+/// on lookup and goes first at the cap. That reading is right for one
+/// middleware serving one loop, whose runs number their turns in one
+/// series. A middleware shared between sessions that number their turns
+/// independently reads the other session's lower counter as a reset: the
+/// first session's entries are re-run rather than served, and at the cap
+/// they are evicted early — never a stale result, only extra tool calls.
+/// Give each such session its own middleware; share one only where the
+/// turn numbering is shared.
+///
 /// # Registration
 ///
 /// See the [module docs](self) for the registration pattern.
@@ -2124,5 +2137,35 @@ mod tests {
             "b.rs is still cached: the slow a.rs went to the cap, not the newer entries"
         );
         assert!(again.output.to_string().contains("[cached]"));
+    }
+
+    #[tokio::test]
+    async fn a_memoizer_shared_between_two_turn_numberings_re_runs_rather_than_serves_across_them()
+    {
+        // Session A numbers its turns 0..; session B, sharing the pipeline,
+        // restarts at 0. Every dispatch reports its turn, so B's turn 0 reads
+        // as a reset even when it is a hit — the restriction the doc names.
+        // Nothing stale is served; the cost is A's entries going first at
+        // the cap.
+        let mw = make_middleware(Arc::new(PathFromInput), 10).with_max_entries(2);
+        let (pipeline, calls) = pipeline(mw, ToolContent::from_string("file contents"), false);
+        for (path, turn) in [("x.rs", 0), ("y.rs", 5)] {
+            let mut ctx = ctx_for("Read", serde_json::json!({"path": path}), turn);
+            pipeline.dispatch(&mut ctx).await;
+        }
+        let mut ctx = ctx_for("Read", serde_json::json!({"path": "x.rs"}), 0);
+        let from_b = pipeline.dispatch(&mut ctx).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(from_b.output.to_string().contains("[cached]"));
+        let mut ctx = ctx_for("Read", serde_json::json!({"path": "z.rs"}), 5);
+        pipeline.dispatch(&mut ctx).await;
+        let mut ctx = ctx_for("Read", serde_json::json!({"path": "y.rs"}), 5);
+        let y_again = pipeline.dispatch(&mut ctx).await;
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "B's lower turn stepped the reset epoch, so A's x.rs and y.rs went before z.rs at the cap"
+        );
+        assert!(!y_again.output.to_string().contains("[cached]"));
     }
 }

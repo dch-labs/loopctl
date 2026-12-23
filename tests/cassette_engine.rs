@@ -1815,6 +1815,55 @@ fn test_two_origins_on_one_path_under_different_methods_are_told_apart() {
 }
 
 #[test]
+fn test_two_wildcard_origins_are_told_apart_whatever_the_request_path() {
+    // Wildcard recordings are keyed under the empty path, so the origin
+    // question for them is asked there: two hosts recorded with no path are
+    // two destinations on every path, and a request to one is never answered
+    // from the other's recording because the requested path itself recorded
+    // no origins.
+    let fixture = "- when:\n    method: POST\n    origin: https://host-a.example\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: from a\n- when:\n    method: POST\n    origin: https://host-b.example\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: from b\n";
+    let index = ReplayIndex::new(CassetteFile::parse(fixture, "openai").expect("the text parses"));
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    for (host, body) in [("host-a.example", "from a"), ("host-b.example", "from b")] {
+        let found = index
+            .find(&post(&format!("https://{host}/v1"), &headers, "{}"))
+            .unwrap_or_else(|miss| panic!("{host} is a route: {miss:?}"));
+        assert_eq!(
+            found.then.body.as_deref(),
+            Some(body),
+            "the wildcard recorded against {host} answers its own host"
+        );
+    }
+}
+
+#[test]
+fn test_a_wildcard_from_a_third_host_does_not_answer_a_path_with_two_origins() {
+    // A wildcard has no path of its own, but it does not slip past a path's
+    // origin check by having none: on a path that recorded two hosts, a
+    // wildcard from a third host is another destination's answer, even when
+    // it comes first in the file.
+    let fixture = "- when:\n    method: POST\n    origin: https://host-c.example\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: wildcard from c\n- when:\n    method: POST\n    path: /v1\n    origin: https://host-a.example\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: from a\n- when:\n    method: POST\n    path: /v1\n    origin: https://host-b.example\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: from b\n";
+    let index = ReplayIndex::new(CassetteFile::parse(fixture, "openai").expect("the text parses"));
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    for (host, body) in [("host-a.example", "from a"), ("host-b.example", "from b")] {
+        let found = index
+            .find(&post(&format!("https://{host}/v1"), &headers, "{}"))
+            .unwrap_or_else(|miss| panic!("{host} is a route: {miss:?}"));
+        assert_eq!(
+            found.then.body.as_deref(),
+            Some(body),
+            "{host}'s own recording answers on the path it recorded, not the third host's wildcard"
+        );
+    }
+}
+
+#[test]
 fn test_a_legacy_key_keeps_the_raw_spelling_of_a_url_that_needs_cleaning() {
     // The path reader reads a URL as a parser does — a tab in the scheme, a
     // space at either end, removed — so `ht\ttps://host-a.example/v1` routes

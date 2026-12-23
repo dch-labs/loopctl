@@ -74,6 +74,16 @@ use uuid::Uuid;
 /// subscriber on the polling thread still receives what an operation
 /// logs, filed under the span the caller was in.
 ///
+/// # What a timeout tells the caller
+///
+/// Nothing, on its own. A store attempt whose future was dropped before
+/// the write-lock check left the database untouched; one dropped after it
+/// committed — and from the awaiting side the two look the same. A timed-out
+/// store is therefore *indeterminate*: read the entry back, or let the next
+/// write upsert over whatever landed, before treating the timeout as a
+/// failed write. A timed-out retrieval or consolidation either completed or
+/// changed nothing; a consolidation's outcome is in its commit event.
+///
 /// # Example
 ///
 /// ```rust
@@ -1513,5 +1523,40 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_write_past_the_write_lock_check_commits_whatever_its_caller_does_afterwards() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let store = SqliteMemoryStore::in_memory().unwrap();
+        let entry = MemoryEntry::new(
+            MemoryCategory::Fact,
+            "a write its caller lets go of after the check",
+        );
+        let stored = runtime.block_on(SqliteMemoryStore::run_blocking(
+            std::sync::Arc::clone(&store.conn),
+            move |conn, abandoned| {
+                let Some(tx) = SqliteMemoryStore::write_lock_or_abandoned(conn, abandoned)? else {
+                    return Err(SqliteMemoryError::Worker("unreachable".into()));
+                };
+                // The caller lets go exactly here: the check has passed
+                // and the write lock is this transaction's. What it does
+                // from now on cannot reach the write.
+                abandoned.store(true, std::sync::atomic::Ordering::Release);
+                SqliteMemoryStore::insert_entry(&tx, &entry)?;
+                tx.commit().map_err(SqliteMemoryError::from)
+            },
+        ));
+        assert!(
+            stored.is_ok(),
+            "the write past the check completes: {stored:?}"
+        );
+        assert_eq!(
+            store.len(),
+            1,
+            "a caller that dropped after the check finds the write landed — the timeout was indeterminate, not a failure"
+        );
     }
 }

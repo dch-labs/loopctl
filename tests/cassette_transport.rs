@@ -1304,7 +1304,8 @@ async fn test_from_env_is_off_by_default_and_replay_without_inner() {
     // The switch is read from the process's environment, and setting it here
     // would be a write this process's other tests may be reading across. So
     // each value is configured on a child process — unset, empty, `replay`,
-    // and `record` — and the child runs this same test for its one case.
+    // `record`, and `record` with a cap handed to the automatic recorder —
+    // and the child runs this same test for its one case.
     const CASE: &str = "LOOPCTL_TEST_FROM_ENV_CASE";
     if let Some(case) = std::env::var_os(CASE) {
         from_env_case(&case.to_string_lossy()).await;
@@ -1316,6 +1317,7 @@ async fn test_from_env_is_off_by_default_and_replay_without_inner() {
         ("empty", Some("")),
         ("replay", Some("replay")),
         ("record", Some("record")),
+        ("record-capped", Some("record")),
     ] {
         let mut child = std::process::Command::new(
             std::env::current_exe().expect("the test binary has a path"),
@@ -1341,7 +1343,7 @@ async fn test_from_env_is_off_by_default_and_replay_without_inner() {
 /// assertions here are the whole of the switch's contract, one case per
 /// process.
 async fn from_env_case(case: &str) {
-    use loopctl::cassette::{Cassette, CassetteError};
+    use loopctl::cassette::{Cassette, CassetteError, CassetteOptions};
 
     let directory = scratch();
     let path = directory.path().join("openai").join("switch.yaml");
@@ -1395,6 +1397,36 @@ async fn from_env_case(case: &str) {
             .expect("record wraps the inner transport")
             .expect("and yields one");
             assert_eq!(transport.name(), "cassette-record");
+        }
+        "record-capped" => {
+            // The switch hands back an Arc<dyn HttpTransport>, so the cap
+            // has to come in through the switch: with a zero cap, a response
+            // of any size passes it, the capture is refused, nothing is
+            // published — and the live response still arrives whole.
+            let live = directory.path().join("openai").join("capped.yaml");
+            let chunks = sse_chunks();
+            let total: usize = chunks.iter().map(Vec::len).sum();
+            let mut options = CassetteOptions::default();
+            options.max_response_bytes = Some(0);
+            let transport = Cassette::from_env_with(&live, Some(sse_carrier(chunks)), options)
+                .expect("record wraps the inner transport")
+                .expect("and yields one");
+            let mut response = transport
+                .send(chat_request("{}"))
+                .await
+                .expect("the inner carrier answers");
+            let received = read_body(&mut response).await;
+            assert_eq!(
+                received.len(),
+                total,
+                "the cap never touches the live response"
+            );
+            drop(response);
+            drop(transport);
+            assert!(
+                !live.exists(),
+                "the response passed the cap, so the automatic recorder published nothing"
+            );
         }
         other => panic!("no such case: {other}"),
     }

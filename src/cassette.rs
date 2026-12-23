@@ -73,7 +73,7 @@ pub use replay::{Miss, ReplayIndex, ReplayPolicy};
 #[cfg(feature = "cassette")]
 pub use scrub::{CASSETTE_KEY, scan_for_secrets};
 #[cfg(feature = "cassette")]
-pub use transport::{Cassette, RecordingTransport, ReplayTransport};
+pub use transport::{Cassette, CassetteOptions, RecordingTransport, ReplayTransport};
 
 use std::fmt;
 

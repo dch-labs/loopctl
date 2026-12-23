@@ -163,6 +163,20 @@ impl HttpTransport for ReplayTransport {
 /// a path with [`to_file`](Self::to_file), for one that wants the cassette
 /// written for it.
 ///
+/// # What a session retains
+///
+/// The tee copies every response chunk as the caller polls it, and the
+/// [`Recorder`] keeps every completed exchange in memory until the
+/// drop-time write, so a long session or a large response costs host
+/// memory before publication and secret scanning — a streaming consumer
+/// that would otherwise discard chunks as it reads them cannot, here.
+/// [`with_max_response_bytes`](Self::with_max_response_bytes) bounds one
+/// response and refuses a capture that passed it, the live response
+/// untouched; nothing bounds the session as a whole, so a long or
+/// large-response session sets a cap, records in shorter sessions, or
+/// both. [`Cassette::from_env_with`] passes that cap to the recorder the
+/// environment switch builds.
+///
 /// With `to_file`, the cassette is written when the transport *and* every
 /// body it handed out have been dropped, so a stream that outlives the client
 /// that opened it is still in the file.
@@ -268,6 +282,9 @@ impl RecordingTransport {
     /// successor recording to the same path can be overwritten by that late
     /// write: settle the old session first — let its sends resolve and its
     /// bodies drop — or give each session a path of its own.
+    ///
+    /// The session holds every completed exchange in memory until that
+    /// write; the type's doc says what that costs and how a cap bounds it.
     #[must_use]
     pub fn to_file(inner: Arc<dyn HttpTransport>, path: impl AsRef<Path>) -> Self {
         let path = path.as_ref();
@@ -933,15 +950,60 @@ impl Cassette {
         path: impl AsRef<Path>,
         inner: Option<Arc<dyn HttpTransport>>,
     ) -> Result<Option<Arc<dyn HttpTransport>>, CassetteError> {
+        Self::from_env_with(path, inner, CassetteOptions::default())
+    }
+
+    /// [`from_env`](Self::from_env) with the recorder told `options`.
+    ///
+    /// The switch hands back an `Arc<dyn HttpTransport>`, so the recorder it
+    /// builds cannot be configured after the fact; the cap comes in here.
+    /// `record` builds it with
+    /// [`with_max_response_bytes`](RecordingTransport::with_max_response_bytes)
+    /// when `options.max_response_bytes` is set; `replay` and `off` ignore
+    /// `options`.
+    ///
+    /// # Errors
+    ///
+    /// As [`from_env`](Self::from_env).
+    pub fn from_env_with(
+        path: impl AsRef<Path>,
+        inner: Option<Arc<dyn HttpTransport>>,
+        options: CassetteOptions,
+    ) -> Result<Option<Arc<dyn HttpTransport>>, CassetteError> {
         match selected(std::env::var_os(MODE_ENV).as_deref()) {
             Selected::Off => Ok(None),
             Selected::Record => {
                 let inner = inner.ok_or(CassetteError::RecordingWithoutTransport)?;
-                Ok(Some(Arc::new(RecordingTransport::to_file(inner, path))))
+                let recording = RecordingTransport::to_file(inner, path);
+                let recording = match options.max_response_bytes {
+                    Some(cap) => recording.with_max_response_bytes(cap),
+                    None => recording,
+                };
+                Ok(Some(Arc::new(recording)))
             }
             Selected::Replay => Ok(Some(Arc::new(ReplayTransport::from_path(path)?))),
         }
     }
+}
+
+/// What the recorder [`Cassette::from_env_with`] builds may be told.
+///
+/// Read only in `record` mode; `replay` and `off` have nothing to configure
+/// here. Start from `Default` and set the fields — the struct is
+/// `#[non_exhaustive]`, so later options arrive as fields rather than as new
+/// constructors.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CassetteOptions {
+    /// Most response bytes one exchange may buffer for its recording.
+    ///
+    /// `None` — the default — records responses whole. Past the cap the
+    /// exchange is refused like a binary body, the capture incomplete, so a
+    /// cassette is never published with a truncated body standing in for
+    /// the whole, while the live response reaches the caller untouched.
+    /// The cap of [`RecordingTransport::with_max_response_bytes`]: it bounds
+    /// one response, in bytes, never the session.
+    pub max_response_bytes: Option<usize>,
 }
 
 /// What a `LOOPCTL_CASSETTE` value asks for.

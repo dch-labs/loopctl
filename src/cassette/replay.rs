@@ -516,8 +516,12 @@ impl ReplayIndex {
     /// origin stays eligible. The path is judged, not the method-and-path
     /// bucket: two hosts recorded on one path under different methods are
     /// two destinations, and a request to one is not answered from the
-    /// other's recording. A path recorded against one host only stays
-    /// portable, whatever another path or a wildcard recorded.
+    /// other's recording. A wildcard recording is judged on its own key as
+    /// well — the empty path it is recorded under, where two hosts are two
+    /// destinations on every path — and on the requested path, so having no
+    /// path of its own does not slip it past that path's check. A path
+    /// recorded against one host only stays portable, whatever another path
+    /// or a wildcard recorded.
     ///
     /// Deduplicated, since the lookups can hand back one position twice. The
     /// wildcard lookups run once, on the live path; the legacy lookups add the
@@ -540,15 +544,16 @@ impl ReplayIndex {
         } = *request;
         let mut routed: Vec<(usize, bool)> = Vec::new();
         let origin_bound = self.holds_several_origins(path);
-        for bucket in [
-            self.routes.get(&Route::of(method, path)),
-            self.routes.get(&Route::of("", path)),
-            self.routes.get(&Route::of(method, "")),
-            self.routes.get(&Route::of("", "")),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        let wildcard_bound = self.holds_several_origins("") || origin_bound;
+        for (bucket, origin_bound) in [
+            (self.routes.get(&Route::of(method, path)), origin_bound),
+            (self.routes.get(&Route::of("", path)), origin_bound),
+            (self.routes.get(&Route::of(method, "")), wildcard_bound),
+            (self.routes.get(&Route::of("", "")), wildcard_bound),
+        ] {
+            let Some(bucket) = bucket else {
+                continue;
+            };
             routed.extend(bucket.iter().map(|position| (*position, origin_bound)));
         }
         if legacy_path != path {

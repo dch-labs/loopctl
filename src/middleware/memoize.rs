@@ -325,11 +325,12 @@ impl Default for CacheState {
 /// on lookup and goes first at the cap. That reading is right for one
 /// middleware serving one loop, whose runs number their turns in one
 /// series. A middleware shared between sessions that number their turns
-/// independently reads the other session's lower counter as a reset: the
-/// first session's entries are re-run rather than served, and at the cap
-/// they are evicted early — never a stale result, only extra tool calls.
+/// independently is not partitioned: a lookup compares turn numbers, never
+/// sessions, so a session is served another's result whenever the two
+/// happen to be on the same turn, while the other's lower counter still
+/// reads as a reset and sends the first session's entries to the cap early.
 /// Give each such session its own middleware; share one only where the
-/// turn numbering is shared.
+/// turn numbering is shared and the sessions may see each other's results.
 ///
 /// # Registration
 ///
@@ -2140,13 +2141,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_memoizer_shared_between_two_turn_numberings_re_runs_rather_than_serves_across_them()
-    {
+    async fn a_memoizer_shared_between_two_turn_numberings_hits_across_them_on_equal_turns_and_evicts_the_older_session_first()
+     {
         // Session A numbers its turns 0..; session B, sharing the pipeline,
-        // restarts at 0. Every dispatch reports its turn, so B's turn 0 reads
-        // as a reset even when it is a hit — the restriction the doc names.
-        // Nothing stale is served; the cost is A's entries going first at
-        // the cap.
+        // restarts at 0. The cache compares turn numbers, not sessions: B's
+        // lookup of x.rs at turn 0 is a hit on A's turn-0 entry — the
+        // cross-session reuse the doc admits. Every dispatch still reports
+        // its turn, so B's lower turn reads as a reset, and the cost falls
+        // at the cap: A's entries go first.
         let mw = make_middleware(Arc::new(PathFromInput), 10).with_max_entries(2);
         let (pipeline, calls) = pipeline(mw, ToolContent::from_string("file contents"), false);
         for (path, turn) in [("x.rs", 0), ("y.rs", 5)] {

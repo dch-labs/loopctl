@@ -1318,6 +1318,7 @@ async fn test_from_env_is_off_by_default_and_replay_without_inner() {
         ("replay", Some("replay")),
         ("record", Some("record")),
         ("record-capped", Some("record")),
+        ("replay-strict-origin", Some("replay")),
     ] {
         let mut child = std::process::Command::new(
             std::env::current_exe().expect("the test binary has a path"),
@@ -1427,6 +1428,36 @@ async fn from_env_case(case: &str) {
                 !live.exists(),
                 "the response passed the cap, so the automatic recorder published nothing"
             );
+        }
+        "replay-strict-origin" => {
+            // The switch's recorder is portable by default, as the `replay`
+            // case shows; a host that wants the destination checked asks the
+            // switch for it, and a request to another host is then a miss.
+            let mut options = CassetteOptions::default();
+            options.require_origin_match = true;
+            let transport = Cassette::from_env_with(&path, None, options)
+                .expect("replay reads the cassette")
+                .expect("replay needs no inner transport");
+            expect_miss(
+                transport.send(replay_request("{}")).await,
+                "with the origin held, the other host is no route",
+            );
+            // The cassette keeps the scrubbed key, so the recorded host is
+            // asked with the scrubbed spelling of its request.
+            let recorded_host = post(
+                "https://api.openai.com/v1/chat/completions?alt=sse&key=cassette-key",
+                &[
+                    ("authorization", "Bearer anything"),
+                    ("content-type", "application/json"),
+                    ("accept", "*/*"),
+                ],
+                "{}",
+            );
+            let mut response = transport
+                .send(recorded_host)
+                .await
+                .expect("the recorded host is still served");
+            assert_eq!(read_body(&mut response).await, b"ok");
         }
         other => panic!("no such case: {other}"),
     }

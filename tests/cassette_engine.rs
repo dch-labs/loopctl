@@ -1840,6 +1840,40 @@ fn test_two_wildcard_origins_are_told_apart_whatever_the_request_path() {
 }
 
 #[test]
+fn test_a_single_origin_route_can_be_held_to_its_host_on_request() {
+    // A route recorded against one host is portable by default: it replays
+    // wherever the cassette is, and a request to another host is served.
+    // A host that uses replay to catch a wrong destination asks for the
+    // opposite — every recorded origin held to the request's — and a
+    // recording that kept no origin stays eligible either way.
+    let fixture = "- when:\n    method: POST\n    path: /v1\n    origin: https://host-a.example\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: from a\n- when:\n    method: POST\n    path: /anywhere\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: no origin recorded\n";
+    let file = CassetteFile::parse(fixture, "openai").expect("the text parses");
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    let portable = ReplayIndex::new(file.clone());
+    let found = portable
+        .find(&post("https://host-b.example/v1", &headers, "{}"))
+        .expect("portable by default: the other host is served the single-origin route");
+    assert_eq!(found.then.body.as_deref(), Some("from a"));
+    let strict = ReplayIndex::new(file).require_origin_match();
+    assert_eq!(
+        strict.find(&post("https://host-b.example/v1", &headers, "{}")),
+        Err(Miss::NoRoute),
+        "with the origin held, a host the recording never spoke to is no route"
+    );
+    let found = strict
+        .find(&post("https://host-a.example/v1", &headers, "{}"))
+        .expect("the recorded host is served under the same rule");
+    assert_eq!(found.then.body.as_deref(), Some("from a"));
+    let found = strict
+        .find(&post("https://host-b.example/anywhere", &headers, "{}"))
+        .expect("a recording that kept no origin still matches anywhere");
+    assert_eq!(found.then.body.as_deref(), Some("no origin recorded"));
+}
+
+#[test]
 fn test_a_wildcard_from_a_third_host_does_not_answer_a_path_with_two_origins() {
     // A wildcard has no path of its own, but it does not slip past a path's
     // origin check by having none: on a path that recorded two hosts, a

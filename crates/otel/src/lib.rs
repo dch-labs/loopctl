@@ -270,10 +270,13 @@ pub struct OtelConfig {
     /// usage, and conversation id. Clear the list to export the turn
     /// input, which is what this bridge did before the field existed; add
     /// a name to withhold more. An empty or whitespace-only name is ignored.
-    /// With `logs` enabled the same name is dropped from every
-    /// exported log record's attributes — the event's fields — while an
-    /// event's message is the record's body, not an attribute, and stays the
-    /// host's to keep clean.
+    /// With `logs` enabled the same name governs the logs path: an event
+    /// that records it is exported reduced to its message — every field of
+    /// that event goes, withheld or not, because the appender's record no
+    /// longer carries the name an error was recorded under — and a record
+    /// that reaches the pipeline carrying a withheld attribute by key is
+    /// rebuilt without it. An event's message is the record's body, not an
+    /// attribute, and stays the host's to keep clean.
     ///
     /// The content switches are a second door for the same text: with
     /// [`loopctl::tracing_spans::set_turn_content_capture`] on, a turn span
@@ -686,7 +689,8 @@ pub fn otel_layer(config: &OtelConfig) -> Result<OtelTracingLayer, OtelInstallEr
     let composed = match providers.logger {
         Some(logger) => composed.with_logs(logger),
         None => composed,
-    };
+    }
+    .withholding(providers.withheld);
     Ok(match stamper {
         Some(stamper) => composed.with_stamper(stamper),
         None => composed,
@@ -760,6 +764,14 @@ struct Providers {
     /// no reader, so there is nothing here to stop.
     meter: Option<SdkMeterProvider>,
 
+    /// The field names the config withholds, handed to the layer so the
+    /// logs bridge can drop them by name before the appender sees them.
+    ///
+    /// The span exporter took its own copy at build; this one is for the
+    /// bridge, the only place the tracing field name still exists.
+    #[cfg(feature = "logs")]
+    withheld: Vec<String>,
+
     /// The logger provider, present when [`OtelConfig::logs`] is set.
     ///
     /// `None` keeps the behaviour the crate had before logs. No pipeline is
@@ -818,6 +830,8 @@ fn build_providers(config: &OtelConfig) -> Result<Providers, OtelInstallError> {
         meter: meter_provider,
         #[cfg(feature = "logs")]
         logger,
+        #[cfg(feature = "logs")]
+        withheld: config.withheld_fields.clone(),
     })
 }
 
@@ -853,11 +867,18 @@ fn build_log_provider(config: &OtelConfig) -> Result<Option<SdkLoggerProvider>, 
                 .build(),
         )
         .build();
-    let records = Arc::new(std::sync::OnceLock::new());
+    #[cfg(test)]
+    let freed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(test)]
+    LOGS_PROCESSOR_FREED.with(|slot| {
+        *slot.borrow_mut() = Some(Arc::clone(&freed));
+    });
     let processor = WithholdingLogs {
         batch,
         withheld: config.withheld_fields.clone(),
-        records: Arc::clone(&records),
+        records: record_maker(),
+        #[cfg(test)]
+        freed,
     };
     let provider = SdkLoggerProvider::builder()
         .with_log_processor(processor)
@@ -867,28 +888,39 @@ fn build_log_provider(config: &OtelConfig) -> Result<Option<SdkLoggerProvider>, 
                 .build(),
         )
         .build();
-    drop(records.set(provider.clone()));
     Ok(Some(provider))
 }
 
-#[cfg(feature = "logs")]
-/// The log pipeline's half of [`OtelConfig::withheld_fields`].
+/// A logger that makes records and exports nothing.
 ///
-/// The span exporter drops every attribute named in `withheld_fields` from
-/// a span; without this processor the same names would leave the process as
-/// log-record attributes through the bridge, a second egress path the list
-/// did not govern. A record carrying one is rebuilt with every other field
-/// copied and the named attributes left out, and the batch processor
-/// receives the copy; a record carrying none goes through as it is. The body
-/// is never touched: a message is not an attribute and cannot be withheld by
-/// name, which [`OtelConfig::logs`] states as the host's own responsibility.
+/// The processor's record constructor: a provider with no processors has no
+/// worker and no share in the exporting provider, so holding its logger
+/// retires nothing and retains nothing — where a logger of the exporting
+/// provider would close a cycle, provider to processor to provider, that
+/// never lets the batch be dropped.
+#[cfg(feature = "logs")]
+fn record_maker() -> opentelemetry_sdk::logs::SdkLogger {
+    SdkLoggerProvider::builder()
+        .build()
+        .logger("loopctl-otel-record-maker")
+}
+
+#[cfg(feature = "logs")]
+/// The log pipeline's second line for [`OtelConfig::withheld_fields`].
+///
+/// The bridge drops a withheld field from an event before the appender sees
+/// it, where the field's name still exists; this processor guards the record
+/// after the fact, by attribute key, for anything that reaches it carrying
+/// one anyway — a record from another path, or a name the bridge could not
+/// see. A record carrying one is rebuilt with every other field copied and
+/// the named attributes left out, and the batch processor receives the copy;
+/// a record carrying none goes through as it is. The body is never touched.
 ///
 /// The provider hands it the batch's resource through `set_resource` before
 /// boxing it, so the batch is owned here and every provider call is
-/// forwarded; the handle filtered records are built through is shared with
-/// the build, which sets it once the provider exists — the SDK offers no
-/// public record constructor, so a filtered copy is made through a logger of
-/// the provider it will be exported from.
+/// forwarded. Filtered records are made through [`record_maker`], a logger
+/// of a provider with no processors: the SDK offers no public record
+/// constructor, and a logger of the exporting provider would retain it.
 #[derive(Debug)]
 struct WithholdingLogs {
     /// The batch processor every record, filtered or not, ends in.
@@ -904,14 +936,36 @@ struct WithholdingLogs {
     /// withholds nothing pays one `is_empty` per record and no rebuild.
     withheld: Vec<String>,
 
-    /// The provider filtered records are built through, set by the build
-    /// once the provider exists.
+    /// The logger a filtered record is built through.
     ///
-    /// Shared with the build, which outlives the processor's construction by
-    /// a moment; empty only in that moment, during which nothing can be
-    /// emitted, and a record arriving with it empty is dropped rather than
-    /// exported unfiltered.
-    records: Arc<std::sync::OnceLock<SdkLoggerProvider>>,
+    /// Belongs to a provider with no processors, so it retains no worker
+    /// and no exporting provider; a record made by it is a plain new record.
+    records: opentelemetry_sdk::logs::SdkLogger,
+
+    /// Whether this processor was dropped, for the unit test that proves
+    /// the exporting provider does not retain it.
+    ///
+    /// Flipped by `Drop`, which runs only when the last handle to the
+    /// processor goes — never, while a cycle keeps the provider alive.
+    #[cfg(test)]
+    freed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(all(test, feature = "logs"))]
+impl Drop for WithholdingLogs {
+    fn drop(&mut self) {
+        self.freed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(all(test, feature = "logs"))]
+std::thread_local! {
+    /// The last built processor's drop flag, handed to the test that built it.
+    ///
+    /// Per thread, so tests running in parallel each read the processor
+    /// their own build made; the test takes it, and a second read finds none.
+    static LOGS_PROCESSOR_FREED: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(feature = "logs")]
@@ -924,12 +978,7 @@ impl LogProcessor for WithholdingLogs {
             self.batch.emit(data, instrumentation);
             return;
         }
-        let Some(provider) = self.records.get() else {
-            return;
-        };
-        let mut filtered = provider
-            .logger_with_scope(instrumentation.clone())
-            .create_log_record();
+        let mut filtered = self.records.create_log_record();
         if let Some(name) = data.event_name() {
             filtered.set_event_name(name);
         }
@@ -1382,7 +1431,8 @@ fn compose_layer(providers: &Providers, stamper: Option<layer::Stamper>) -> Otel
     let composed = match &providers.logger {
         Some(logger) => composed.with_logs(logger.clone()),
         None => composed,
-    };
+    }
+    .withholding(providers.withheld.clone());
     match stamper {
         Some(stamper) => composed.with_stamper(stamper),
         None => composed,
@@ -2112,5 +2162,44 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "logs"))]
+mod logs_provider_tests {
+    use super::{LOGS_PROCESSOR_FREED, LogsExport, OtelConfig, build_log_provider};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn dropping_the_logs_provider_frees_its_processor() {
+        // The provider owns its processor; nothing inside the processor may
+        // own the provider back, or the last handle drops and the batch
+        // worker's home stays allocated for the life of the process — the
+        // leak an `AlreadyInstalled` return path would never clean up.
+        let config = OtelConfig {
+            endpoint: "http://127.0.0.1:1".to_string(),
+            logs: Some(LogsExport),
+            ..OtelConfig::default()
+        };
+        let provider = build_log_provider(&config)
+            .expect("the provider builds")
+            .expect("logs were asked for");
+        let freed = LOGS_PROCESSOR_FREED
+            .with(|slot| slot.borrow_mut().take())
+            .expect("the build handed over its processor's flag");
+        assert!(
+            !freed.load(Ordering::SeqCst),
+            "the processor is alive while its provider is"
+        );
+        drop(provider.shutdown());
+        assert!(
+            !freed.load(Ordering::SeqCst),
+            "a shutdown stops the batch worker and frees nothing"
+        );
+        drop(provider);
+        assert!(
+            freed.load(Ordering::SeqCst),
+            "the last provider handle drops the processor: nothing inside it retains the provider"
+        );
     }
 }

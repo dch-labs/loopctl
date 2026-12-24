@@ -80,13 +80,14 @@ use uuid::Uuid;
 /// the write-lock check left the database untouched; one dropped after it
 /// committed — and from the awaiting side the two look the same. A timed-out
 /// store is therefore *indeterminate*, and a read-back settles it only
-/// behind a completion boundary: an awaited `retrieve`, `store`, or `len`
-/// through this same store, which takes the connection the worker holds
-/// until it has committed or declined, so the answer arrives after the
-/// write's outcome is fixed. A read through a separately opened store is no
-/// boundary — in WAL mode it does not wait for this store's open
-/// transaction, and can answer "nothing there" while the write is still
-/// about to land — and must never be read as proof that the write failed.
+/// behind a completion boundary: an awaited `retrieve` or `store`, or a
+/// completed synchronous `len`, through this same store — each takes the
+/// connection the worker holds until it has committed or declined, so the
+/// answer arrives after the write's outcome is fixed. A read through a
+/// separately opened store is no boundary — in WAL mode it does not wait for
+/// this store's open transaction, and can answer "nothing there" while the
+/// write is still about to land — and must never be read as proof that the
+/// write failed.
 /// The alternative needs no read: the next write under the same id upserts
 /// over whatever landed. A timed-out retrieval or consolidation either
 /// completed or changed nothing; a consolidation's outcome is in its commit
@@ -510,6 +511,22 @@ impl SqliteMemoryStore {
         tx.commit().map_err(SqliteMemoryError::from)
     }
 
+    /// Clear `id`'s pending access stamps, inside the transaction that
+    /// replaces its entry.
+    ///
+    /// Stamps are keyed by id alone, so without this a replacement under the
+    /// same id would inherit the old content's access recency and count —
+    /// retention credit for content that may never have been delivered.
+    ///
+    /// # Errors
+    ///
+    /// The delete fails.
+    fn clear_access_stamps(tx: &Connection, id: Uuid) -> Result<(), SqliteMemoryError> {
+        tx.execute("DELETE FROM access_stamps WHERE id = ?1", [id.to_string()])
+            .map(|_| ())
+            .map_err(SqliteMemoryError::from)
+    }
+
     /// Load all pending access stamps within the consolidation transaction.
     ///
     /// The caller holds the transaction, so the load and the consume
@@ -819,7 +836,8 @@ fn access_count_column(count: usize) -> i64 {
 }
 
 impl LoopMemory for SqliteMemoryStore {
-    /// Upsert the entry and its full-text row in one transaction.
+    /// Upsert the entry and its full-text row in one transaction, and
+    /// start the stored id's access history over.
     ///
     /// Both writes commit or roll back together, so the index can never
     /// reference a row the table does not hold. The transaction takes the
@@ -828,6 +846,11 @@ impl LoopMemory for SqliteMemoryStore {
     /// never commits; the transaction runs off the polling thread
     /// (`run_blocking`), so waiting on the connection or a competing
     /// writer's lock never parks the executor that polled this future.
+    /// A write under an id the store already holds replaces the entry and
+    /// clears that id's pending access stamps in the same transaction: a
+    /// replaced entry starts with no access history, so a stamp left by a
+    /// retrieval that saw the old content — or one nobody saw — never
+    /// counts for the new.
     fn store(
         &self,
         entry: MemoryEntry,
@@ -839,6 +862,7 @@ impl LoopMemory for SqliteMemoryStore {
                     return Err(Self::abandoned_before_write_lock());
                 };
                 Self::insert_entry(&tx, &entry)?;
+                Self::clear_access_stamps(&tx, entry.id)?;
                 tx.commit().map_err(SqliteMemoryError::from)?;
                 Ok(())
             })
@@ -991,6 +1015,8 @@ mod tests {
     use crate::error::SqliteMemoryError;
     use loopctl::memory::{LoopMemory, MemoryCategory, MemoryEntry};
     use std::future::Future;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, UNIX_EPOCH};
     use tracing_subscriber::layer::SubscriberExt;
 
@@ -1213,22 +1239,41 @@ mod tests {
         }
     }
 
-    /// Wait, bounded, until a store's worker holds its connection.
+    /// Arm a store's connection with a probe that flips the first time
+    /// SQLite refuses it a lock and asks whether to wait.
     ///
-    /// The worker takes the connection before either abandonment check, so
-    /// a test that means to trip the second one — the write-lock-time
-    /// check — waits for this and only then drops the future and releases
-    /// the competing writer: with the flag still unset, a worker holding
-    /// the connection has passed the first check by construction, and no
-    /// scheduling delay can hand the test the first fence instead.
-    fn wait_until_the_worker_holds(conn: &std::sync::Mutex<rusqlite::Connection>) {
+    /// The signal a write-lock test needs: the worker has passed the
+    /// connection-time abandonment check and reached the database's write
+    /// lock, which a competing writer holds. Owning the connection mutex
+    /// says less — a worker can take it and pause before that check — and
+    /// a test that drops the future in that pause watches the worker decline
+    /// at the first fence instead. Install before the worker exists: the
+    /// handler replaces the busy timeout, so it also bounds its own retries.
+    fn arm_write_lock_probe(conn: &std::sync::Mutex<rusqlite::Connection>) -> Arc<AtomicBool> {
+        let waiting = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&waiting);
+        let mut attempts = 0_usize;
+        conn.lock()
+            .unwrap()
+            .busy_handler(Some(move |_count: i32| {
+                flag.store(true, Ordering::SeqCst);
+                attempts = attempts.saturating_add(1);
+                std::thread::sleep(Duration::from_millis(1));
+                attempts < 5_000
+            }))
+            .expect("the probe installs");
+        waiting
+    }
+
+    /// Wait, bounded, until the probe flips.
+    fn wait_for_the_write_lock_wait(waiting: &AtomicBool) {
         let deadline = std::time::Instant::now()
             .checked_add(Duration::from_secs(3))
             .expect("three seconds fit on the clock");
-        while let Ok(_free) = conn.try_lock() {
+        while !waiting.load(Ordering::SeqCst) {
             assert!(
                 std::time::Instant::now() < deadline,
-                "the worker never took the connection"
+                "the worker never reached the database's write-lock wait"
             );
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -1376,6 +1421,7 @@ mod tests {
         let before = store.conn.lock().unwrap().total_changes();
         let saboteur = rusqlite::Connection::open(&path).unwrap();
         saboteur.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let waiting = arm_write_lock_probe(&store.conn);
         runtime.block_on(async {
             let mut write = std::pin::pin!(store.store(entry));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -1388,7 +1434,7 @@ mod tests {
             // is waiting for the write lock the saboteur holds. Its caller
             // then gives up on it, and the lock is released: only the
             // write-lock-time check stands between the flag and the commit.
-            wait_until_the_worker_holds(&store.conn);
+            wait_for_the_write_lock_wait(&waiting);
         });
         saboteur.execute_batch("ROLLBACK").unwrap();
         drop(store.conn.lock().unwrap());
@@ -1426,6 +1472,7 @@ mod tests {
             .unwrap();
         let saboteur = rusqlite::Connection::open(&path).unwrap();
         saboteur.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let waiting = arm_write_lock_probe(&store.conn);
         runtime.block_on(async {
             let mut read = std::pin::pin!(store.retrieve("reaches", 5));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -1434,7 +1481,7 @@ mod tests {
             // still unset, so it has passed the connection-time check, and
             // waits for the write lock to stamp; only the write-lock-time
             // check can still see the flag its caller is about to set.
-            wait_until_the_worker_holds(&store.conn);
+            wait_for_the_write_lock_wait(&waiting);
         });
         saboteur.execute_batch("ROLLBACK").unwrap();
         drop(store.conn.lock().unwrap());
@@ -1578,6 +1625,7 @@ mod tests {
         let before = store.conn.lock().unwrap().total_changes();
         let saboteur = rusqlite::Connection::open(&path).unwrap();
         saboteur.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let waiting = arm_write_lock_probe(&store.conn);
         runtime.block_on(async {
             let mut write = std::pin::pin!(store.store(MemoryEntry::new(
                 MemoryCategory::Fact,
@@ -1585,7 +1633,7 @@ mod tests {
             )));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(write.as_mut().poll(&mut cx).is_pending());
-            wait_until_the_worker_holds(&store.conn);
+            wait_for_the_write_lock_wait(&waiting);
         });
         // The read-back starts at once, through the same store. Its worker
         // cannot take the connection the write's worker holds — which it
@@ -1618,6 +1666,41 @@ mod tests {
             before,
             "and the database agrees"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_replaced_entry_starts_with_no_access_history() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (dir, path) = scratch_dir("replaced-stamps");
+        let store = SqliteMemoryStore::open(&path).unwrap();
+        let mut replacement =
+            MemoryEntry::new(MemoryCategory::Fact, "the content nobody was delivered");
+        let id = replacement.id;
+        runtime.block_on(store.store(replacement.clone())).unwrap();
+        // A retrieval that matches stamps the id — and its caller is about
+        // to be shown nothing of what replaced it.
+        runtime
+            .block_on(store.retrieve("delivered", 5))
+            .expect("the first retrieval answers");
+        replacement.memory = "the replacement under the same id".to_string();
+        runtime.block_on(store.store(replacement)).unwrap();
+        runtime.block_on(store.consolidate()).unwrap();
+        let kept = runtime
+            .block_on(store.retrieve("replacement", 5))
+            .expect("the replacement answers");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            kept[0].access_count, 0,
+            "the stamp left for the old content never counts for the replacement"
+        );
+        assert_eq!(
+            kept[0].last_accessed, None,
+            "nor does its recency: a replaced entry starts with no access history"
+        );
+        assert_eq!(kept[0].id, id);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

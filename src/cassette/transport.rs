@@ -63,6 +63,13 @@ pub struct ReplayTransport {
     /// index is shared and the policy is the transport's.
     policy: ReplayPolicy,
 
+    /// Whether every recorded origin must equal the request's, on any path.
+    ///
+    /// Off unless set by
+    /// [`require_origin_match`](Self::require_origin_match); read at each
+    /// lookup beside the policy, for the same reason.
+    origin_required: bool,
+
     /// The `provider/scenario` a miss reports.
     ///
     /// Read from the file's directory and stem, so a host can tell which
@@ -100,6 +107,7 @@ impl ReplayTransport {
         Self {
             index: Arc::new(ReplayIndex::new(file)),
             policy: ReplayPolicy::FirstMatch,
+            origin_required: false,
             cassette_name: cassette_name.into(),
         }
     }
@@ -116,8 +124,23 @@ impl ReplayTransport {
 
     /// Choose how repeated matching requests pick among interactions.
     ///
+    /// Hold every recorded origin to the request's, on any path.
+    ///
+    /// Builder-style; off by default, so a cassette replays wherever it is.
+    /// On, a request to a host the recording never spoke to is a miss even
+    /// on a route recorded against one host — the check a capture keyed by
+    /// absolute URL gave for free, and the one a host that uses replay to
+    /// catch a wrong destination turns back on here. See
+    /// [`ReplayIndex::require_origin_match`].
+    #[must_use]
+    pub fn require_origin_match(mut self) -> Self {
+        self.origin_required = true;
+        self
+    }
+
     /// Builder-style; see [`ReplayPolicy`] and the policy's own doc for
     /// the order a sequence walks.
+    ///
     /// [`FirstMatch`](super::replay::ReplayPolicy::FirstMatch) — the
     /// default — answers every identical request with the first recorded
     /// match; [`Sequential`](super::replay::ReplayPolicy::Sequential)
@@ -137,9 +160,10 @@ impl HttpTransport for ReplayTransport {
     ) -> BoxSendFuture<Result<TransportResponse, ApiError>> {
         let index = Arc::clone(&self.index);
         let policy = self.policy;
+        let origin_required = self.origin_required;
         let cassette_name = self.cassette_name.clone();
         Box::pin(async move {
-            match index.find_under(&request, policy) {
+            match index.find_under(&request, policy, origin_required) {
                 Ok(interaction) => Ok(ReplayIndex::serve(interaction)),
                 Err(miss) => Err(ApiError::config(miss_message(
                     &request,
@@ -998,15 +1022,24 @@ impl Cassette {
                 };
                 Ok(Some(Arc::new(recording)))
             }
-            Selected::Replay => Ok(Some(Arc::new(ReplayTransport::from_path(path)?))),
+            Selected::Replay => {
+                let replay = ReplayTransport::from_path(path)?;
+                let replay = if options.require_origin_match {
+                    replay.require_origin_match()
+                } else {
+                    replay
+                };
+                Ok(Some(Arc::new(replay)))
+            }
         }
     }
 }
 
 /// What the recorder [`Cassette::from_env_with`] builds may be told.
 ///
-/// Read only in `record` mode; `replay` and `off` have nothing to configure
-/// here. Start from `Default` and set the fields — the struct is
+/// The response cap is read in `record` mode and the origin rule in
+/// `replay`; `off` has nothing to configure. Start from `Default` and set
+/// the fields — the struct is
 /// `#[non_exhaustive]`, so later options arrive as fields rather than as new
 /// constructors.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1021,6 +1054,16 @@ pub struct CassetteOptions {
     /// The cap of [`RecordingTransport::with_max_response_bytes`]: it bounds
     /// one response, in bytes, never the session.
     pub max_response_bytes: Option<usize>,
+
+    /// Whether replay holds every recorded origin to the request's.
+    ///
+    /// `false` — the default — keeps a single-host route portable, so a
+    /// cassette replays wherever it is. `true` turns a request to a host
+    /// the recording never spoke to into a miss, as
+    /// [`ReplayTransport::require_origin_match`] does; read in `replay` mode
+    /// only, and the previous recorder's absolute-key lookup gave the same
+    /// check for free.
+    pub require_origin_match: bool,
 }
 
 /// What a `LOOPCTL_CASSETTE` value asks for.

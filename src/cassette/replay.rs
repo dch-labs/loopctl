@@ -391,6 +391,15 @@ pub struct ReplayIndex {
     /// [`with_policy`](Self::with_policy).
     policy: ReplayPolicy,
 
+    /// Whether every recorded origin must equal the request's, on any path.
+    ///
+    /// Off by default: a path recorded against one host is portable, so a
+    /// cassette replays wherever it is. Set by
+    /// [`require_origin_match`](Self::require_origin_match), for a host that
+    /// uses replay to catch a wrong destination; a recording that kept no
+    /// origin stays eligible either way.
+    origin_required: bool,
+
     /// Positions served in [`ReplayPolicy::Sequential`] mode.
     ///
     /// A set under a mutex: [`find`](Self::find) takes `&self`, and each
@@ -450,6 +459,7 @@ impl ReplayIndex {
             path_origins,
             legacy_keys,
             policy: ReplayPolicy::FirstMatch,
+            origin_required: false,
             served: Mutex::new(HashSet::new()),
         }
     }
@@ -465,6 +475,20 @@ impl ReplayIndex {
     #[must_use]
     pub fn with_policy(mut self, policy: ReplayPolicy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    /// Hold every recorded origin to the request's, on any path.
+    ///
+    /// Builder-style; off by default, so a single-host route replays
+    /// wherever the cassette is and a host that wants replay to catch a
+    /// wrong destination asserts it separately. On, a request whose origin
+    /// differs from a recording's is no route for it — on a path recorded
+    /// against one host as much as on one recorded against several — while a
+    /// recording that kept no origin still matches anywhere.
+    #[must_use]
+    pub fn require_origin_match(mut self) -> Self {
+        self.origin_required = true;
         self
     }
 
@@ -521,7 +545,9 @@ impl ReplayIndex {
     /// destinations on every path — and on the requested path, so having no
     /// path of its own does not slip it past that path's check. A path
     /// recorded against one host only stays portable, whatever another path
-    /// or a wildcard recorded.
+    /// or a wildcard recorded — unless the host asked for
+    /// [`require_origin_match`](Self::require_origin_match), which binds
+    /// every bucket, a single host's included.
     ///
     /// Deduplicated, since the lookups can hand back one position twice. The
     /// wildcard lookups run once, on the live path; the legacy lookups add the
@@ -531,7 +557,7 @@ impl ReplayIndex {
     /// route, not a fallback for this request. Only the query filter
     /// narrows the list; headers and body are judged per candidate in
     /// [`find`](Self::find).
-    fn candidates(&self, request: &Lookup<'_>) -> Vec<usize> {
+    fn candidates(&self, request: &Lookup<'_>, origin_required: bool) -> Vec<usize> {
         let Lookup {
             method,
             path,
@@ -543,8 +569,8 @@ impl ReplayIndex {
             origin: request_origin,
         } = *request;
         let mut routed: Vec<(usize, bool)> = Vec::new();
-        let origin_bound = self.holds_several_origins(path);
-        let wildcard_bound = self.holds_several_origins("") || origin_bound;
+        let origin_bound = origin_required || self.holds_several_origins(path);
+        let wildcard_bound = origin_required || self.holds_several_origins("") || origin_bound;
         for (bucket, origin_bound) in [
             (self.routes.get(&Route::of(method, path)), origin_bound),
             (self.routes.get(&Route::of("", path)), origin_bound),
@@ -662,7 +688,7 @@ impl ReplayIndex {
     /// [`ReplayPolicy::Sequential`] when every matching interaction has
     /// already been served.
     pub fn find(&self, request: &TransportRequest) -> Result<&Interaction, Miss> {
-        self.find_under(request, self.policy)
+        self.find_under(request, self.policy, self.origin_required)
     }
 
     /// [`find`](Self::find) under `policy` rather than the index's own.
@@ -678,22 +704,26 @@ impl ReplayIndex {
         &self,
         request: &TransportRequest,
         policy: ReplayPolicy,
+        origin_required: bool,
     ) -> Result<&Interaction, Miss> {
         let method = method_name(request.method);
         let path = path_of(&request.url);
         let query = query_pairs(&request.url);
         let legacy = legacy_query_pairs(&request.url);
         let legacy_path = legacy_route(&request.url);
-        let candidates = self.candidates(&Lookup {
-            method,
-            path: &path,
-            legacy_path: &legacy_path,
-            query: &query,
-            legacy_query: &legacy,
-            key: legacy_key_of(&request.url).as_deref(),
-            spelling: request.url.split('?').next().unwrap_or(&request.url),
-            origin: origin_of(&request.url).as_deref(),
-        });
+        let candidates = self.candidates(
+            &Lookup {
+                method,
+                path: &path,
+                legacy_path: &legacy_path,
+                query: &query,
+                legacy_query: &legacy,
+                key: legacy_key_of(&request.url).as_deref(),
+                spelling: request.url.split('?').next().unwrap_or(&request.url),
+                origin: origin_of(&request.url).as_deref(),
+            },
+            origin_required,
+        );
         if candidates.is_empty() {
             return Err(Miss::NoRoute);
         }

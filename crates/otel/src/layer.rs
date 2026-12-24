@@ -432,6 +432,14 @@ pub struct OtelTracingLayer {
     /// dispatcher when the host composes it; the handle is weak, so the
     /// layer never keeps the subscriber alive. `None` until then.
     registered: std::sync::Mutex<Option<tracing::dispatcher::WeakDispatch>>,
+
+    /// The field names the host withholds, for the logs bridge.
+    ///
+    /// Empty unless the host set
+    /// [`OtelConfig::withheld_fields`](crate::OtelConfig::withheld_fields);
+    /// the span exporter holds its own copy for spans.
+    #[cfg(feature = "logs")]
+    withheld: Vec<String>,
 }
 
 #[cfg(feature = "logs")]
@@ -478,7 +486,23 @@ impl OtelTracingLayer {
             logger_provider: None,
             teardown: Arc::new(std::sync::Mutex::new(None)),
             registered: std::sync::Mutex::new(None),
+            #[cfg(feature = "logs")]
+            withheld: Vec::new(),
         }
+    }
+
+    /// Name the fields the logs bridge withholds from an event.
+    ///
+    /// The host's
+    /// [`OtelConfig::withheld_fields`](crate::OtelConfig::withheld_fields),
+    /// for the bridge alone: an event that records one is handed to the
+    /// appender reduced to its message, since the appender renames fields as
+    /// it goes and a withheld error would otherwise leave as
+    /// `exception.message`.
+    #[cfg(feature = "logs")]
+    pub(crate) fn withholding(mut self, names: Vec<String>) -> Self {
+        self.withheld = names;
+        self
     }
 
     /// Record the pipeline handle this layer's build created.
@@ -764,6 +788,154 @@ impl tracing::field::Visit for OutcomeProbe {
     }
 }
 
+/// Run `with_event` on `event`, or on a copy of it reduced to its message
+/// when it records a field named in `withheld`.
+///
+/// The one place a withheld field can be dropped by its tracing name: the
+/// appender renames as it goes — an error value leaves as `exception.message`
+/// whatever field recorded it — so a filter on the record's attributes
+/// cannot see the name, and a withheld field recorded as an error would
+/// export its text. An event that carries one keeps its metadata, its
+/// parent, and its message; every other field goes, withheld or not, since
+/// a visitor cannot hold on to a field's value past the visit to rebuild
+/// the rest. An event that carries none is handed over as it is.
+#[cfg(feature = "logs")]
+fn with_event_without_withheld<R>(
+    event: &tracing::Event<'_>,
+    withheld: &[String],
+    with_event: impl FnOnce(&tracing::Event<'_>) -> R,
+) -> R {
+    if withheld.is_empty() {
+        return with_event(event);
+    }
+    let mut probe = WithheldProbe {
+        withheld,
+        carries_withheld: false,
+        message: None,
+    };
+    event.record(&mut probe);
+    if !probe.carries_withheld {
+        return with_event(event);
+    }
+    let message = (!withheld.iter().any(|name| name == "message"))
+        .then_some(probe.message.as_deref())
+        .flatten();
+    let metadata = event.metadata();
+    let values: Vec<Option<&dyn tracing::field::Value>> = metadata
+        .fields()
+        .iter()
+        .map(|field| {
+            (field.name() == "message")
+                .then(|| {
+                    message
+                        .as_ref()
+                        .map(|message| message as &dyn tracing::field::Value)
+                })
+                .flatten()
+        })
+        .collect();
+    let fields = metadata.fields().value_set_all(&values);
+    let reduced = match (event.is_root(), event.parent()) {
+        (true, _) => tracing::Event::new_child_of(None, metadata, &fields),
+        (false, Some(parent)) => tracing::Event::new_child_of(parent.clone(), metadata, &fields),
+        _ => tracing::Event::new(metadata, &fields),
+    };
+    with_event(&reduced)
+}
+
+/// Whether an event records a withheld field, and what its message says.
+///
+/// A visitor can only look: each value lives for the call, so the message
+/// is copied as it passes and nothing else is kept.
+#[cfg(feature = "logs")]
+struct WithheldProbe<'w> {
+    /// The names withheld, matched against each recorded field's name.
+    ///
+    /// Borrowed from the layer for the length of one visit.
+    withheld: &'w [String],
+
+    /// Whether a recorded field is named in `withheld`.
+    ///
+    /// Set by every `record_*` call that sees one, whatever the value's
+    /// type — the name is all the probe can judge.
+    carries_withheld: bool,
+
+    /// The event's message, copied, if it recorded one.
+    ///
+    /// The only value the probe keeps: everything else goes with the
+    /// event's fields once a withheld name is found.
+    message: Option<String>,
+}
+
+#[cfg(feature = "logs")]
+impl tracing::field::Visit for WithheldProbe<'_> {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if self.withheld.iter().any(|name| name == field.name()) {
+            self.carries_withheld = true;
+        }
+        if field.name() == "message" {
+            self.message = Some(value.to_string());
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if self.withheld.iter().any(|name| name == field.name()) {
+            self.carries_withheld = true;
+        }
+        if field.name() == "message" {
+            self.message = Some(format!("{value:?}"));
+        }
+    }
+
+    fn record_error(
+        &mut self,
+        field: &tracing::field::Field,
+        _value: &(dyn std::error::Error + 'static),
+    ) {
+        if self.withheld.iter().any(|name| name == field.name()) {
+            self.carries_withheld = true;
+        }
+    }
+
+    fn record_i64(&mut self, field: &tracing::field::Field, _value: i64) {
+        self.note(field);
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, _value: u64) {
+        self.note(field);
+    }
+
+    fn record_i128(&mut self, field: &tracing::field::Field, _value: i128) {
+        self.note(field);
+    }
+
+    fn record_u128(&mut self, field: &tracing::field::Field, _value: u128) {
+        self.note(field);
+    }
+
+    fn record_f64(&mut self, field: &tracing::field::Field, _value: f64) {
+        self.note(field);
+    }
+
+    fn record_bool(&mut self, field: &tracing::field::Field, _value: bool) {
+        self.note(field);
+    }
+}
+
+#[cfg(feature = "logs")]
+impl WithheldProbe<'_> {
+    /// Note a field recorded by value: only its name can be withheld.
+    ///
+    /// The numbers and the booleans share this path; strings, debug values,
+    /// and errors have their own, since the message is read off the first
+    /// two.
+    fn note(&mut self, field: &tracing::field::Field) {
+        if self.withheld.iter().any(|name| name == field.name()) {
+            self.carries_withheld = true;
+        }
+    }
+}
+
 impl Layer<Registry> for OtelTracingLayer {
     fn on_register_dispatch(&self, subscriber: &tracing::Dispatch) {
         let mut kept = self
@@ -807,7 +979,9 @@ impl Layer<Registry> for OtelTracingLayer {
         #[cfg(feature = "logs")]
         if let Some(logs) = &self.logs {
             let _context = self.event_context(event).attach();
-            logs.on_event(event, ctx.clone());
+            with_event_without_withheld(event, &self.withheld, |event| {
+                logs.on_event(event, ctx.clone());
+            });
         }
         self.inner.on_event(event, ctx);
     }

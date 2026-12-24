@@ -827,6 +827,15 @@ fn with_event_without_withheld<R>(
         return with_event(event);
     }
     let metadata = event.metadata();
+    let byte_slices: Vec<&[u8]> = probe
+        .kept
+        .iter()
+        .filter_map(|(_, value)| match value {
+            KeptValue::Bytes(bytes) => Some(bytes.as_slice()),
+            _ => None,
+        })
+        .collect();
+    let mut byte_slices = byte_slices.iter();
     let values: Vec<Option<&dyn tracing::field::Value>> = metadata
         .fields()
         .iter()
@@ -838,7 +847,13 @@ fn with_event_without_withheld<R>(
                 .kept
                 .iter()
                 .find(|(name, _)| *name == field.name())
-                .map(|(_, value)| value.as_value())
+                .and_then(|(_, kept)| {
+                    kept.as_value().or_else(|| {
+                        byte_slices
+                            .next()
+                            .map(|slice| slice as &dyn tracing::field::Value)
+                    })
+                })
         })
         .collect();
     let fields = metadata.fields().value_set_all(&values);
@@ -854,7 +869,8 @@ fn with_event_without_withheld<R>(
 /// a rebuilt event can record it back.
 ///
 /// Strings and debug renderings are copied as text — the appender exports
-/// both as text — and the numbers and booleans copy as themselves.
+/// both as text — and the numbers, booleans, and byte slices copy as
+/// themselves.
 #[cfg(feature = "logs")]
 enum KeptValue {
     /// A `&str` or `Debug` field, as text.
@@ -893,23 +909,34 @@ enum KeptValue {
     ///
     /// Recorded back through `record_bool`, as a boolean.
     Bool(bool),
+
+    /// A `&[u8]` field, as bytes.
+    ///
+    /// Recorded back through `record_bytes`, so the appender exports it as
+    /// bytes and not as the debug rendering of a byte slice.
+    Bytes(Vec<u8>),
 }
 
 #[cfg(feature = "logs")]
 impl KeptValue {
-    /// The kept value as a `Value` a rebuilt event can record.
+    /// The kept value as a `Value` a rebuilt event can record, for every
+    /// kind but bytes.
     ///
     /// A reference into the kept value itself, so the rebuilt event's field
-    /// set borrows the probe's copies for as long as it lives.
-    fn as_value(&self) -> &dyn tracing::field::Value {
+    /// set borrows the probe's copies for as long as it lives. Bytes are the
+    /// exception: `[u8]` is a `Value` without a size, so the reference a
+    /// rebuilt event records has to be a reference to a slice stored
+    /// elsewhere, which the builder keeps beside the copy.
+    fn as_value(&self) -> Option<&dyn tracing::field::Value> {
         match self {
-            Self::Text(text) => text,
-            Self::I64(value) => value,
-            Self::U64(value) => value,
-            Self::I128(value) => value,
-            Self::U128(value) => value,
-            Self::F64(value) => value,
-            Self::Bool(value) => value,
+            Self::Text(text) => Some(text),
+            Self::I64(value) => Some(value),
+            Self::U64(value) => Some(value),
+            Self::I128(value) => Some(value),
+            Self::U128(value) => Some(value),
+            Self::F64(value) => Some(value),
+            Self::Bool(value) => Some(value),
+            Self::Bytes(_) => None,
         }
     }
 }
@@ -998,6 +1025,12 @@ impl tracing::field::Visit for WithheldProbe<'_, '_> {
     fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
         self.note(field);
         self.kept.push((field.name(), KeptValue::Bool(value)));
+    }
+
+    fn record_bytes(&mut self, field: &tracing::field::Field, value: &[u8]) {
+        self.note(field);
+        self.kept
+            .push((field.name(), KeptValue::Bytes(value.to_vec())));
     }
 }
 

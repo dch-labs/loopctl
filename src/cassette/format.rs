@@ -183,6 +183,19 @@ pub struct ThenSpec {
     /// cassette is never mistaken for an empty one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_base64: Option<String>,
+
+    /// Whether the response body was read to its end.
+    ///
+    /// `None` — the default, and every file written before this field
+    /// existed — means it was: the body is the provider's whole answer.
+    /// `Some(false)` means the caller stopped reading before the end, so
+    /// the body is a prefix — how most streamed responses are recorded, a
+    /// client dropping the stream once the provider's terminal event has
+    /// arrived. Replay serves such a recording as it is; the marker is for
+    /// whoever reads the cassette. `Some(true)` reads as `None`, and is
+    /// never written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_complete: Option<bool>,
 }
 
 /// One recorded request/response exchange.

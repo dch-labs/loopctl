@@ -34,7 +34,7 @@ use futures::StreamExt;
 use loopctl::api::error::ApiError;
 use loopctl::cassette::scrub::CASSETTE_KEY;
 use loopctl::cassette::{
-    Recorder, RecordingTransport, ReplayPolicy, ReplayTransport, scan_for_secrets,
+    CassetteFile, Recorder, RecordingTransport, ReplayPolicy, ReplayTransport, scan_for_secrets,
 };
 use loopctl::transport::{
     BodyStream, BoxSendFuture, Chunk, Header, HttpTransport, Method, TransportRequest,
@@ -304,6 +304,11 @@ async fn test_record_then_replay_serves_identical_status_headers_and_bytes() {
     );
     recorder.write(&path).expect("a clean cassette writes");
 
+    let file = CassetteFile::read(&path).expect("the cassette reads back");
+    assert_eq!(
+        file.interactions[0].then.body_complete, None,
+        "a body read to its end carries no marker: the field is absent, as in every cassette that predates it"
+    );
     let replay = ReplayTransport::from_path(&path).expect("the cassette reads back");
     let mut second = replay
         .send(replay_request(r#"{"model":"m","messages":[]}"#))
@@ -585,6 +590,11 @@ async fn test_recording_completes_when_the_caller_drops_the_body_early() {
             "exactly the one chunk the caller read, its generated id placeholdered like any recording"
         );
         assert_eq!(file.interactions[0].then.status, Some(200));
+        assert_eq!(
+            file.interactions[0].then.body_complete,
+            Some(false),
+            "and the recording says the body was not read to its end, so the prefix never passes for the whole"
+        );
     })
     .await
     .expect("recording a dropped body does not hang");
@@ -608,6 +618,24 @@ async fn test_recording_completes_when_the_caller_drops_the_body_early() {
     assert!(
         text.contains("chatcmpl-cassette_1\"") && text.split("data:").count() == 2,
         "one chunk of the body is on disk: {text}"
+    );
+    assert!(
+        text.contains("body_complete: false"),
+        "and the marker is on disk with it: {text}"
+    );
+    let replay = ReplayTransport::from_path(&path).expect("the cassette reads back");
+    let mut response = replay
+        .send(replay_request("{}"))
+        .await
+        .expect("replay serves the recording as it is: the marker is for the reader of the file");
+    assert_eq!(response.status, 200);
+    let expected = String::from_utf8(chunks[0].clone())
+        .expect("utf8")
+        .replace("chatcmpl-1", "chatcmpl-cassette_1");
+    assert_eq!(
+        read_body(&mut response).await,
+        expected.as_bytes(),
+        "the prefix as the caller read it, scrubbed like any recording"
     );
 }
 

@@ -59,6 +59,8 @@ fn test_a_withheld_field_name_leaves_no_log_record_attribute() {
         target: "loopctl",
         secret_attr = "s3cret-attribute-value",
         plain_attr = "plain-value",
+        payload = &b"\x01\x02\x03"[..],
+        retries = 3_u64,
         "a message that still says s3cret-attribute-value"
     );
     drop(entered_guard);
@@ -93,6 +95,30 @@ fn test_a_withheld_field_name_leaves_no_log_record_attribute() {
     assert!(
         attributes.contains(&("plain_attr", "plain-value")),
         "every other field rides the record, as a span keeps its other attributes: {attributes:?}"
+    );
+    assert!(
+        matches!(
+            record
+                .attributes
+                .iter()
+                .find(|kv| kv.key == "payload")
+                .and_then(|kv| kv.value.as_ref())
+                .and_then(|value| value.value.as_ref()),
+            Some(Value::BytesValue(bytes)) if bytes.as_slice() == [0x01, 0x02, 0x03]
+        ),
+        "a byte field is still bytes after the rebuild, not the debug text of a byte slice: {attributes:?}"
+    );
+    assert!(
+        matches!(
+            record
+                .attributes
+                .iter()
+                .find(|kv| kv.key == "retries")
+                .and_then(|kv| kv.value.as_ref())
+                .and_then(|value| value.value.as_ref()),
+            Some(Value::IntValue(3))
+        ),
+        "a number field is still a number after the rebuild, not a string of one: {attributes:?}"
     );
     assert!(
         format!("{record:?}").contains("a message that still says s3cret-attribute-value"),

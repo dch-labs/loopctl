@@ -51,6 +51,7 @@ fn recorded_interaction(path: &str, body: &str) -> Interaction {
             }]),
             body: Some("{\"ok\":true}".to_string()),
             body_base64: None,
+            body_complete: None,
         },
     }
 }

@@ -110,6 +110,7 @@ fn interaction(
             header: response_headers,
             body: Some(response_body.to_string()),
             body_base64: None,
+            body_complete: None,
         },
     }
 }

@@ -136,11 +136,14 @@ impl Recorder {
             status,
             &response_headers,
             body,
+            true,
         )
     }
 
     /// Record one exchange from its already-kept parts: the request's `when`
-    /// with its body still to read, and the response as read.
+    /// with its body still to read, and the response as read — `body_complete`
+    /// saying whether it was read to its end, which the recording marks when
+    /// it was not.
     ///
     /// The transport-facing entry, for a recording transport that scrubbed the
     /// request head when it forwarded and holds the body as it was read back.
@@ -160,6 +163,7 @@ impl Recorder {
         status: u16,
         response_headers: &[Pair],
         body: &[u8],
+        body_complete: bool,
     ) -> Result<(), CassetteError> {
         let (request, response) = match (request_text(request_body), text_or_binary(body)) {
             (Ok(request), Ok(response)) => (request, response),
@@ -173,6 +177,7 @@ impl Recorder {
                 header: (!response_headers.is_empty()).then_some(response_headers.to_vec()),
                 body: response,
                 body_base64: None,
+                body_complete: (!body_complete).then_some(false),
             },
         };
         recover_guard(self.capture.lock())

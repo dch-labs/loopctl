@@ -67,9 +67,17 @@ fn test_the_name_message_in_the_withheld_list_withholds_nothing() {
         Some("ready"),
         "the text field rides the record unchanged"
     );
-    assert_eq!(
-        text("retries").as_deref(),
-        Some("3"),
-        "and so does the number field, as a number"
+    assert!(
+        matches!(
+            record
+                .attributes
+                .iter()
+                .find(|kv| kv.key == "retries")
+                .and_then(|kv| kv.value.as_ref())
+                .and_then(|value| value.value.as_ref()),
+            Some(Value::IntValue(3))
+        ),
+        "the number field rides the record as a number, not as a string of one: {:?}",
+        record.attributes
     );
 }

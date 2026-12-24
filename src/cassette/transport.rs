@@ -187,6 +187,14 @@ impl HttpTransport for ReplayTransport {
 /// a path with [`to_file`](Self::to_file), for one that wants the cassette
 /// written for it.
 ///
+/// A body the caller stops reading is recorded as far as it was read, and
+/// the recording says so with `body_complete: false`. That is how most
+/// streamed responses are recorded — a client drops the stream once the
+/// provider's terminal event has arrived — so it is a fact for whoever
+/// reads the cassette, not a fault: replay serves such a recording as it
+/// is, and what the recorder refuses is a cut-off the carrier itself
+/// reports as an error, which never becomes a recording at all.
+///
 /// # What a session retains
 ///
 /// The tee copies every response chunk as the caller polls it, and the
@@ -837,7 +845,7 @@ impl TeeBody {
     /// nothing to do.
     /// A refusal from the recorder — a binary body — is announced on stderr, a
     /// drop having no other channel.
-    fn record(&mut self) {
+    fn record(&mut self, complete: bool) {
         if self.recorded {
             return;
         }
@@ -852,6 +860,7 @@ impl TeeBody {
             self.status,
             &self.response_headers,
             &self.buffer,
+            complete,
         ) {
             self.slot.flush.recorder.refuse_exchange();
             announce(format_args!(
@@ -892,7 +901,7 @@ impl Stream for TeeBody {
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Ready(None) => {
-                this.record();
+                this.record(true);
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
@@ -902,7 +911,7 @@ impl Stream for TeeBody {
 
 impl Drop for TeeBody {
     fn drop(&mut self) {
-        self.record();
+        self.record(false);
     }
 }
 

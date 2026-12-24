@@ -847,10 +847,12 @@ impl LoopMemory for SqliteMemoryStore {
     /// (`run_blocking`), so waiting on the connection or a competing
     /// writer's lock never parks the executor that polled this future.
     /// A write under an id the store already holds replaces the entry and
-    /// clears that id's pending access stamps in the same transaction: a
-    /// replaced entry starts with no access history, so a stamp left by a
-    /// retrieval that saw the old content — or one nobody saw — never
-    /// counts for the new.
+    /// clears the access stamps pending for that id in the same transaction,
+    /// so a replaced entry starts with no access history. A retrieval that
+    /// selected the old content and reaches its stamp write after this
+    /// commit — from another store on the file — still lands a stamp on the
+    /// id, which the next consolidation then counts for the replacement;
+    /// the stamps carry no entry version to tell the two apart.
     fn store(
         &self,
         entry: MemoryEntry,
@@ -1290,6 +1292,13 @@ mod tests {
     where
         S: tracing::Subscriber,
     {
+        fn register_callsite(
+            &self,
+            _metadata: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::always()
+        }
+
         fn on_event(
             &self,
             event: &tracing::Event<'_>,
@@ -1349,6 +1358,10 @@ mod tests {
         let messages = Messages::default();
         {
             let _scoped = tracing::subscriber::set_default(messages.clone());
+            // A callsite's interest is cached process-wide from whichever
+            // thread first reaches it; without a subscriber that is "never",
+            // and the notice this test waits for would never be constructed.
+            tracing::callsite::rebuild_interest_cache();
             runtime.block_on(async {
                 let mut write = std::pin::pin!(SqliteMemoryStore::run_blocking(
                     std::sync::Arc::clone(&store.conn),
@@ -1517,6 +1530,9 @@ mod tests {
         let subscriber = tracing_subscriber::Registry::default().with(seen.clone());
         {
             let _scoped = tracing::subscriber::set_default(subscriber);
+            // As in the abandonment test: the callsite's interest was cached
+            // by whichever thread reached it first, maybe without a subscriber.
+            tracing::callsite::rebuild_interest_cache();
             let span = tracing::info_span!(target: "loopctl_sqlite", "the_callers_span");
             let _in = span.enter();
             runtime.block_on(store.retrieve("reaches", 5)).unwrap();
@@ -1554,6 +1570,10 @@ mod tests {
             let _scoped = tracing::subscriber::set_default(
                 tracing_subscriber::Registry::default().with(seen.clone()),
             );
+            // The commit event's callsite may already be cached as "never"
+            // by a test that reached it without a subscriber; rebuild so
+            // this one's subscriber decides.
+            tracing::callsite::rebuild_interest_cache();
             runtime.block_on(store.consolidate()).unwrap()
         };
         let events = seen.0.lock().unwrap();
@@ -1671,6 +1691,12 @@ mod tests {
 
     #[test]
     fn a_replaced_entry_starts_with_no_access_history() {
+        // The consolidation pass logs its statistics at a callsite a
+        // sibling test reads under its own subscriber; a callsite's interest
+        // is registered once, from the first thread to reach it, with that
+        // thread's dispatcher. Reaching it here with no dispatcher would
+        // cache "never" for the sibling, so this test keeps a dispatcher.
+        let _scoped = tracing::subscriber::set_default(tracing_subscriber::Registry::default());
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();

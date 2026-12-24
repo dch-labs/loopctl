@@ -1,9 +1,8 @@
 //! A field named in `withheld_fields` is dropped from an exported log
-//! record as it is from a span's — the logs bridge is a second egress path
-//! for event content, and the list governs both. The bridge reduces an event
-//! that records one to its message, every other field included, before the
-//! appender sees it; an event's message is the record's body and is never
-//! withheld.
+//! record as it is from a span's — and, as on a span, every other field stays:
+//! the bridge rebuilds the event without the withheld field before the
+//! appender sees it, where the field's name still exists. An event's message
+//! is the record's body and is never withheld.
 //!
 //! One `install` per binary: the global subscriber is set once per process.
 
@@ -82,8 +81,18 @@ fn test_a_withheld_field_name_leaves_no_log_record_attribute() {
         .unwrap_or_else(|| panic!("no record for the event reached the collector"));
     let attributes = attributes(record);
     assert!(
-        attributes.is_empty(),
-        "an event carrying a withheld field keeps only its message: no field rides the record, withheld or not: {attributes:?}"
+        !attributes.iter().any(|(key, _)| *key == "secret_attr"),
+        "a field named in withheld_fields is no log-record attribute: {attributes:?}"
+    );
+    assert!(
+        !attributes
+            .iter()
+            .any(|(_, value)| value.contains("s3cret-attribute-value")),
+        "and its value is in no attribute either: {attributes:?}"
+    );
+    assert!(
+        attributes.contains(&("plain_attr", "plain-value")),
+        "every other field rides the record, as a span keeps its other attributes: {attributes:?}"
     );
     assert!(
         format!("{record:?}").contains("a message that still says s3cret-attribute-value"),

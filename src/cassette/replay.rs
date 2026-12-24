@@ -583,7 +583,7 @@ impl ReplayIndex {
             routed.extend(bucket.iter().map(|position| (*position, origin_bound)));
         }
         if legacy_path != path {
-            let origin_bound = self.holds_several_origins(legacy_path);
+            let origin_bound = origin_required || self.holds_several_origins(legacy_path);
             for bucket in [
                 self.routes.get(&Route::of(method, legacy_path)),
                 self.routes.get(&Route::of("", legacy_path)),

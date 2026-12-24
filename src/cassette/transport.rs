@@ -994,14 +994,16 @@ impl Cassette {
         Self::from_env_with(path, inner, CassetteOptions::default())
     }
 
-    /// [`from_env`](Self::from_env) with the recorder told `options`.
+    /// [`from_env`](Self::from_env) with the transport told `options`.
     ///
-    /// The switch hands back an `Arc<dyn HttpTransport>`, so the recorder it
-    /// builds cannot be configured after the fact; the cap comes in here.
-    /// `record` builds it with
+    /// The switch hands back an `Arc<dyn HttpTransport>`, so the transport it
+    /// builds cannot be configured after the fact; the options come in here.
+    /// `record` reads `max_response_bytes` and builds the recorder with
     /// [`with_max_response_bytes`](RecordingTransport::with_max_response_bytes)
-    /// when `options.max_response_bytes` is set; `replay` and `off` ignore
-    /// `options`.
+    /// when it is set; `replay` reads `require_origin_match` and builds the
+    /// replay with
+    /// [`require_origin_match`](ReplayTransport::require_origin_match) when
+    /// it is set; `off` ignores both.
     ///
     /// # Errors
     ///

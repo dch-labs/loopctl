@@ -1874,6 +1874,45 @@ fn test_a_single_origin_route_can_be_held_to_its_host_on_request() {
 }
 
 #[test]
+fn test_a_strict_origin_holds_the_legacy_fallback_too() {
+    // A legacy recording keyed on a path the live reader keeps a trailing
+    // space on is reached through the legacy fallback, whose bucket a
+    // single-origin rule leaves unbound. Strict mode binds that bucket too:
+    // a request to the host the recording never spoke to is no route, while
+    // the recorded host is still served.
+    let fixture = "- when:\n    method: POST\n    path: \"https://host-a.example/v1 \"\n    origin: https://host-b.example\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: from b\n";
+    let headers = [
+        ("authorization", "any"),
+        ("content-type", "application/json"),
+    ];
+    let request = post("https://host-a.example/v1 ?x=1", &headers, "{}");
+    let portable =
+        ReplayIndex::new(CassetteFile::parse(fixture, "openai").expect("the text parses"));
+    let found = portable
+        .find(&request)
+        .expect("portable by default: the legacy fallback serves the other host's recording");
+    assert_eq!(found.then.body.as_deref(), Some("from b"));
+    let strict = ReplayIndex::new(CassetteFile::parse(fixture, "openai").expect("the text parses"))
+        .require_origin_match();
+    assert_eq!(
+        strict.find(&request),
+        Err(Miss::NoRoute),
+        "strict mode binds the legacy fallback: the other host's recording is no route"
+    );
+    let own = fixture.replace(
+        "origin: https://host-b.example",
+        "origin: https://host-a.example",
+    );
+    let strict_own =
+        ReplayIndex::new(CassetteFile::parse(&own, "openai").expect("the text parses"))
+            .require_origin_match();
+    let found = strict_own
+        .find(&request)
+        .expect("the recorded host is served under the same rule, through the same fallback");
+    assert_eq!(found.then.body.as_deref(), Some("from b"));
+}
+
+#[test]
 fn test_a_wildcard_from_a_third_host_does_not_answer_a_path_with_two_origins() {
     // A wildcard has no path of its own, but it does not slip past a path's
     // origin check by having none: on a path that recorded two hosts, a

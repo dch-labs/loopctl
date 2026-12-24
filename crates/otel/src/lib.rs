@@ -212,11 +212,17 @@ pub struct OtelConfig {
     /// hands every admitted event to the logs pipeline, its fields as the
     /// record's attributes and its message as the record's body, where
     /// before only spans left the process. `withheld_fields` is honoured on
-    /// both paths alike — a named field is dropped from a log record's
-    /// attributes as it is from a span's — but the message is the body, not
-    /// an attribute, and cannot be withheld by name: a host that relies on
-    /// the list keeps sensitive content out of event messages, or filters
-    /// those events at its subscriber, which is the host's own filter.
+    /// both paths alike: an event that records a named field is handed to
+    /// the pipeline with that field left out and every other kept, as a span
+    /// is — the appender renames as it goes, an error value leaving as
+    /// `exception.message` whatever field recorded it, so the bridge acts
+    /// at the event, where the name still exists. An event that records an
+    /// error value is kept as its message alone, since the bridge cannot
+    /// re-record an error under the appender's name. The message is the
+    /// body, not an attribute, and is never withheld — the name `message` in
+    /// the list is ignored: a host that relies on the list keeps sensitive
+    /// content out of event messages, or filters those events at its
+    /// subscriber, which is the host's own filter.
     #[cfg(feature = "logs")]
     pub logs: Option<LogsExport>,
 
@@ -271,12 +277,14 @@ pub struct OtelConfig {
     /// input, which is what this bridge did before the field existed; add
     /// a name to withhold more. An empty or whitespace-only name is ignored.
     /// With `logs` enabled the same name governs the logs path: an event
-    /// that records it is exported reduced to its message — every field of
-    /// that event goes, withheld or not, because the appender's record no
-    /// longer carries the name an error was recorded under — and a record
+    /// that records it is exported with that field left out and every other
+    /// kept, as a span is — except an event that records an error value,
+    /// which is exported as its message alone, because the appender's record
+    /// no longer carries the name an error was recorded under — and a record
     /// that reaches the pipeline carrying a withheld attribute by key is
-    /// rebuilt without it. An event's message is the record's body, not an
-    /// attribute, and stays the host's to keep clean.
+    /// rebuilt without it. The name `message` withholds nothing: an event's
+    /// message is the record's body, not an attribute, and stays the host's
+    /// to keep clean.
     ///
     /// The content switches are a second door for the same text: with
     /// [`loopctl::tracing_spans::set_turn_content_capture`] on, a turn span

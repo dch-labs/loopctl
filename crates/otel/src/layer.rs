@@ -788,71 +788,143 @@ impl tracing::field::Visit for OutcomeProbe {
     }
 }
 
-/// Run `with_event` on `event`, or on a copy of it reduced to its message
-/// when it records a field named in `withheld`.
+/// Run `with_event` on `event`, or on a copy of it with every field named in
+/// `withheld` left out when it records one.
 ///
 /// The one place a withheld field can be dropped by its tracing name: the
 /// appender renames as it goes — an error value leaves as `exception.message`
 /// whatever field recorded it — so a filter on the record's attributes
 /// cannot see the name, and a withheld field recorded as an error would
-/// export its text. An event that carries one keeps its metadata, its
-/// parent, and its message; every other field goes, withheld or not, since
-/// a visitor cannot hold on to a field's value past the visit to rebuild
-/// the rest. An event that carries none is handed over as it is.
+/// export its text. The copy keeps the event's metadata, its parent, and
+/// every other field with its text, as a span keeps its other attributes;
+/// the name `message` is never withheld, since the message is the record's
+/// body. An event that records an error value is the one exception: a
+/// visitor cannot hold an error past the visit to re-record it under the
+/// appender's name, so such an event keeps its message alone. An event that
+/// records none of the names is handed over as it is.
 #[cfg(feature = "logs")]
 fn with_event_without_withheld<R>(
     event: &tracing::Event<'_>,
     withheld: &[String],
     with_event: impl FnOnce(&tracing::Event<'_>) -> R,
 ) -> R {
-    if withheld.is_empty() {
+    let names: Vec<&str> = withheld
+        .iter()
+        .map(String::as_str)
+        .filter(|name| *name != "message")
+        .collect();
+    if names.is_empty() {
         return with_event(event);
     }
     let mut probe = WithheldProbe {
-        withheld,
+        withheld: &names,
         carries_withheld: false,
-        message: None,
+        kept: Vec::new(),
+        records_an_error: false,
     };
     event.record(&mut probe);
     if !probe.carries_withheld {
         return with_event(event);
     }
-    let message = (!withheld.iter().any(|name| name == "message"))
-        .then_some(probe.message.as_deref())
-        .flatten();
     let metadata = event.metadata();
     let values: Vec<Option<&dyn tracing::field::Value>> = metadata
         .fields()
         .iter()
         .map(|field| {
-            (field.name() == "message")
-                .then(|| {
-                    message
-                        .as_ref()
-                        .map(|message| message as &dyn tracing::field::Value)
-                })
-                .flatten()
+            if probe.records_an_error && field.name() != "message" {
+                return None;
+            }
+            probe
+                .kept
+                .iter()
+                .find(|(name, _)| *name == field.name())
+                .map(|(_, value)| value.as_value())
         })
         .collect();
     let fields = metadata.fields().value_set_all(&values);
-    let reduced = match (event.is_root(), event.parent()) {
+    let rebuilt = match (event.is_root(), event.parent()) {
         (true, _) => tracing::Event::new_child_of(None, metadata, &fields),
         (false, Some(parent)) => tracing::Event::new_child_of(parent.clone(), metadata, &fields),
         _ => tracing::Event::new(metadata, &fields),
     };
-    with_event(&reduced)
+    with_event(&rebuilt)
 }
 
-/// Whether an event records a withheld field, and what its message says.
+/// A field value as the event recorded it, kept as text or as its number so
+/// a rebuilt event can record it back.
 ///
-/// A visitor can only look: each value lives for the call, so the message
-/// is copied as it passes and nothing else is kept.
+/// Strings and debug renderings are copied as text — the appender exports
+/// both as text — and the numbers and booleans copy as themselves.
 #[cfg(feature = "logs")]
-struct WithheldProbe<'w> {
+enum KeptValue {
+    /// A `&str` or `Debug` field, as text.
+    ///
+    /// Recorded back through `record_str`, so the rebuilt event carries the
+    /// same text the appender would have formatted from the original.
+    Text(String),
+
+    /// An `i64` field.
+    ///
+    /// Recorded back through `record_i64`, so the rebuilt event carries the
+    /// number and not a string of it.
+    I64(i64),
+
+    /// A `u64` field.
+    ///
+    /// Recorded back through `record_u64`, as a number.
+    U64(u64),
+
+    /// An `i128` field.
+    ///
+    /// Recorded back through `record_i128`, as a number.
+    I128(i128),
+
+    /// A `u128` field.
+    ///
+    /// Recorded back through `record_u128`, as a number.
+    U128(u128),
+
+    /// An `f64` field.
+    ///
+    /// Recorded back through `record_f64`, as a number.
+    F64(f64),
+
+    /// A `bool` field.
+    ///
+    /// Recorded back through `record_bool`, as a boolean.
+    Bool(bool),
+}
+
+#[cfg(feature = "logs")]
+impl KeptValue {
+    /// The kept value as a `Value` a rebuilt event can record.
+    ///
+    /// A reference into the kept value itself, so the rebuilt event's field
+    /// set borrows the probe's copies for as long as it lives.
+    fn as_value(&self) -> &dyn tracing::field::Value {
+        match self {
+            Self::Text(text) => text,
+            Self::I64(value) => value,
+            Self::U64(value) => value,
+            Self::I128(value) => value,
+            Self::U128(value) => value,
+            Self::F64(value) => value,
+            Self::Bool(value) => value,
+        }
+    }
+}
+
+/// Whether an event records a withheld field, and every field it kept.
+///
+/// A visitor can only look: each value lives for the call, so what it keeps
+/// is a copy, and an error value — which cannot be copied — is only noted.
+#[cfg(feature = "logs")]
+struct WithheldProbe<'w, 'a> {
     /// The names withheld, matched against each recorded field's name.
     ///
-    /// Borrowed from the layer for the length of one visit.
-    withheld: &'w [String],
+    /// Borrowed from the layer for the length of one visit, with `message`
+    /// already left out of it.
+    withheld: &'w [&'a str],
 
     /// Whether a recorded field is named in `withheld`.
     ///
@@ -860,31 +932,33 @@ struct WithheldProbe<'w> {
     /// type — the name is all the probe can judge.
     carries_withheld: bool,
 
-    /// The event's message, copied, if it recorded one.
+    /// The recorded fields not named in `withheld`, in record order.
     ///
-    /// The only value the probe keeps: everything else goes with the
-    /// event's fields once a withheld name is found.
-    message: Option<String>,
+    /// The rebuilt event's fields are looked up here by name, in the order
+    /// the callsite lists them, so a field the event never recorded is
+    /// simply absent from the copy too.
+    kept: Vec<(&'a str, KeptValue)>,
+
+    /// Whether the event recorded an error value, which cannot be rebuilt.
+    ///
+    /// Decides between the full rebuild and the message alone: an error
+    /// would have to be re-recorded under the appender's own name, and no
+    /// visitor can hold one past the visit.
+    records_an_error: bool,
 }
 
 #[cfg(feature = "logs")]
-impl tracing::field::Visit for WithheldProbe<'_> {
+impl tracing::field::Visit for WithheldProbe<'_, '_> {
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        if self.withheld.iter().any(|name| name == field.name()) {
-            self.carries_withheld = true;
-        }
-        if field.name() == "message" {
-            self.message = Some(value.to_string());
-        }
+        self.note(field);
+        self.kept
+            .push((field.name(), KeptValue::Text(value.to_string())));
     }
 
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        if self.withheld.iter().any(|name| name == field.name()) {
-            self.carries_withheld = true;
-        }
-        if field.name() == "message" {
-            self.message = Some(format!("{value:?}"));
-        }
+        self.note(field);
+        self.kept
+            .push((field.name(), KeptValue::Text(format!("{value:?}"))));
     }
 
     fn record_error(
@@ -892,45 +966,49 @@ impl tracing::field::Visit for WithheldProbe<'_> {
         field: &tracing::field::Field,
         _value: &(dyn std::error::Error + 'static),
     ) {
-        if self.withheld.iter().any(|name| name == field.name()) {
-            self.carries_withheld = true;
-        }
+        self.note(field);
+        self.records_an_error = true;
     }
 
-    fn record_i64(&mut self, field: &tracing::field::Field, _value: i64) {
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
         self.note(field);
+        self.kept.push((field.name(), KeptValue::I64(value)));
     }
 
-    fn record_u64(&mut self, field: &tracing::field::Field, _value: u64) {
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
         self.note(field);
+        self.kept.push((field.name(), KeptValue::U64(value)));
     }
 
-    fn record_i128(&mut self, field: &tracing::field::Field, _value: i128) {
+    fn record_i128(&mut self, field: &tracing::field::Field, value: i128) {
         self.note(field);
+        self.kept.push((field.name(), KeptValue::I128(value)));
     }
 
-    fn record_u128(&mut self, field: &tracing::field::Field, _value: u128) {
+    fn record_u128(&mut self, field: &tracing::field::Field, value: u128) {
         self.note(field);
+        self.kept.push((field.name(), KeptValue::U128(value)));
     }
 
-    fn record_f64(&mut self, field: &tracing::field::Field, _value: f64) {
+    fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
         self.note(field);
+        self.kept.push((field.name(), KeptValue::F64(value)));
     }
 
-    fn record_bool(&mut self, field: &tracing::field::Field, _value: bool) {
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
         self.note(field);
+        self.kept.push((field.name(), KeptValue::Bool(value)));
     }
 }
 
 #[cfg(feature = "logs")]
-impl WithheldProbe<'_> {
-    /// Note a field recorded by value: only its name can be withheld.
+impl WithheldProbe<'_, '_> {
+    /// Note a recorded field's name against the withheld ones.
     ///
     /// The numbers and the booleans share this path; strings, debug values,
-    /// and errors have their own, since the message is read off the first
-    /// two.
+    /// and errors have their own, since each is also copied or noted.
     fn note(&mut self, field: &tracing::field::Field) {
-        if self.withheld.iter().any(|name| name == field.name()) {
+        if self.withheld.iter().any(|name| *name == field.name()) {
             self.carries_withheld = true;
         }
     }

@@ -819,3 +819,60 @@ async fn a_warning_raised_inside_the_blocking_worker_reaches_a_scoped_subscriber
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test]
+async fn an_older_database_gains_the_generation_columns_on_open() {
+    // A file written before rows and stamps carried a generation keeps its
+    // shape through `CREATE TABLE IF NOT EXISTS`; opening it adds the column
+    // to both tables with the default a fresh file would have, and nothing
+    // in the file is lost.
+    let dir = temp_dir("older-database");
+    let path = dir.join("memory.db");
+    {
+        let old = rusqlite::Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE memory_entries (
+                id TEXT PRIMARY KEY, category TEXT NOT NULL, memory TEXT NOT NULL,
+                tags TEXT NOT NULL, created_at INTEGER NOT NULL, relevance REAL NOT NULL,
+                access_count INTEGER NOT NULL, validated INTEGER NOT NULL,
+                last_accessed INTEGER, last_decayed INTEGER);
+             CREATE TABLE access_stamps (id TEXT PRIMARY KEY, stamped_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+        let columns: i64 = old
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('memory_entries')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 10, "the old table has no generation column");
+    }
+    let store = SqliteMemoryStore::open(&path).unwrap();
+    let columns = |table: &str| -> i64 {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row(
+                &format!("SELECT COUNT(*) FROM pragma_table_info('{table}')"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(columns("memory_entries"), 11);
+    assert_eq!(columns("access_stamps"), 3);
+    drop(SqliteMemoryStore::open(&path).unwrap());
+    assert_eq!(columns("memory_entries"), 11, "a second open adds nothing");
+    store
+        .store(MemoryEntry::new(
+            MemoryCategory::Fact,
+            "a row in the migrated file",
+        ))
+        .await
+        .unwrap();
+    store.consolidate().await.unwrap();
+    let kept = store.retrieve("migrated", 5).await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].access_count, 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

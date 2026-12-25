@@ -229,11 +229,33 @@ impl Recorder {
     /// must be consistent across the whole file; the recorder holds the raw
     /// exchanges until then.
     /// The recorder itself is left as it was, so a host can finish more than
-    /// once.
+    /// once. The file is returned whatever the refusals: a host that will
+    /// inspect it wants it; a host handing a live recording straight to
+    /// replay wants [`finish_checked`](Self::finish_checked) instead.
     #[must_use]
     pub fn finish(&self) -> CassetteFile {
         let interactions = recover_guard(self.capture.lock()).interactions.clone();
         self.scrubbed(interactions)
+    }
+
+    /// The scrubbed cassette so far, when the capture is whole — the
+    /// in-memory handoff to replay.
+    ///
+    /// One read: the refusal count and the exchanges are taken under the
+    /// capture's lock together, so the file returned is exactly the file
+    /// [`write`](Self::write) would have published. A
+    /// [`refusals`](Self::refusals) check followed by [`finish`](Self::finish)
+    /// is two reads, and a refusal is free to land between them — so a host
+    /// handing a live recording to
+    /// [`ReplayTransport`](crate::cassette::ReplayTransport) hands it this.
+    ///
+    /// # Errors
+    ///
+    /// [`CassetteError::IncompleteCapture`] with the refusals so far, when
+    /// there are any; nothing is cloned or scrubbed then.
+    pub fn finish_checked(&self) -> Result<CassetteFile, CassetteError> {
+        self.complete_snapshot()
+            .map_err(|refused| CassetteError::IncompleteCapture { refused })
     }
 
     /// The exchanges as they stand, provided the capture is complete.

@@ -1914,6 +1914,31 @@ fn test_a_strict_origin_holds_the_legacy_fallback_too() {
 }
 
 #[test]
+fn test_an_explicit_body_complete_true_round_trips_as_written() {
+    // `Some(true)` means what `None` means, and the recorder never writes
+    // it — but a file that carries it keeps it through parsing and back, so
+    // a hand-edited cassette is not rewritten behind its author's back.
+    let fixture = "- when:\n    method: POST\n    path: /v1\n    header:\n    - name: content-type\n      value: application/json\n    body: '{}'\n  then:\n    status: 200\n    body: whole\n    body_complete: true\n";
+    let file = CassetteFile::parse(fixture, "openai").expect("the text parses");
+    assert_eq!(file.interactions[0].then.body_complete, Some(true));
+    let text = file.to_yaml().expect("the file writes back");
+    assert!(
+        text.contains("body_complete: true"),
+        "an explicit true stays in the file as written: {text}"
+    );
+    let without = fixture.replace("    body_complete: true\n", "");
+    let file = CassetteFile::parse(&without, "openai").expect("the text parses");
+    assert_eq!(file.interactions[0].then.body_complete, None);
+    assert!(
+        !file
+            .to_yaml()
+            .expect("writes back")
+            .contains("body_complete"),
+        "and an absent field stays absent"
+    );
+}
+
+#[test]
 fn test_a_wildcard_from_a_third_host_does_not_answer_a_path_with_two_origins() {
     // A wildcard has no path of its own, but it does not slip past a path's
     // origin check by having none: on a path that recorded two hosts, a

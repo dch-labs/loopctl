@@ -25,6 +25,7 @@ pub const CREATE_CORE_TABLE: &str = "CREATE TABLE IF NOT EXISTS memory_entries (
     validated     INTEGER NOT NULL,
     last_accessed INTEGER,
     last_decayed  INTEGER
+    generation    INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_memory_relevance ON memory_entries(relevance);
 CREATE INDEX IF NOT EXISTS idx_memory_category  ON memory_entries(category);";
@@ -51,5 +52,36 @@ pub const CREATE_FTS_TABLE: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS memory_ft
 /// be lost to a retrieve racing a consolidate.
 pub const CREATE_STAMPS_TABLE: &str = "CREATE TABLE IF NOT EXISTS access_stamps (
     id         TEXT PRIMARY KEY,
-    stamped_at INTEGER NOT NULL
+    stamped_at INTEGER NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 0
 );";
+
+/// Add `column` to `table` when a database written before the column
+/// existed is opened, so a file never has to be recreated to be read.
+///
+/// `CREATE TABLE IF NOT EXISTS` leaves an older table's shape alone, so
+/// every column the engine has gained since the file was made is added here
+/// with the default the fresh table would have given it.
+///
+/// # Errors
+///
+/// The table cannot be inspected, or the alteration is refused.
+pub fn add_missing_column(
+    conn: &rusqlite::Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<(), rusqlite::Error> {
+    let present = conn
+        .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+        .and_then(|mut statement| {
+            let names = statement.query_map([], |row| row.get::<_, String>(0))?;
+            Ok(names.filter_map(Result::ok).any(|name| name == column))
+        })?;
+    if present {
+        return Ok(());
+    }
+    conn.execute_batch(&format!(
+        "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+    ))
+}

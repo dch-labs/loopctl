@@ -192,8 +192,9 @@ pub struct ThenSpec {
     /// the body is a prefix — how most streamed responses are recorded, a
     /// client dropping the stream once the provider's terminal event has
     /// arrived. Replay serves such a recording as it is; the marker is for
-    /// whoever reads the cassette. `Some(true)` reads as `None`, and is
-    /// never written.
+    /// whoever reads the cassette. `Some(true)` means what `None` means;
+    /// the recorder never writes it, though a file that carries it keeps
+    /// it through parsing and serialization unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_complete: Option<bool>,
 }

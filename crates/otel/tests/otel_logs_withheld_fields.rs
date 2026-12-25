@@ -61,6 +61,7 @@ fn test_a_withheld_field_name_leaves_no_log_record_attribute() {
         plain_attr = "plain-value",
         payload = &b"\x01\x02\x03"[..],
         retries = 3_u64,
+        enormous = u64::MAX,
         "a message that still says s3cret-attribute-value"
     );
     drop(entered_guard);
@@ -119,6 +120,18 @@ fn test_a_withheld_field_name_leaves_no_log_record_attribute() {
             Some(Value::IntValue(3))
         ),
         "a number field is still a number after the rebuild, not a string of one: {attributes:?}"
+    );
+    assert!(
+        matches!(
+            record
+                .attributes
+                .iter()
+                .find(|kv| kv.key == "enormous")
+                .and_then(|kv| kv.value.as_ref())
+                .and_then(|value| value.value.as_ref()),
+            Some(Value::StringValue(text)) if text == "18446744073709551615"
+        ),
+        "a u64 above i64::MAX is text on every path, the appender's attribute type being signed: {attributes:?}"
     );
     assert!(
         format!("{record:?}").contains("a message that still says s3cret-attribute-value"),

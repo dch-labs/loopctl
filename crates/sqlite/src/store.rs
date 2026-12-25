@@ -16,13 +16,13 @@
 //! run on the polling thread, as they always did.
 
 use crate::error::SqliteMemoryError;
-use crate::schema::{CREATE_CORE_TABLE, CREATE_FTS_TABLE, CREATE_STAMPS_TABLE};
+use crate::schema::{CREATE_CORE_TABLE, CREATE_FTS_TABLE, CREATE_STAMPS_TABLE, add_missing_column};
 use loopctl::error::{LoopError, recover_guard};
 use loopctl::memory::LoopMemory;
 use loopctl::memory::consolidate::{ConsolidationConfig, consolidate_entries};
 use loopctl::memory::entry::{ConsolidationStats, MemoryCategory, MemoryEntry};
 use loopctl::memory::score::score_entry;
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::{BinaryHeap, HashMap};
 use std::future::Future;
 use std::path::Path;
@@ -287,6 +287,20 @@ impl SqliteMemoryStore {
             .map_err(SqliteMemoryError::from)?;
         conn.execute_batch(CREATE_STAMPS_TABLE)
             .map_err(SqliteMemoryError::from)?;
+        add_missing_column(
+            conn,
+            "memory_entries",
+            "generation",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
+        .map_err(SqliteMemoryError::from)?;
+        add_missing_column(
+            conn,
+            "access_stamps",
+            "generation",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
+        .map_err(SqliteMemoryError::from)?;
         Ok(())
     }
 
@@ -409,20 +423,22 @@ impl SqliteMemoryStore {
         trimmed: &str,
         words: &[&str],
         limit: usize,
-    ) -> Result<Vec<(bool, MemoryEntry)>, SqliteMemoryError> {
-        let sql = format!("SELECT {ENTRY_COLUMNS} FROM memory_entries ORDER BY rowid");
+    ) -> Result<Vec<(bool, MemoryEntry, i64)>, SqliteMemoryError> {
+        let sql = format!("SELECT {ENTRY_COLUMNS}, generation FROM memory_entries ORDER BY rowid");
         let mut statement = conn.prepare(&sql).map_err(SqliteMemoryError::from)?;
         let mut rows = statement.query([]).map_err(SqliteMemoryError::from)?;
         let mut heap: BinaryHeap<Ranked> = BinaryHeap::new();
         let mut order: usize = 0;
         while let Some(row) = rows.next().map_err(SqliteMemoryError::from)? {
             let raw = read_entry_row(row).map_err(SqliteMemoryError::from)?;
+            let generation = row.get(10).map_err(SqliteMemoryError::from)?;
             let entry = decode_entry(&raw)?;
             let (score, matched) = score_entry(&entry, trimmed, words);
             heap.push(Ranked {
                 score,
                 order,
                 matched,
+                generation,
                 entry,
             });
             if heap.len() > limit {
@@ -439,27 +455,35 @@ impl SqliteMemoryStore {
         });
         Ok(ranked
             .into_iter()
-            .map(|candidate| (candidate.matched, candidate.entry))
+            .map(|candidate| (candidate.matched, candidate.entry, candidate.generation))
             .collect())
     }
 
-    /// Load every entry, in insertion (rowid) order.
+    /// Load every entry with its row's generation, in insertion (rowid)
+    /// order.
     ///
     /// Insertion order is what the flat backends' stable sort ties break
     /// on, so loading in rowid order keeps equal-score ordering
-    /// identical across backends.
+    /// identical across backends. The generation rides beside each entry
+    /// so a consolidation pass can count only the stamps that saw the
+    /// content now stored, and rewrite each survivor at its own generation.
     ///
     /// # Errors
     ///
     /// The SELECT fails, or any stored row does not decode into a valid
     /// entry (first malformed row wins).
-    fn load_all_entries(conn: &Connection) -> Result<Vec<MemoryEntry>, SqliteMemoryError> {
-        let sql = format!("SELECT {ENTRY_COLUMNS} FROM memory_entries ORDER BY rowid");
+    fn load_all_entries(conn: &Connection) -> Result<Vec<(MemoryEntry, i64)>, SqliteMemoryError> {
+        let sql = format!("SELECT {ENTRY_COLUMNS}, generation FROM memory_entries ORDER BY rowid");
         let mut statement = conn.prepare(&sql).map_err(SqliteMemoryError::from)?;
         let rows = statement
-            .query_map([], read_entry_row)
+            .query_map([], |row| Ok((read_entry_row(row)?, row.get::<_, i64>(10)?)))
             .map_err(SqliteMemoryError::from)?;
-        collect_decoded(rows)
+        let mut entries = Vec::new();
+        for row in rows {
+            let (raw, generation) = row.map_err(SqliteMemoryError::from)?;
+            entries.push((decode_entry(&raw)?, generation));
+        }
+        Ok(entries)
     }
 
     /// Record retrieval access stamps as pending rows in the database.
@@ -474,17 +498,20 @@ impl SqliteMemoryStore {
     /// checkout as the read that chose them. They take the database's
     /// write lock first, and a retrieval its caller abandoned while it
     /// waited for that lock writes none: an access nobody received is
-    /// not an access.
+    /// not an access. Each stamp carries the generation of the row its
+    /// retrieval read, so a stamp that lands after another connection
+    /// replaced the entry under the same id never counts for the
+    /// replacement.
     ///
     /// # Errors
     ///
     /// The transaction or the upsert statement fails.
     fn record_access_stamps(
         conn: &mut Connection,
-        ids: &[Uuid],
+        accesses: &[(Uuid, i64)],
         abandoned: &AtomicBool,
     ) -> Result<(), SqliteMemoryError> {
-        if ids.is_empty() {
+        if accesses.is_empty() {
             return Ok(());
         }
         let Some(tx) = Self::write_lock_or_abandoned(conn, abandoned)? else {
@@ -498,25 +525,52 @@ impl SqliteMemoryStore {
         {
             let mut statement = tx
                 .prepare(
-                    "INSERT INTO access_stamps (id, stamped_at) VALUES (?1, ?2) \
-                     ON CONFLICT(id) DO UPDATE SET stamped_at = max(stamped_at, excluded.stamped_at)",
+                    "INSERT INTO access_stamps (id, stamped_at, generation) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(id) DO UPDATE SET \
+                       stamped_at = max(stamped_at, excluded.stamped_at), \
+                       generation = max(generation, excluded.generation)",
                 )
                 .map_err(SqliteMemoryError::from)?;
-            for id in ids {
+            for (id, generation) in accesses {
                 statement
-                    .execute(params![id.to_string(), now])
+                    .execute(params![id.to_string(), now, generation])
                     .map_err(SqliteMemoryError::from)?;
             }
         }
         tx.commit().map_err(SqliteMemoryError::from)
     }
 
+    /// The generation a store of `id` writes: zero for an id the table
+    /// does not hold, the row's generation plus one for a replacement.
+    ///
+    /// Read inside the replacement's own transaction, under the write
+    /// lock, so no two stores of the same id can compute the same
+    /// generation, and a stamp carrying any earlier generation no longer
+    /// matches the row.
+    ///
+    /// # Errors
+    ///
+    /// The SELECT fails.
+    fn next_generation(tx: &Connection, id: Uuid) -> Result<i64, SqliteMemoryError> {
+        let previous = tx
+            .query_row(
+                "SELECT generation FROM memory_entries WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(SqliteMemoryError::from)?;
+        Ok(previous.map_or(0, |previous| previous.saturating_add(1)))
+    }
+
     /// Clear `id`'s pending access stamps, inside the transaction that
     /// replaces its entry.
     ///
-    /// Stamps are keyed by id alone, so without this a replacement under the
-    /// same id would inherit the old content's access recency and count —
-    /// retention credit for content that may never have been delivered.
+    /// Stamps are keyed by id, so a replacement under the same id would
+    /// otherwise inherit the old content's pending access recency and
+    /// count. The generation on every stamp is the backstop for one that
+    /// lands after this commit: consolidation counts it only if it
+    /// carries the replacement's generation, which it cannot.
     ///
     /// # Errors
     ///
@@ -532,26 +586,34 @@ impl SqliteMemoryStore {
     /// The caller holds the transaction, so the load and the consume
     /// delete see the same snapshot: a stamp committed before this pass
     /// is folded and deleted, one committed after survives as a row for
-    /// the next pass — no stamp can be lost in between.
+    /// the next pass — no stamp can be lost in between. Each stamp comes
+    /// back with the generation of the row it saw, for the pass to count
+    /// it only against a row still at that generation.
     ///
     /// # Errors
     ///
     /// The SELECT fails, or a stamp row holds an unreadable id.
-    fn load_access_stamps(tx: &Connection) -> Result<HashMap<Uuid, SystemTime>, SqliteMemoryError> {
+    fn load_access_stamps(
+        tx: &Connection,
+    ) -> Result<HashMap<Uuid, (SystemTime, i64)>, SqliteMemoryError> {
         let mut statement = tx
-            .prepare("SELECT id, stamped_at FROM access_stamps")
+            .prepare("SELECT id, stamped_at, generation FROM access_stamps")
             .map_err(SqliteMemoryError::from)?;
         let rows = statement
             .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
             })
             .map_err(SqliteMemoryError::from)?;
         let mut stamps = HashMap::new();
         for row in rows {
-            let (id, stamped_at) = row.map_err(SqliteMemoryError::from)?;
+            let (id, stamped_at, generation) = row.map_err(SqliteMemoryError::from)?;
             let id = Uuid::parse_str(&id)
                 .map_err(|e| SqliteMemoryError::InvalidEntry(format!("stamp id: {e}")))?;
-            stamps.insert(id, millis_to_time(stamped_at));
+            stamps.insert(id, (millis_to_time(stamped_at), generation));
         }
         Ok(stamps)
     }
@@ -571,20 +633,27 @@ impl SqliteMemoryStore {
     /// append. The FTS
     /// row is deleted-then-inserted by the same id —
     /// the standalone index is keyed by UUID, not by the core table's
-    /// rowid, which `INSERT OR REPLACE` would change.
+    /// rowid, which `INSERT OR REPLACE` would change. The row's
+    /// `generation` is written as given: a store that replaces an entry
+    /// under its id passes the previous generation plus one, and a
+    /// consolidation pass passes each survivor's own.
     ///
     /// # Errors
     ///
     /// Either statement fails, or the entry's tags or category cannot
     /// be serialized.
-    fn insert_entry(tx: &Connection, entry: &MemoryEntry) -> Result<(), SqliteMemoryError> {
+    fn insert_entry(
+        tx: &Connection,
+        entry: &MemoryEntry,
+        generation: i64,
+    ) -> Result<(), SqliteMemoryError> {
         let tags = serde_json::to_string(&entry.tags).map_err(SqliteMemoryError::from)?;
         let category = category_name(entry.category)?;
         tx.execute(
             "INSERT OR REPLACE INTO memory_entries \
              (id, category, memory, tags, created_at, relevance, access_count, validated, \
-              last_accessed, last_decayed) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+              last_accessed, last_decayed, generation) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 entry.id.to_string(),
                 category,
@@ -596,6 +665,7 @@ impl SqliteMemoryStore {
                 i64::from(entry.validated),
                 entry.last_accessed.map(time_to_millis),
                 entry.last_decayed.map(time_to_millis),
+                generation,
             ],
         )
         .map_err(SqliteMemoryError::from)?;
@@ -638,6 +708,12 @@ struct Ranked {
     /// Carried out beside the entry so `retrieve` stamps exactly the
     /// delivered entries that matched, as the flat backends do.
     matched: bool,
+
+    /// The generation of the row the entry was read from.
+    ///
+    /// Written into the entry's access stamp, so a stamp only ever counts
+    /// for the content the retrieval actually saw.
+    generation: i64,
 
     /// The decoded entry itself.
     ///
@@ -724,24 +800,6 @@ fn read_entry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EntryRow> {
         last_accessed: row.get(8)?,
         last_decayed: row.get(9)?,
     })
-}
-
-/// Decode raw rows into entries, surfacing the first malformed row.
-///
-/// # Errors
-///
-/// The row iteration fails, or any row does not decode into a valid
-/// entry.
-fn collect_decoded<F>(
-    rows: rusqlite::MappedRows<'_, F>,
-) -> Result<Vec<MemoryEntry>, SqliteMemoryError>
-where
-    F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<EntryRow>,
-{
-    let raw = rows
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(SqliteMemoryError::from)?;
-    raw.iter().map(decode_entry).collect()
 }
 
 /// Decode one raw row into a [`MemoryEntry`].
@@ -846,13 +904,14 @@ impl LoopMemory for SqliteMemoryStore {
     /// never commits; the transaction runs off the polling thread
     /// (`run_blocking`), so waiting on the connection or a competing
     /// writer's lock never parks the executor that polled this future.
-    /// A write under an id the store already holds replaces the entry and
-    /// clears the access stamps pending for that id in the same transaction,
-    /// so a replaced entry starts with no access history. A retrieval that
-    /// selected the old content and reaches its stamp write after this
-    /// commit — from another store on the file — still lands a stamp on the
-    /// id, which the next consolidation then counts for the replacement;
-    /// the stamps carry no entry version to tell the two apart.
+    /// A write under an id the store already holds replaces the entry,
+    /// clears the access stamps pending for that id, and moves the row to
+    /// the next generation, all in the same transaction, so a replaced
+    /// entry starts with no access history. Every stamp carries the
+    /// generation its retrieval read, and consolidation counts a stamp only
+    /// against a row still at that generation: a retrieval that selected
+    /// the old content and stamps after this commit — from another store on
+    /// the file — lands a stamp the replacement never gets credit for.
     fn store(
         &self,
         entry: MemoryEntry,
@@ -863,7 +922,8 @@ impl LoopMemory for SqliteMemoryStore {
                 let Some(tx) = Self::write_lock_or_abandoned(conn, abandoned)? else {
                     return Err(Self::abandoned_before_write_lock());
                 };
-                Self::insert_entry(&tx, &entry)?;
+                let generation = Self::next_generation(&tx, entry.id)?;
+                Self::insert_entry(&tx, &entry, generation)?;
                 Self::clear_access_stamps(&tx, entry.id)?;
                 tx.commit().map_err(SqliteMemoryError::from)?;
                 Ok(())
@@ -885,7 +945,8 @@ impl LoopMemory for SqliteMemoryStore {
     /// [`InMemoryStore`](loopctl::memory::builtin::InMemoryStore)
     /// (and, under loopctl's `file_memory` feature,
     /// `FileMemoryStore`) — then stamps the access log for delivered
-    /// query-matched entries — unless the caller abandoned the retrieval
+    /// query-matched entries, each stamp carrying the generation of the
+    /// row its retrieval read — unless the caller abandoned the retrieval
     /// before the stamps took the write lock, in which case none are
     /// written. Reading, scoring, and stamping all run off the polling
     /// thread (`run_blocking`), so a busy database never parks an executor
@@ -904,15 +965,15 @@ impl LoopMemory for SqliteMemoryStore {
             Self::run_blocking(conn, move |conn, abandoned| {
                 let word_refs: Vec<&str> = words.iter().map(String::as_str).collect();
                 let selected = Self::top_entries(conn, &trimmed, &word_refs, limit)?;
-                let stamped: Vec<Uuid> = selected
+                let stamped: Vec<(Uuid, i64)> = selected
                     .iter()
-                    .filter(|(matched, _)| *matched)
-                    .map(|(_, entry)| entry.id)
+                    .filter(|(matched, _, _)| *matched)
+                    .map(|(_, entry, generation)| (entry.id, *generation))
                     .collect();
                 if let Err(error) = Self::record_access_stamps(conn, &stamped, abandoned) {
                     tracing::warn!(%error, "recording access stamps failed; best-effort");
                 }
-                Ok(selected.into_iter().map(|(_, entry)| entry).collect())
+                Ok(selected.into_iter().map(|(_, entry, _)| entry).collect())
             })
             .await
         })
@@ -933,7 +994,11 @@ impl LoopMemory for SqliteMemoryStore {
     /// concurrent writer's commit either precedes this pass or follows
     /// it, so a stamp can never be lost to a retrieve racing this pass —
     /// it is either folded here or survives as a row for the next pass.
-    /// A pass whose caller abandoned it while it waited for that lock
+    /// A stamp counts only for a row still at the generation the stamp
+    /// saw, so one that a retrieval of replaced content landed late never
+    /// credits the replacement; the survivors are rewritten at their own
+    /// generations, so a stamp racing this pass keeps its meaning. A pass
+    /// whose caller abandoned it while it waited for that lock
     /// rewrites nothing. One whose caller drops its future *after* the
     /// lock was taken still commits — its prunes and merges are durable —
     /// and its statistics reach that caller no more; no call retrieves
@@ -954,13 +1019,19 @@ impl LoopMemory for SqliteMemoryStore {
                 let Some(tx) = Self::write_lock_or_abandoned(conn, abandoned)? else {
                     return Err(Self::abandoned_before_write_lock());
                 };
-                let mut entries = Self::load_all_entries(&tx)?;
+                let loaded = Self::load_all_entries(&tx)?;
                 let stamps = Self::load_access_stamps(&tx)?;
-                for entry in &mut entries {
-                    if let Some(stamp) = stamps.get(&entry.id) {
+                let mut generations: HashMap<Uuid, i64> = HashMap::new();
+                let mut entries = Vec::with_capacity(loaded.len());
+                for (mut entry, generation) in loaded {
+                    if let Some((stamp, seen)) = stamps.get(&entry.id)
+                        && *seen == generation
+                    {
                         entry.last_accessed = entry.last_accessed.max(Some(*stamp));
                         entry.access_count = entry.access_count.saturating_add(1);
                     }
+                    generations.insert(entry.id, generation);
+                    entries.push(entry);
                 }
                 tx.execute("DELETE FROM access_stamps", [])
                     .map_err(SqliteMemoryError::from)?;
@@ -970,7 +1041,8 @@ impl LoopMemory for SqliteMemoryStore {
                 tx.execute("DELETE FROM memory_fts", [])
                     .map_err(SqliteMemoryError::from)?;
                 for entry in &entries {
-                    Self::insert_entry(&tx, entry)?;
+                    let generation = generations.get(&entry.id).copied().unwrap_or_default();
+                    Self::insert_entry(&tx, entry, generation)?;
                 }
                 tx.commit().map_err(SqliteMemoryError::from)?;
                 tracing::debug!(
@@ -1021,6 +1093,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, UNIX_EPOCH};
     use tracing_subscriber::layer::SubscriberExt;
+    use uuid::Uuid;
 
     fn valid_row() -> EntryRow {
         EntryRow {
@@ -1620,7 +1693,7 @@ mod tests {
                 // and the write lock is this transaction's. What it does
                 // from now on cannot reach the write.
                 abandoned.store(true, std::sync::atomic::Ordering::Release);
-                SqliteMemoryStore::insert_entry(&tx, &entry)?;
+                SqliteMemoryStore::insert_entry(&tx, &entry, 0)?;
                 tx.commit().map_err(SqliteMemoryError::from)
             },
         ));
@@ -1727,6 +1800,76 @@ mod tests {
             "nor does its recency: a replaced entry starts with no access history"
         );
         assert_eq!(kept[0].id, id);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stamp_that_saw_a_replaced_version_never_counts_for_the_replacement() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (dir, path) = scratch_dir("stale-stamp");
+        let store = SqliteMemoryStore::open(&path).unwrap();
+        let other = SqliteMemoryStore::open(&path).unwrap();
+        let id = Uuid::new_v4();
+        let mut old =
+            MemoryEntry::new(MemoryCategory::Fact, "the old content nobody was delivered");
+        old.id = id;
+        runtime.block_on(store.store(old)).unwrap();
+
+        // A retrieval selects the old row and reads its generation — then
+        // pauses before stamping.
+        let seen = {
+            let conn = store.conn.lock().unwrap();
+            let selected = SqliteMemoryStore::top_entries(&conn, "old", &["old"], 5).unwrap();
+            assert_eq!(selected.len(), 1);
+            selected[0].2
+        };
+        assert_eq!(seen, 0, "the first version of the row is generation zero");
+
+        // Another connection replaces the entry under the same id, clearing
+        // the stamps pending for it.
+        let mut replacement = MemoryEntry::new(MemoryCategory::Fact, "the replacement");
+        replacement.id = id;
+        runtime.block_on(other.store(replacement)).unwrap();
+
+        // The first retrieval's stamp lands afterwards, carrying the
+        // generation it saw.
+        let flag = AtomicBool::new(false);
+        {
+            let mut conn = store.conn.lock().unwrap();
+            SqliteMemoryStore::record_access_stamps(&mut conn, &[(id, seen)], &flag).unwrap();
+        }
+        runtime.block_on(store.consolidate()).unwrap();
+        let kept = runtime.block_on(store.retrieve("replacement", 5)).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            kept[0].access_count, 0,
+            "a stamp for the replaced version is no access for the replacement"
+        );
+        assert_eq!(kept[0].last_accessed, None, "nor its recency");
+
+        // The control: a stamp carrying the row's current generation counts.
+        let current = {
+            let conn = store.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT generation FROM memory_entries WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(current, 1, "the replacement bumped the generation");
+        {
+            let mut conn = store.conn.lock().unwrap();
+            SqliteMemoryStore::record_access_stamps(&mut conn, &[(id, current)], &flag).unwrap();
+        }
+        runtime.block_on(store.consolidate()).unwrap();
+        let kept = runtime.block_on(store.retrieve("replacement", 5)).unwrap();
+        assert_eq!(
+            kept[0].access_count, 1,
+            "a stamp that saw the current content is counted as that content's access"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

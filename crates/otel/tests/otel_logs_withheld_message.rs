@@ -36,7 +36,13 @@ fn test_the_name_message_in_the_withheld_list_withholds_nothing() {
     })
     .expect("install claims the globals in this dedicated test binary");
 
-    tracing::info!(target: "loopctl", status = "ready", retries = 3_u64, "started");
+    tracing::info!(
+        target: "loopctl",
+        status = "ready",
+        retries = 3_u64,
+        enormous = u64::MAX,
+        "started"
+    );
     drop(guard);
 
     let logs = take_path(&receiver, &mut unclaimed, "/v1/logs");
@@ -78,6 +84,19 @@ fn test_the_name_message_in_the_withheld_list_withholds_nothing() {
             Some(Value::IntValue(3))
         ),
         "the number field rides the record as a number, not as a string of one: {:?}",
+        record.attributes
+    );
+    assert!(
+        matches!(
+            record
+                .attributes
+                .iter()
+                .find(|kv| kv.key == "enormous")
+                .and_then(|kv| kv.value.as_ref())
+                .and_then(|value| value.value.as_ref()),
+            Some(Value::StringValue(text)) if text == "18446744073709551615"
+        ),
+        "a u64 above i64::MAX is text even on an untouched event — the appender's own rule, not the rebuild's: {:?}",
         record.attributes
     );
 }

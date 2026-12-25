@@ -34,7 +34,8 @@ use futures::StreamExt;
 use loopctl::api::error::ApiError;
 use loopctl::cassette::scrub::CASSETTE_KEY;
 use loopctl::cassette::{
-    CassetteFile, Recorder, RecordingTransport, ReplayPolicy, ReplayTransport, scan_for_secrets,
+    CassetteError, CassetteFile, Recorder, RecordingTransport, ReplayPolicy, ReplayTransport,
+    scan_for_secrets,
 };
 use loopctl::transport::{
     BodyStream, BoxSendFuture, Chunk, Header, HttpTransport, Method, TransportRequest,
@@ -2966,5 +2967,51 @@ async fn test_an_overlapping_send_polled_after_its_sibling_is_dropped_gets_the_r
     assert!(
         exhausted.to_string().contains("already been served"),
         "the miss names the spent sequence: {exhausted}"
+    );
+}
+
+#[tokio::test]
+async fn test_finish_checked_hands_over_only_a_complete_capture_in_one_read() {
+    // The in-memory handoff: a host that hands a live recording straight to
+    // replay cannot certify it with `refusals()` then `finish()`, since a
+    // refusal may land between the two reads. `finish_checked` is one read.
+    let recorder = Arc::new(Recorder::new("openai"));
+    let json = [Header::new("content-type", "application/json")];
+    recorder
+        .record(&chat_request("{}"), 200, &json, b"ok")
+        .expect("a text exchange records");
+    let clean = recorder
+        .finish_checked()
+        .expect("a capture with no refusals hands over");
+    assert_eq!(clean.interactions.len(), 1);
+    assert_eq!(
+        clean,
+        recorder.finish(),
+        "and it is the same file finish would have given a host that inspects it"
+    );
+    let replay = ReplayTransport::from_file(clean, "openai/handoff");
+    let mut served = replay
+        .send(replay_request("{}"))
+        .await
+        .expect("the handed-over cassette replays");
+    assert_eq!(read_body(&mut served).await, b"ok");
+
+    let failing: Arc<dyn HttpTransport> = Arc::new(FailingCarrier {
+        chunks: sse_chunks()[..1].to_vec(),
+    });
+    let mut response = RecordingTransport::new(failing, Arc::clone(&recorder))
+        .send(chat_request("{}"))
+        .await
+        .expect("the carrier answers its head");
+    while let Some(_item) = response.body.next().await {}
+    assert_eq!(recorder.refusals(), 1, "the carrier's failure counted");
+    match recorder.finish_checked() {
+        Err(CassetteError::IncompleteCapture { refused: 1 }) => {}
+        other => panic!("a refused capture refuses the handoff by name: {other:?}"),
+    }
+    assert_eq!(
+        recorder.finish().interactions.len(),
+        1,
+        "finish still hands the file to a host that will inspect it"
     );
 }

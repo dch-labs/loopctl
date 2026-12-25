@@ -99,7 +99,12 @@ impl ReplayTransport {
     /// Replay a cassette already in memory, reporting misses under
     /// `cassette_name`.
     ///
-    /// For a cassette a host parsed or built itself; the name is reported
+    /// For a cassette a host parsed or built itself, or one a recorder
+    /// handed over through
+    /// [`finish_checked`](crate::cassette::Recorder::finish_checked); the
+    /// constructor takes the file as complete, so a host handing off a live
+    /// recording uses that call rather than a `refusals` check and
+    /// [`finish`](crate::cassette::Recorder::finish). The name is reported
     /// with every miss, so it should say where the cassette came from. The
     /// file is indexed once, here, and never read again.
     #[must_use]

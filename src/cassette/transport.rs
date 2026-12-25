@@ -308,7 +308,10 @@ impl RecordingTransport {
     /// cassette is bounded, so a file past the bound is left in place and
     /// named like one that is no cassette: a stale cassette that outgrew it
     /// survives the refusal, the price of never reading a destination whole
-    /// during a teardown. The removal and the notice are best effort: should
+    /// during a teardown. Nothing bounds what this path publishes, so the
+    /// cassette left behind may be one this very path wrote on an earlier
+    /// run; a host that needs freshness replays only after a checked
+    /// [`Recorder::write`]. The removal and the notice are best effort: should
     /// the removal fail while stderr also refuses the notice, the earlier
     /// cassette stays and nothing is said, so a host that must know
     /// publication succeeded — or whose cassettes may outgrow the bound —

@@ -242,12 +242,18 @@ impl Recorder {
     /// in-memory handoff to replay.
     ///
     /// One read: the refusal count and the exchanges are taken under the
-    /// capture's lock together, so the file returned is exactly the file
-    /// [`write`](Self::write) would have published — and nothing more: it
-    /// does not wait for a send still in flight or a body still open, so a
-    /// host must settle every send and drop every body first, or the file
-    /// it hands over lacks that exchange and a replay built from it misses
-    /// it. [`to_file`](crate::cassette::RecordingTransport::to_file) is the
+    /// capture's lock together, and the file is then checked the way
+    /// [`write`](Self::write) checks it before touching a filesystem — its
+    /// serialized text is scanned for secrets — so the file returned is
+    /// exactly the file `write` would have published, at the cost of one
+    /// serialization of the capture, and a host cannot obtain an unscanned
+    /// replay through the checked path: a response body carrying a key is
+    /// refused here with the findings `write` reports. The handoff is both
+    /// of `write`'s checks and nothing more: it does not wait for a send
+    /// still in flight or a body still open, so a host must settle every
+    /// send and drop every body first, or the file it hands over lacks that
+    /// exchange and a replay built from it misses it.
+    /// [`to_file`](crate::cassette::RecordingTransport::to_file) is the
     /// path that does wait. A
     /// [`refusals`](Self::refusals) check followed by [`finish`](Self::finish)
     /// is two reads, and a refusal is free to land between them — so a host
@@ -257,10 +263,16 @@ impl Recorder {
     /// # Errors
     ///
     /// [`CassetteError::IncompleteCapture`] with the refusals so far, when
-    /// there are any; nothing is cloned or scrubbed then.
+    /// there are any — nothing is cloned or scrubbed then;
+    /// [`CassetteError::Parse`] when the scrubbed file does not serialize;
+    /// [`CassetteError::Secrets`] when its text still carries a secret, as
+    /// [`write`](Self::write) would refuse it.
     pub fn finish_checked(&self) -> Result<CassetteFile, CassetteError> {
-        self.complete_snapshot()
-            .map_err(|refused| CassetteError::IncompleteCapture { refused })
+        let file = self
+            .complete_snapshot()
+            .map_err(|refused| CassetteError::IncompleteCapture { refused })?;
+        Self::scanned_yaml(&file)?;
+        Ok(file)
     }
 
     /// The exchanges as they stand, provided the capture is complete.
@@ -385,17 +397,35 @@ impl Recorder {
         let file = self
             .complete_snapshot()
             .map_err(|refused| CassetteError::IncompleteCapture { refused })?;
-        let yaml = file.to_yaml()?;
-        let violations = scan_for_secrets(&yaml);
-        if !violations.is_empty() {
-            return Err(CassetteError::Secrets(violations));
-        }
+        let yaml = Self::scanned_yaml(&file)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         StagingFile::create(path)?.persist(path, yaml.as_bytes())?;
         recover_guard(self.published.lock()).push(resolved(path));
         Ok(())
+    }
+
+    /// The scrubbed file as the text [`write`](Self::write) publishes, once it
+    /// has passed the secret scan every published cassette passes.
+    ///
+    /// The scan reads the serialized text, since a secret can sit anywhere in
+    /// it — inside a response body, which the scrub policy keeps. The checked
+    /// handoff runs it too, so a file handed to replay in memory carries what
+    /// a written one would, and no more.
+    ///
+    /// # Errors
+    ///
+    /// [`CassetteError::Parse`] when the file does not serialize;
+    /// [`CassetteError::Secrets`] when the text still carries a secret.
+    fn scanned_yaml(file: &CassetteFile) -> Result<String, CassetteError> {
+        let yaml = file.to_yaml()?;
+        let violations = scan_for_secrets(&yaml);
+        if violations.is_empty() {
+            Ok(yaml)
+        } else {
+            Err(CassetteError::Secrets(violations))
+        }
     }
 }
 

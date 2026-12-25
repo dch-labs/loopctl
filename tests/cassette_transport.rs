@@ -3015,3 +3015,61 @@ async fn test_finish_checked_hands_over_only_a_complete_capture_in_one_read() {
         "finish still hands the file to a host that will inspect it"
     );
 }
+
+#[tokio::test]
+async fn test_finish_checked_refuses_a_secret_the_write_would_refuse() {
+    // `write` scans the serialized cassette before anything touches a
+    // filesystem. The checked handoff used to skip that scan, so a host could
+    // obtain — and replay — body text `write` refuses. "Checked" is now both
+    // of `write`'s checks: a response carrying a key is refused by name, with
+    // the findings `write` reports, while `finish` still returns the file to
+    // a host that inspects it; a capture without a secret hands over and
+    // replays as before.
+    let recorder = Arc::new(Recorder::new("openai"));
+    let sse = [Header::new("content-type", "text/event-stream")];
+    recorder
+        .record(
+            &chat_request("{}"),
+            200,
+            &sse,
+            b"the server echoed: sk-abcdefghijklmnopqrstuvwxyz0123",
+        )
+        .expect("a text exchange records");
+    let directory = scratch();
+    let path = directory.path().join("openai").join("secret.yaml");
+    let findings = |error: CassetteError| match error {
+        CassetteError::Secrets(findings) => findings,
+        other => panic!("a secret refuses by name: {other:?}"),
+    };
+    let written = recorder
+        .write(&path)
+        .expect_err("the write refuses a cassette that carries a secret");
+    let handed = recorder
+        .finish_checked()
+        .expect_err("the checked handoff refuses the same cassette");
+    assert_eq!(
+        findings(handed),
+        findings(written),
+        "with the findings the write reports"
+    );
+    assert!(!path.exists(), "and the write published nothing");
+    assert_eq!(
+        recorder.finish().interactions.len(),
+        1,
+        "finish still hands the file to a host that will inspect it"
+    );
+
+    let clean = Recorder::new("openai");
+    clean
+        .record(&chat_request("{}"), 200, &sse, b"nothing secret here")
+        .expect("a text exchange records");
+    let handed = clean
+        .finish_checked()
+        .expect("a capture without a secret hands over");
+    let replay = ReplayTransport::from_file(handed, "openai/handoff");
+    let mut served = replay
+        .send(replay_request("{}"))
+        .await
+        .expect("the handed-over cassette replays");
+    assert_eq!(read_body(&mut served).await, b"nothing secret here");
+}

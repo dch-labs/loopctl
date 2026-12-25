@@ -243,7 +243,12 @@ impl Recorder {
     ///
     /// One read: the refusal count and the exchanges are taken under the
     /// capture's lock together, so the file returned is exactly the file
-    /// [`write`](Self::write) would have published. A
+    /// [`write`](Self::write) would have published — and nothing more: it
+    /// does not wait for a send still in flight or a body still open, so a
+    /// host must settle every send and drop every body first, or the file
+    /// it hands over lacks that exchange and a replay built from it misses
+    /// it. [`to_file`](crate::cassette::RecordingTransport::to_file) is the
+    /// path that does wait. A
     /// [`refusals`](Self::refusals) check followed by [`finish`](Self::finish)
     /// is two reads, and a refusal is free to land between them — so a host
     /// handing a live recording to

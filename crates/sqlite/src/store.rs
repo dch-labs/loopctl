@@ -16,7 +16,10 @@
 //! run on the polling thread, as they always did.
 
 use crate::error::SqliteMemoryError;
-use crate::schema::{CREATE_CORE_TABLE, CREATE_FTS_TABLE, CREATE_STAMPS_TABLE, add_missing_column};
+use crate::schema::{
+    CREATE_CORE_TABLE, CREATE_FTS_TABLE, CREATE_GENERATIONS_TABLE, CREATE_STAMPS_TABLE,
+    add_missing_column,
+};
 use loopctl::error::{LoopError, recover_guard};
 use loopctl::memory::LoopMemory;
 use loopctl::memory::consolidate::{ConsolidationConfig, consolidate_entries};
@@ -220,8 +223,8 @@ impl SqliteMemoryStore {
     /// schema bootstrap fails — the concrete cause before the
     /// `LoopError` boundary; the trait methods convert there.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SqliteMemoryError> {
-        let conn = Connection::open(path)?;
-        Self::configure(&conn)?;
+        let mut conn = Connection::open(path)?;
+        Self::configure(&mut conn)?;
         Ok(Self::from_connection(conn))
     }
 
@@ -236,8 +239,8 @@ impl SqliteMemoryStore {
     /// created (in practice, only on allocation failure) — the concrete
     /// cause before the `LoopError` boundary.
     pub fn in_memory() -> Result<Self, SqliteMemoryError> {
-        let conn = Connection::open_in_memory()?;
-        Self::configure(&conn)?;
+        let mut conn = Connection::open_in_memory()?;
+        Self::configure(&mut conn)?;
         Ok(Self::from_connection(conn))
     }
 
@@ -267,13 +270,18 @@ impl SqliteMemoryStore {
     ///
     /// WAL on an in-memory database reports `memory` instead — the
     /// pragma statement still succeeds, and journaling is irrelevant
-    /// without a file.
+    /// without a file. Columns a database written before them lacks are
+    /// added under one write lock, taken before the schema is read and held
+    /// through the last alteration: two processes opening such a file
+    /// together would otherwise both see a column missing, and the second
+    /// `ALTER` would fail on the column the first just added. The busy
+    /// timeout covers the wait.
     ///
     /// # Errors
     ///
-    /// Any pragma statement or DDL batch failure, mapped from
+    /// Any pragma statement, DDL batch, or migration failure, mapped from
     /// [`rusqlite`](rusqlite).
-    fn configure(conn: &Connection) -> Result<(), SqliteMemoryError> {
+    fn configure(conn: &mut Connection) -> Result<(), SqliteMemoryError> {
         let _journal: String = conn
             .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
             .map_err(SqliteMemoryError::from)?;
@@ -287,20 +295,26 @@ impl SqliteMemoryStore {
             .map_err(SqliteMemoryError::from)?;
         conn.execute_batch(CREATE_STAMPS_TABLE)
             .map_err(SqliteMemoryError::from)?;
+        conn.execute_batch(CREATE_GENERATIONS_TABLE)
+            .map_err(SqliteMemoryError::from)?;
+        let migration = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(SqliteMemoryError::from)?;
         add_missing_column(
-            conn,
+            &migration,
             "memory_entries",
             "generation",
             "INTEGER NOT NULL DEFAULT 0",
         )
         .map_err(SqliteMemoryError::from)?;
         add_missing_column(
-            conn,
+            &migration,
             "access_stamps",
             "generation",
             "INTEGER NOT NULL DEFAULT 0",
         )
         .map_err(SqliteMemoryError::from)?;
+        migration.commit().map_err(SqliteMemoryError::from)?;
         Ok(())
     }
 
@@ -491,7 +505,12 @@ impl SqliteMemoryStore {
     /// One row per entry id, keeping the newest stamp — the same
     /// max-rule the in-memory side log used. Because the rows live in
     /// the database, stamps are visible to every `SqliteMemoryStore` on
-    /// the same file and survive a process restart.
+    /// the same file and survive a process restart. A stamp and its time
+    /// move together: one for an older generation than the row already
+    /// holds is ignored, one for a newer generation replaces both, and
+    /// only stamps of the same generation compete on time — so a delayed
+    /// stamp that saw replaced content never lends its time to the
+    /// replacement's stamp.
     ///
     /// Takes the connection the caller holds inside its blocking
     /// operation; no lock is taken here, so the stamps land in the same
@@ -527,8 +546,11 @@ impl SqliteMemoryStore {
                 .prepare(
                     "INSERT INTO access_stamps (id, stamped_at, generation) VALUES (?1, ?2, ?3) \
                      ON CONFLICT(id) DO UPDATE SET \
-                       stamped_at = max(stamped_at, excluded.stamped_at), \
-                       generation = max(generation, excluded.generation)",
+                       stamped_at = CASE \
+                         WHEN excluded.generation > generation THEN excluded.stamped_at \
+                         ELSE max(stamped_at, excluded.stamped_at) END, \
+                       generation = max(generation, excluded.generation) \
+                     WHERE excluded.generation >= generation",
                 )
                 .map_err(SqliteMemoryError::from)?;
             for (id, generation) in accesses {
@@ -540,19 +562,23 @@ impl SqliteMemoryStore {
         tx.commit().map_err(SqliteMemoryError::from)
     }
 
-    /// The generation a store of `id` writes: zero for an id the table
-    /// does not hold, the row's generation plus one for a replacement.
+    /// The generation a store of `id` writes, and the counter it came from.
     ///
-    /// Read inside the replacement's own transaction, under the write
-    /// lock, so no two stores of the same id can compute the same
-    /// generation, and a stamp carrying any earlier generation no longer
-    /// matches the row.
+    /// Zero for an id neither the table nor the counter has seen; otherwise
+    /// the larger of the row's and the counter's generation, plus one. The
+    /// counter is what keeps the numbers monotonic across a prune: when
+    /// consolidation removes a row, its generation is written there first,
+    /// so a host that re-stores the same id under new content never reuses
+    /// a generation an older stamp still names. Both the read and the
+    /// counter's write happen inside the store's own transaction, under the
+    /// write lock, so no two stores of the same id can compute the same
+    /// generation.
     ///
     /// # Errors
     ///
-    /// The SELECT fails.
+    /// The SELECT or the counter's write fails.
     fn next_generation(tx: &Connection, id: Uuid) -> Result<i64, SqliteMemoryError> {
-        let previous = tx
+        let from_row: Option<i64> = tx
             .query_row(
                 "SELECT generation FROM memory_entries WHERE id = ?1",
                 [id.to_string()],
@@ -560,7 +586,52 @@ impl SqliteMemoryStore {
             )
             .optional()
             .map_err(SqliteMemoryError::from)?;
-        Ok(previous.map_or(0, |previous| previous.saturating_add(1)))
+        let from_counter: Option<i64> = tx
+            .query_row(
+                "SELECT generation FROM entry_generations WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(SqliteMemoryError::from)?;
+        let highest = from_row.into_iter().chain(from_counter).max();
+        let generation = highest.map_or(0, |highest| highest.saturating_add(1));
+        tx.execute(
+            "INSERT OR REPLACE INTO entry_generations (id, generation) VALUES (?1, ?2)",
+            params![id.to_string(), generation],
+        )
+        .map_err(SqliteMemoryError::from)?;
+        Ok(generation)
+    }
+
+    /// Carry every loaded id's generation into the counter, so the numbers
+    /// outlive the rows a consolidation pass prunes.
+    ///
+    /// Written inside the pass's transaction before the table is rewritten:
+    /// a survivor's row is re-inserted at the same generation, and a pruned
+    /// id keeps its number in the counter alone. The counter only ever
+    /// rises, so a pass that loads an id twice keeps the higher number.
+    ///
+    /// # Errors
+    ///
+    /// The counter's write fails.
+    fn carry_generations(
+        tx: &Connection,
+        loaded: &[(MemoryEntry, i64)],
+    ) -> Result<(), SqliteMemoryError> {
+        let mut statement = tx
+            .prepare(
+                "INSERT INTO entry_generations (id, generation) VALUES (?1, ?2) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                   generation = max(generation, excluded.generation)",
+            )
+            .map_err(SqliteMemoryError::from)?;
+        for (entry, generation) in loaded {
+            statement
+                .execute(params![entry.id.to_string(), generation])
+                .map_err(SqliteMemoryError::from)?;
+        }
+        Ok(())
     }
 
     /// Clear `id`'s pending access stamps, inside the transaction that
@@ -1020,6 +1091,7 @@ impl LoopMemory for SqliteMemoryStore {
                     return Err(Self::abandoned_before_write_lock());
                 };
                 let loaded = Self::load_all_entries(&tx)?;
+                Self::carry_generations(&tx, &loaded)?;
                 let stamps = Self::load_access_stamps(&tx)?;
                 let mut generations: HashMap<Uuid, i64> = HashMap::new();
                 let mut entries = Vec::with_capacity(loaded.len());
@@ -1087,7 +1159,9 @@ mod tests {
         decode_entry, millis_to_time, time_to_millis,
     };
     use crate::error::SqliteMemoryError;
+    use loopctl::memory::consolidate::ConsolidationConfig;
     use loopctl::memory::{LoopMemory, MemoryCategory, MemoryEntry};
+    use rusqlite::{OptionalExtension, params};
     use std::future::Future;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1869,6 +1943,114 @@ mod tests {
         assert_eq!(
             kept[0].access_count, 1,
             "a stamp that saw the current content is counted as that content's access"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_older_generation_stamp_leaves_the_newer_stamp_s_time_alone() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (dir, path) = scratch_dir("stamp-pairing");
+        let store = SqliteMemoryStore::open(&path).unwrap();
+        let other = SqliteMemoryStore::open(&path).unwrap();
+        let id = Uuid::new_v4();
+        let mut first = MemoryEntry::new(MemoryCategory::Fact, "the replaced content");
+        first.id = id;
+        runtime.block_on(store.store(first)).unwrap();
+        let mut replacement = MemoryEntry::new(MemoryCategory::Fact, "the current content");
+        replacement.id = id;
+        runtime.block_on(other.store(replacement)).unwrap();
+
+        // A stamp for the current generation is on file at a known time,
+        // then a delayed stamp that saw the replaced content lands later.
+        let stamped_at = time_to_millis(UNIX_EPOCH + Duration::from_secs(1_000));
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO access_stamps (id, stamped_at, generation) VALUES (?1, ?2, 1)",
+                params![id.to_string(), stamped_at],
+            )
+            .unwrap();
+        let flag = AtomicBool::new(false);
+        {
+            let mut conn = store.conn.lock().unwrap();
+            SqliteMemoryStore::record_access_stamps(&mut conn, &[(id, 0)], &flag).unwrap();
+        }
+        let (kept_time, kept_generation): (i64, i64) = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT stamped_at, generation FROM access_stamps WHERE id = ?1",
+                [id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (kept_time, kept_generation),
+            (stamped_at, 1),
+            "the older generation's stamp neither replaces the time nor the generation"
+        );
+        runtime.block_on(store.consolidate()).unwrap();
+        let kept = runtime.block_on(store.retrieve("current", 5)).unwrap();
+        assert_eq!(
+            kept[0].last_accessed,
+            Some(UNIX_EPOCH + Duration::from_secs(1_000)),
+            "the replacement's recency is the stamp that saw it, not the later one that did not"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_restored_id_continues_its_generations_after_a_prune() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (dir, path) = scratch_dir("generation-counter");
+        let store = SqliteMemoryStore::open(&path).unwrap();
+        let id = Uuid::new_v4();
+        let mut entry = MemoryEntry::new(MemoryCategory::Fact, "the content before the prune");
+        entry.id = id;
+        runtime.block_on(store.store(entry.clone())).unwrap();
+        let generation = |id: Uuid| -> i64 {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT generation FROM memory_entries WHERE id = ?1",
+                    [id.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .unwrap()
+                .unwrap_or(-1)
+        };
+        assert_eq!(generation(id), 0);
+
+        // A consolidation pass that prunes everything removes the row.
+        let pruning =
+            SqliteMemoryStore::open(&path)
+                .unwrap()
+                .with_consolidation(ConsolidationConfig {
+                    prune_floor: 1.0,
+                    ..ConsolidationConfig::default()
+                });
+        runtime.block_on(pruning.consolidate()).unwrap();
+        assert_eq!(generation(id), -1, "the prune removed the row");
+
+        // The host re-stores the retained id under new content: the numbers
+        // continue, so no stamp that names an old generation can match.
+        entry.memory = "the content restored after the prune".to_string();
+        runtime.block_on(store.store(entry)).unwrap();
+        assert_eq!(
+            generation(id),
+            1,
+            "a restored id never reuses a generation an older stamp may still name"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

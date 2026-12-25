@@ -876,3 +876,111 @@ async fn an_older_database_gains_the_generation_columns_on_open() {
     assert_eq!(kept[0].access_count, 0);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test]
+async fn a_fresh_database_keeps_last_decayed_nullable() {
+    // The bootstrap's DDL gives every column its own definition: a missing
+    // comma once made `last_decayed` swallow the next column's NOT NULL
+    // DEFAULT 0, and because the writer is INSERT OR REPLACE, every new
+    // entry then came back with a decay stamp at the epoch — and no error.
+    let dir = temp_dir("fresh-schema");
+    let path = dir.join("memory.db");
+    let store = SqliteMemoryStore::open(&path).unwrap();
+    let probe = rusqlite::Connection::open(&path).unwrap();
+    let column = |table: &str, name: &str| -> Option<(i64, Option<String>)> {
+        let mut statement = probe
+            .prepare(&format!("SELECT * FROM pragma_table_info('{table}')"))
+            .unwrap();
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|(column, _, _)| column == name)
+            .map(|(_, notnull, default)| (notnull, default))
+    };
+    let (notnull, default) = column("memory_entries", "last_decayed").expect("the column exists");
+    assert_eq!(notnull, 0, "last_decayed stays nullable");
+    assert_eq!(default, None, "and takes no default");
+    let (notnull, default) = column("memory_entries", "generation").expect("a column of its own");
+    assert_eq!((notnull, default.as_deref()), (1, Some("0")));
+    store
+        .store(MemoryEntry::new(MemoryCategory::Fact, "a fresh entry"))
+        .await
+        .unwrap();
+    let kept = store.retrieve("fresh", 5).await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        kept[0].last_decayed, None,
+        "a new entry has no decay stamp; the epoch is not one"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_migration_racing_another_process_waits_for_the_lock_and_finds_the_column() {
+    // Two processes open a pre-`generation` file together — one an earlier
+    // open created the counter table in and stopped before the columns, the
+    // state a crash between those steps leaves, so nothing else in the
+    // bootstrap takes the write lock for the second. The first process here
+    // takes that lock and adds the columns; the second must wait on it and
+    // then see the columns already there — not read the schema unlocked,
+    // then fail its own ALTER on a duplicate column name.
+    let dir = temp_dir("migration-race");
+    let path = dir.join("memory.db");
+    {
+        let old = rusqlite::Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE memory_entries (
+                id TEXT PRIMARY KEY, category TEXT NOT NULL, memory TEXT NOT NULL,
+                tags TEXT NOT NULL, created_at INTEGER NOT NULL, relevance REAL NOT NULL,
+                access_count INTEGER NOT NULL, validated INTEGER NOT NULL,
+                last_accessed INTEGER, last_decayed INTEGER);
+             CREATE TABLE access_stamps (id TEXT PRIMARY KEY, stamped_at INTEGER NOT NULL);
+             CREATE TABLE entry_generations (id TEXT PRIMARY KEY, generation INTEGER NOT NULL);
+             CREATE VIRTUAL TABLE memory_fts USING fts5(memory, id UNINDEXED, tokenize='porter unicode61');
+             CREATE INDEX idx_memory_relevance ON memory_entries(relevance);
+             CREATE INDEX idx_memory_category ON memory_entries(category);
+             PRAGMA journal_mode=WAL;",
+        )
+        .unwrap();
+    }
+    // A crate-created database is in WAL mode, so this one is too; the
+    // first process holds the write lock the way a migrating open would.
+    let first = rusqlite::Connection::open(&path).unwrap();
+    first
+        .execute_batch("PRAGMA busy_timeout=5000; BEGIN IMMEDIATE")
+        .unwrap();
+    for table in ["memory_entries", "access_stamps"] {
+        first
+            .execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN generation INTEGER NOT NULL DEFAULT 0"
+            ))
+            .unwrap();
+    }
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let opener = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        SqliteMemoryStore::open(&path)
+    });
+    started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    first.execute_batch("COMMIT").unwrap();
+    let second = opener
+        .join()
+        .unwrap()
+        .expect("the second process's open succeeds");
+    second
+        .store(MemoryEntry::new(
+            MemoryCategory::Fact,
+            "written by the waiting process",
+        ))
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

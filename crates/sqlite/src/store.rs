@@ -281,7 +281,9 @@ impl SqliteMemoryStore {
     /// through the last alteration: two processes opening such a file
     /// together would otherwise both see a column missing, and the second
     /// `ALTER` would fail on the column the first just added. The busy
-    /// timeout covers the wait.
+    /// timeout covers the wait. The same transaction starts the generation
+    /// sequence from the generations on file when the file has no sequence
+    /// row — see [`Self::seed_generation_sequence`].
     ///
     /// # Errors
     ///
@@ -318,7 +320,39 @@ impl SqliteMemoryStore {
             "INTEGER NOT NULL DEFAULT 0",
         )
         .map_err(SqliteMemoryError::from)?;
+        Self::seed_generation_sequence(&migration)?;
         migration.commit().map_err(SqliteMemoryError::from)?;
+        Ok(())
+    }
+
+    /// Start the generation sequence from the generations already on file,
+    /// when the file has no sequence of its own.
+    ///
+    /// A database written before the sequence holds rows and stamps the
+    /// sequence never allocated: a database from before the columns sits at
+    /// the default `0` throughout. Seeding from the highest of them, inside
+    /// the migration's transaction, makes a store on such a file allocate
+    /// above every number it holds — so an id pruned before the file's first
+    /// store and restored afterwards never takes back the generation a
+    /// delayed stamp still names. A file with no row and no stamp seeds
+    /// nothing: its first store allocates `0`, as a fresh database's does.
+    /// A file with a sequence row already is left alone, since its sequence
+    /// stands above anything on file.
+    ///
+    /// # Errors
+    ///
+    /// The seed fails.
+    fn seed_generation_sequence(tx: &Connection) -> Result<(), SqliteMemoryError> {
+        tx.execute(
+            "INSERT OR IGNORE INTO generation_sequence (singleton, generation) \
+             SELECT 1, max(generation) FROM ( \
+                 SELECT generation FROM memory_entries \
+                 UNION ALL \
+                 SELECT generation FROM access_stamps) \
+             HAVING count(*) > 0",
+            [],
+        )
+        .map_err(SqliteMemoryError::from)?;
         Ok(())
     }
 
@@ -569,11 +603,14 @@ impl SqliteMemoryStore {
     /// The generation a store of `id` writes, allocated from the file's
     /// generation sequence.
     ///
-    /// Zero for the first store a file sees; afterwards the larger of the
-    /// row's current generation and the sequence's last allocation, plus
-    /// one — in a file only this version has written, the sequence's last
-    /// allocation plus one, since every generation a row held came from it;
-    /// the row's own number covers a file that keeps higher ones. The
+    /// Zero for the first store of a file that held nothing; afterwards the
+    /// larger of the row's current generation and the sequence's last
+    /// allocation, plus one — in a file only this version has written, the
+    /// sequence's last allocation plus one, since every generation a row held
+    /// came from it; the row's own number covers a file that keeps higher
+    /// ones. A file from before the sequence is seeded on open with the
+    /// highest generation on file, so its first store already allocates above
+    /// them. The
     /// sequence is one row that no prune touches, so the numbers keep
     /// rising after a consolidation pass removes the row: a host that
     /// re-stores the same id under new content never reuses a generation
@@ -2322,6 +2359,292 @@ mod tests {
         assert_eq!(
             credited.access_count, 1,
             "a stamp pending from before the handback counts for content nobody retrieved"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_migrated_database_seeds_its_sequence_so_a_restored_id_rejects_a_stale_stamp() {
+        // A database written before the generation columns holds every row
+        // at generation 0, and its sequence has allocated nothing. A
+        // retrieval of one such row reads generation 0 and pauses before
+        // stamping; another connection prunes the row; the host restores the
+        // id under new content — and the delayed stamp, still generation 0,
+        // must not count for the replacement. The open seeds the sequence
+        // from the generations on file, so the restoration takes generation 1
+        // and the stamp's generation no longer matches.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (dir, path) = scratch_dir("migrated-sequence");
+        let id = Uuid::new_v4();
+        let mut entry = MemoryEntry::new(MemoryCategory::Fact, "the migrated content");
+        entry.id = id;
+        {
+            let store = SqliteMemoryStore::open(&path).unwrap();
+            runtime.block_on(store.store(entry.clone())).unwrap();
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute_batch(
+                    "DELETE FROM generation_sequence;
+                     ALTER TABLE memory_entries DROP COLUMN generation;
+                     ALTER TABLE access_stamps DROP COLUMN generation;",
+                )
+                .unwrap();
+        }
+        let store = SqliteMemoryStore::open(&path).unwrap();
+
+        let pruning =
+            SqliteMemoryStore::open(&path)
+                .unwrap()
+                .with_consolidation(ConsolidationConfig {
+                    prune_floor: 1.0,
+                    ..ConsolidationConfig::default()
+                });
+        runtime.block_on(pruning.consolidate()).unwrap();
+        entry.memory = "the content restored after the prune".to_string();
+        runtime.block_on(store.store(entry)).unwrap();
+        let generation: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT generation FROM memory_entries WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            generation, 1,
+            "a restored id on a migrated file never reuses generation 0"
+        );
+        SqliteMemoryStore::record_access_stamps(
+            &mut store.conn.lock().unwrap(),
+            &[(id, 0)],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        runtime.block_on(store.consolidate()).unwrap();
+        let hits = runtime
+            .block_on(store.retrieve("restored after the prune", 5))
+            .unwrap();
+        let restored = hits
+            .iter()
+            .find(|hit| hit.id == id)
+            .expect("the restored row survived the pass");
+        assert_eq!(
+            (restored.access_count, restored.last_accessed),
+            (0, None),
+            "the stale generation-0 stamp never counts for the replacement"
+        );
+        let seeded: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT generation FROM generation_sequence WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            seeded, 1,
+            "the open seeded the sequence from the file's highest generation, 0, and the one store since took 1"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_without_a_sequence_row_seeds_from_its_stamps_too() {
+        // Generations can outlive their rows only in stamps: a file that
+        // carries numbers but no sequence row — one written by a build
+        // before the sequence — has its highest in a stamp for a row already
+        // pruned. The seed reads both tables, so the next store allocates
+        // above the stamp and not merely above the rows.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (dir, path) = scratch_dir("stamped-sequence");
+        let pruned = Uuid::new_v4();
+        {
+            let store = SqliteMemoryStore::open(&path).unwrap();
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute_batch(&format!(
+                    "INSERT INTO memory_entries \
+                         (id, category, memory, tags, created_at, relevance, access_count, validated, \
+                          generation) \
+                     VALUES ('{}', 'fact', 'a row the file keeps', '[]', 1, 1.0, 0, 1, 3);
+                     INSERT INTO access_stamps (id, stamped_at, generation) VALUES ('{pruned}', 5, 5);
+                     DELETE FROM generation_sequence;",
+                    Uuid::new_v4()
+                ))
+                .unwrap();
+        }
+        let store = SqliteMemoryStore::open(&path).unwrap();
+        let entry = MemoryEntry::new(MemoryCategory::Fact, "the first store after the seed");
+        runtime.block_on(store.store(entry)).unwrap();
+        let generation: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT generation FROM memory_entries WHERE memory = 'the first store after the seed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            generation, 6,
+            "seeded from the stamp's 5, above the rows' 3, the store allocated once more"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_with_its_own_sequence_is_not_reseeded_on_open() {
+        // A file this version has written keeps its sequence: it stands above
+        // the rows once a prune has removed the highest of them. Reseeding
+        // from the rows on open would lower it, and a restored id would take
+        // back the generation its own earlier content had — the reuse the
+        // sequence exists to prevent. The row with the highest generation is
+        // removed here the way a prune removes it, and a lower row stays, so
+        // a reseed from the rows would lower the sequence.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (dir, path) = scratch_dir("kept-sequence");
+        let mut entry = MemoryEntry::new(
+            MemoryCategory::Fact,
+            "the content with the highest generation",
+        );
+        let id = entry.id;
+        {
+            let store = SqliteMemoryStore::open(&path).unwrap();
+            runtime
+                .block_on(store.store(MemoryEntry::new(
+                    MemoryCategory::Fact,
+                    "a row of a lower generation",
+                )))
+                .unwrap();
+            runtime.block_on(store.store(entry.clone())).unwrap();
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute("DELETE FROM memory_entries WHERE id = ?1", [id.to_string()])
+                .unwrap();
+        }
+        let store = SqliteMemoryStore::open(&path).unwrap();
+        entry.memory = "the content restored after the reopen".to_string();
+        runtime.block_on(store.store(entry)).unwrap();
+        let generation: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT generation FROM memory_entries WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            generation, 2,
+            "the reopen left the sequence at the removed row's 1, and the restoration took the generation after it, not the row's own again"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_fresh_database_opens_with_its_sequence_unseeded() {
+        // Nothing on file, nothing to seed from: the first store allocates
+        // generation 0 as it always did, on the first open and on every
+        // reopen of a database still without rows.
+        let (dir, path) = scratch_dir("unseeded-sequence");
+        for _ in 0..2 {
+            let store = SqliteMemoryStore::open(&path).unwrap();
+            let rows: i64 = store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT count(*) FROM generation_sequence", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(rows, 0, "an empty database seeds no sequence row");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stale_stamp_the_older_consolidator_folded_stays_folded_after_a_re_upgrade() {
+        // Characterizes what a handback leaves behind that no later pass
+        // undoes. The older binary's consolidation folds every pending stamp
+        // by id alone — no generation to compare — into whatever row carries
+        // the id, and deletes it: a stamp pending from before the handback is
+        // thereby counted for the content the older binary stored in the
+        // meantime. This version then finds no stamp to refuse, and corrects
+        // nothing — the replacement keeps the access count and time of
+        // content nobody retrieved.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (dir, path) = scratch_dir("folded-stamp");
+        let store = SqliteMemoryStore::open(&path).unwrap();
+        let id = Uuid::new_v4();
+        let mut before = MemoryEntry::new(
+            MemoryCategory::Fact,
+            "the content retrieved before the handback",
+        );
+        before.id = id;
+        runtime.block_on(store.store(before)).unwrap();
+        let stamped = UNIX_EPOCH + Duration::from_secs(10_000_000_000);
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO access_stamps (id, stamped_at, generation) VALUES (?1, ?2, 0)",
+                params![id.to_string(), time_to_millis(stamped)],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO memory_entries \
+                 (id, category, memory, tags, created_at, relevance, access_count, validated, \
+                  last_accessed, last_decayed) \
+                 VALUES (?1, 'fact', 'the content the older binary stored', '[]', ?2, 1.0, 0, 1, \
+                         NULL, NULL)",
+                params![
+                    id.to_string(),
+                    time_to_millis(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+                ],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "UPDATE memory_entries \
+                 SET access_count = access_count + 1, \
+                     last_accessed = max(coalesce(last_accessed, 0), \
+                                         (SELECT stamped_at FROM access_stamps \
+                                          WHERE id = memory_entries.id)) \
+                 WHERE id IN (SELECT id FROM access_stamps); \
+                 DELETE FROM access_stamps;",
+            )
+            .unwrap();
+        }
+        runtime.block_on(store.consolidate()).unwrap();
+        let hits = runtime
+            .block_on(store.retrieve("older binary stored", 5))
+            .unwrap();
+        let folded = hits
+            .iter()
+            .find(|hit| hit.id == id)
+            .expect("the older binary's content survived the pass");
+        assert_eq!(
+            (folded.access_count, folded.last_accessed),
+            (1, Some(stamped)),
+            "a fold the older consolidator made is not this version's to undo"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

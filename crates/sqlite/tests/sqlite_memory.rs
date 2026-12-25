@@ -861,6 +861,14 @@ async fn an_older_database_gains_the_generation_columns_on_open() {
     };
     assert_eq!(columns("memory_entries"), 11);
     assert_eq!(columns("access_stamps"), 3);
+    let sequence: i64 = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM generation_sequence", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        sequence, 0,
+        "nothing on file to seed from: the first store allocates 0 as a fresh file's does"
+    );
     drop(SqliteMemoryStore::open(&path).unwrap());
     assert_eq!(columns("memory_entries"), 11, "a second open adds nothing");
     store
@@ -874,6 +882,78 @@ async fn an_older_database_gains_the_generation_columns_on_open() {
     let kept = store.retrieve("migrated", 5).await.unwrap();
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].access_count, 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn an_older_database_with_rows_opens_with_its_sequence_seeded() {
+    // A file written before rows carried a generation holds its rows at the
+    // default once the columns are added, and nothing has allocated from a
+    // sequence it never had. Opening it starts the sequence from the highest
+    // generation on file, so the first store through this version allocates
+    // above them — an id pruned before that store and restored afterwards
+    // never takes back the generation a delayed stamp still names.
+    let dir = temp_dir("older-database-seeded");
+    let path = dir.join("memory.db");
+    let mut old_row = MemoryEntry::new(MemoryCategory::Fact, "a row the old binary kept");
+    let old_row_id = old_row.id.to_string();
+    {
+        let old = rusqlite::Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE memory_entries (
+                id TEXT PRIMARY KEY, category TEXT NOT NULL, memory TEXT NOT NULL,
+                tags TEXT NOT NULL, created_at INTEGER NOT NULL, relevance REAL NOT NULL,
+                access_count INTEGER NOT NULL, validated INTEGER NOT NULL,
+                last_accessed INTEGER, last_decayed INTEGER);
+             CREATE TABLE access_stamps (id TEXT PRIMARY KEY, stamped_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+        old.execute(
+            "INSERT INTO memory_entries \
+                 (id, category, memory, tags, created_at, relevance, access_count, validated) \
+             VALUES (?1, 'fact', ?2, '[]', 1, 1.0, 0, 1)",
+            [old_row.id.to_string(), old_row.memory.clone()],
+        )
+        .unwrap();
+    }
+    let store = SqliteMemoryStore::open(&path).unwrap();
+    let sequence: i64 = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT generation FROM generation_sequence WHERE singleton = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        sequence, 0,
+        "the open started the sequence from the generations on file"
+    );
+    let generation = |id: &str| -> i64 {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT generation FROM memory_entries WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let fresh = MemoryEntry::new(MemoryCategory::Fact, "a row stored after the migration");
+    let fresh_id = fresh.id.to_string();
+    store.store(fresh).await.unwrap();
+    assert_eq!(
+        generation(&fresh_id),
+        1,
+        "the first store on a migrated file allocates above the generations it held"
+    );
+    old_row.memory = "the old row restored under new content".to_string();
+    store.store(old_row).await.unwrap();
+    assert_eq!(
+        generation(&old_row_id),
+        2,
+        "and a row the file held is replaced at the next generation, not its own again"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

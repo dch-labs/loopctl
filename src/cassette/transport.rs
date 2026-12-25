@@ -20,6 +20,7 @@
 
 use std::ffi::OsStr;
 use std::fmt;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -301,11 +302,15 @@ impl RecordingTransport {
     /// through [`recorder`](Self::recorder), and never a file that is no
     /// cassette, since a refusal decided from this session's own snapshot says
     /// nothing about what else the destination may hold; the
-    /// notice says which. The removal and the notice are best effort: should
+    /// notice says which. The read that decides whether the file is a
+    /// cassette is bounded, so a file past the bound is left in place and
+    /// named like one that is no cassette: a stale cassette that outgrew it
+    /// survives the refusal, the price of never reading a destination whole
+    /// during a teardown. The removal and the notice are best effort: should
     /// the removal fail while stderr also refuses the notice, the earlier
     /// cassette stays and nothing is said, so a host that must know
-    /// publication succeeded uses [`new`](Self::new) and [`Recorder::write`]
-    /// and checks its result.
+    /// publication succeeded — or whose cassettes may outgrow the bound —
+    /// uses [`new`](Self::new) and [`Recorder::write`] and checks its result.
     /// Nothing is written when nothing was recorded and nothing was refused,
     /// so a session that never reached the provider leaves no empty cassette
     /// — and whatever was at `path` stays.
@@ -593,13 +598,22 @@ impl Flush {
     }
 }
 
+/// Most bytes of the file at a recording's destination that its
+/// retirement reads to decide whether it is a cassette.
+///
+/// Generous beside any cassette a session writes, so the bound is met only
+/// by a file that is not one or a recording few hosts make: a stale
+/// cassette past it survives a refusal, named in the notice, rather than
+/// having a teardown read and parse it whole.
+const RETIRE_READ_LIMIT: u64 = 64 * 1024 * 1024;
+
 /// What became of the cassette a failed publication found at the path.
 ///
 /// Spelled into the drop-time notice, so the notice never claims a removal
 /// that did not happen. The outcome is decided by one `remove_file`, whose
-/// three results map onto three variants, with two others for entries that are
-/// never removed: a path the session has itself published to, and a file that
-/// is no cassette.
+/// three results map onto three variants, with three others for entries that
+/// are never removed: a path the session has itself published to, a file that
+/// is no cassette, and one too large to be read as one.
 #[derive(Debug)]
 enum Earlier {
     /// There was none to remove.
@@ -636,6 +650,16 @@ enum Earlier {
     /// so the host knows the path still holds something it did not get from a
     /// recording.
     Unrecognized,
+    /// Nothing was removed: what sits at the path is larger than the
+    /// retirement reads.
+    ///
+    /// The read that decides whether a file is a cassette is bounded by
+    /// [`RETIRE_READ_LIMIT`], so a teardown never reads a destination whole
+    /// whatever its size — a host that left a large file there pays nothing
+    /// for the refusal. The cost is this outcome: a stale cassette that
+    /// outgrew the bound is kept and may replay as this run's, so the notice
+    /// says it may.
+    Oversized,
 }
 
 impl fmt::Display for Earlier {
@@ -658,6 +682,10 @@ impl fmt::Display for Earlier {
                 f,
                 "the file there does not read as a cassette and was left in place"
             ),
+            Self::Oversized => write!(
+                f,
+                "the file there is larger than a cassette is read for and was left in place; if it is a stale recording it may replay as this run's"
+            ),
         }
     }
 }
@@ -670,30 +698,35 @@ impl fmt::Display for Earlier {
 /// decided from this session's own snapshot was decided before that file was
 /// read. The entry's type is checked before it is opened — a pipe or a socket
 /// at the destination would hold the very read that decides, under the locks
-/// the teardown holds — and anything that is not a regular file, or does not
-/// read as a cassette, is left alone and named. Attempted when there is a
+/// the teardown holds — and its size before it is read, so a large file that
+/// is no cassette is never read whole and parsed during a teardown: anything
+/// that is not a regular file, is larger than [`RETIRE_READ_LIMIT`], or does
+/// not read as a cassette is left alone and named. Attempted when there is a
 /// cassette and it can be removed, and saying so either way. The outcome
 /// rides into the drop-time notice, which never claims a removal that did not
 /// happen.
 ///
 /// The three steps are three path operations, each resolving `path` afresh,
 /// so the guarantee holds under one precondition: no other writer replaces
-/// the entry while the retirement runs. A swap between the type check and
-/// the read could put a pipe where a regular file was checked, and a swap
+/// the entry while the retirement runs. A swap between the type check and the
+/// read could put a pipe where a regular file was checked, and a swap
 /// before the removal could unlink a file nobody examined. Opening once
 /// would not close the second gap — comparing identity before unlinking
 /// still leaves a race — so the precondition is stated rather than chased.
 fn retire_earlier(path: &Path) -> Earlier {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_file() => {}
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => metadata,
         Ok(_) => return Earlier::Unrecognized,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Earlier::Absent;
         }
         Err(error) => return Earlier::Kept(error),
+    };
+    if metadata.len() > RETIRE_READ_LIMIT {
+        return Earlier::Oversized;
     }
-    match CassetteFile::read(path) {
-        Ok(_) => {}
+    match read_cassette_within(path, RETIRE_READ_LIMIT) {
+        Ok(()) => {}
         Err(CassetteError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             return Earlier::Absent;
         }
@@ -704,6 +737,22 @@ fn retire_earlier(path: &Path) -> Earlier {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Earlier::Absent,
         Err(error) => Earlier::Kept(error),
     }
+}
+
+/// Read at most `limit` bytes of the regular file at `path` and parse them
+/// as a cassette, with the provider [`CassetteFile::read`] would take.
+///
+/// # Errors
+///
+/// [`CassetteError::Io`] when the file cannot be opened or read;
+/// [`CassetteError::Parse`] when the first `limit` bytes are not a cassette
+/// — a file that grew past `limit` since its size was read is cut off
+/// here, and cut-off text is no cassette, so it stays.
+fn read_cassette_within(path: &Path, limit: u64) -> Result<(), CassetteError> {
+    let cassette = std::fs::File::open(path)?;
+    let mut text = String::new();
+    cassette.take(limit).read_to_string(&mut text)?;
+    CassetteFile::parse(&text, &directory_provider(path)).map(|_| ())
 }
 
 /// Say `message` on stderr, as well as stderr allows.
@@ -1228,6 +1277,7 @@ impl fmt::Display for RecordingTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
 
     #[test]
     fn a_secrets_refusal_is_announced_without_the_matched_values() {
@@ -1425,5 +1475,74 @@ mod tests {
                 .to_string()
                 .contains("could not be removed (x) and may replay")
         );
+        assert!(
+            Earlier::Oversized
+                .to_string()
+                .contains("may replay as this run's"),
+            "a file past the bound may be a stale cassette, and the notice says so"
+        );
+    }
+
+    /// Pad the cassette at `path` with a YAML comment to `len` bytes.
+    fn pad_with_a_comment(path: &Path, len: u64) {
+        let have = std::fs::metadata(path)
+            .expect("the cassette is there")
+            .len();
+        let mut remaining = len
+            .checked_sub(have)
+            .and_then(|remaining| remaining.checked_sub(3))
+            .expect("a comment needs its newline, hash and space");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("the cassette appends");
+        file.write_all(b"\n# ").expect("the comment starts");
+        let chunk = vec![b'x'; 1 << 20];
+        while remaining > 0 {
+            let take = remaining.min(chunk.len() as u64);
+            let bytes = usize::try_from(take).expect("a chunk fits the address space");
+            file.write_all(&chunk[..bytes]).expect("the comment grows");
+            remaining = remaining.saturating_sub(take);
+        }
+    }
+
+    #[test]
+    fn an_oversized_file_at_the_destination_is_left_unread() {
+        // The retirement reads a destination only to decide whether it is a
+        // cassette, and never past the bound: a cassette padded with a
+        // comment to a byte past it is left in place and named as too large,
+        // though it would read as one. At exactly the bound the file is read
+        // — a file of NUL bytes there is no cassette, and is left as one
+        // rather than as oversized — so the bound is the limit and not less.
+        // A teardown never reads a large file whole.
+        let directory = tempfile::tempdir().expect("a scratch directory writes");
+        let path = directory.path().join("openai").join("oversized.yaml");
+        std::fs::create_dir_all(path.parent().expect("the path has a directory"))
+            .expect("the provider directory creates");
+        Recorder::new("openai")
+            .write(&path)
+            .expect("the earlier cassette writes");
+        pad_with_a_comment(&path, RETIRE_READ_LIMIT + 1);
+        assert!(
+            matches!(retire_earlier(&path), Earlier::Oversized),
+            "a file past the bound is left alone, whatever it is"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).expect("it is still there").len(),
+            RETIRE_READ_LIMIT + 1,
+            "and untouched"
+        );
+        std::fs::write(&path, b"not a cassette").expect("a fresh file writes");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("the file opens")
+            .set_len(RETIRE_READ_LIMIT)
+            .expect("the file grows to the bound");
+        assert!(
+            matches!(retire_earlier(&path), Earlier::Unrecognized),
+            "at the bound it is read, and what is no cassette is left as one, not as oversized"
+        );
+        assert!(path.exists());
     }
 }

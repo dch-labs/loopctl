@@ -56,8 +56,17 @@ pub const CREATE_STAMPS_TABLE: &str = "CREATE TABLE IF NOT EXISTS access_stamps 
     generation INTEGER NOT NULL DEFAULT 0
 );";
 
-pub const CREATE_GENERATIONS_TABLE: &str = "CREATE TABLE IF NOT EXISTS entry_generations (
-    id         TEXT PRIMARY KEY,
+/// Creates the generation sequence: one row, the last generation allocated
+/// to any entry.
+///
+/// Every `store` allocates from it, so an id's numbers rise for as long as
+/// the file lives, whatever prune removed its row in between — a stamp that
+/// names an older generation never matches the content that replaced it.
+/// One row for the whole file: nothing is kept per id, so a store that
+/// prunes does not leave a counter behind for every id it has ever held.
+/// The `CHECK` pins the row to `singleton = 1`.
+pub const CREATE_SEQUENCE_TABLE: &str = "CREATE TABLE IF NOT EXISTS generation_sequence (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     generation INTEGER NOT NULL
 )";
 

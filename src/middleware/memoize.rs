@@ -14,6 +14,11 @@
 //!    entries whose paths (per the [`PathExtractor`]) intersect the
 //!    write's paths are evicted. A write to file A does not evict a
 //!    cached read of file B.
+//! 3. **Capacity** — the cache keeps at most [`DEFAULT_MAX_ENTRIES`]
+//!    entries (configurable with
+//!    [`MemoizingMiddleware::with_max_entries`]); an insert past the cap
+//!    evicts the oldest entry first. Lazy TTL expiry alone cannot bound
+//!    the map, since a key nobody looks up again is never revisited.
 //!
 //! A cache hit replays the stored output and duration, but never the
 //! gate record: no gate ran for the replaying dispatch, so the hit
@@ -157,6 +162,21 @@ struct CacheKey {
     input_hash: u64,
 }
 
+/// How many distinct entries the cache keeps when no cap is set.
+///
+/// The map is bounded independently of the TTL: lazy expiry only frees
+/// a key someone looks up again, so a session that calls a tool with
+/// many distinct inputs would otherwise retain every result it ever
+/// produced. At capacity, each new insert drops the entries a turn reset
+/// has already expired, then evicts the entry with the earliest
+/// `turn_number` (then the earliest insertion) of those that remain.
+///
+/// Set a smaller cap with
+/// [`MemoizingMiddleware::with_max_entries`] when one entry is large
+/// — a cached file read or search result can be far larger than the
+/// per-entry bookkeeping this default assumes.
+pub const DEFAULT_MAX_ENTRIES: usize = 1024;
+
 /// A single cached entry: the result, when it was inserted, and what
 /// paths it touched.
 struct CacheEntry {
@@ -171,8 +191,11 @@ struct CacheEntry {
     /// The `turn_number` at which the entry was inserted.
     ///
     /// Compared against the current turn for TTL expiry via
-    /// `current_turn.saturating_sub(turn_inserted) >= ttl_turns`.
-    /// Stale entries are evicted lazily on lookup.
+    /// [`is_expired`]: a current turn that moved backwards reads as
+    /// expired, so a fresh run resetting its counter cannot make an
+    /// old entry look fresh. Stale entries are evicted lazily on
+    /// lookup and, at the cap, the ones a reset expired go first and
+    /// the oldest of the rest after them.
     turn_inserted: usize,
 
     /// Paths the original call touched, per the `PathExtractor`.
@@ -184,6 +207,22 @@ struct CacheEntry {
     /// computation tool) — such entries are only TTL-evicted, never
     /// path-evicted.
     paths: Vec<String>,
+
+    /// Insertion order among entries sharing a turn.
+    ///
+    /// Stamped from [`CacheState::next_seq`] on insert and compared
+    /// beside `turn_inserted` when the cache trims to capacity, so the
+    /// earliest insertion on a turn is the first one evicted.
+    seq: u64,
+
+    /// The reset epoch the call that produced this entry was dispatched in.
+    ///
+    /// Compared with [`CacheState::reset_epoch`] when the cache trims to
+    /// capacity: an entry from an earlier epoch was computed under the
+    /// previous run's turn numbering and goes before any live entry. The
+    /// dispatch entry decides it, never the completion — a slow call that
+    /// finishes on a later turn is still this run's.
+    reset_epoch: u64,
 }
 
 /// Interior cache state: the entry map plus the invalidation epoch.
@@ -193,8 +232,10 @@ struct CacheEntry {
 /// captured at dispatch start while holding the lock, so a result computed
 /// before a write either lands before the write's eviction (and is evicted
 /// by it) or is skipped — it can never land after an eviction it never
-/// saw and outlive it until the TTL expires.
-#[derive(Default)]
+/// saw and outlive it until the TTL expires. The turn counter is watched
+/// the same way: every dispatch reports its turn under the lock, a turn
+/// lower than the last one seen is a fresh run's restart and steps the
+/// reset epoch, and each entry carries the epoch it was dispatched in.
 struct CacheState {
     /// Successful results keyed by `(tool, canonical input)`.
     ///
@@ -207,6 +248,50 @@ struct CacheState {
     /// Bumped by [`invalidate_paths`] under the lock; compared by
     /// [`insert`] under the same lock.
     write_epoch: u64,
+
+    /// The turn number of the latest dispatch the cache has seen, if any.
+    ///
+    /// Replaced on every dispatch entry by [`enter_dispatch`]; a dispatch
+    /// reporting a lower turn than this is the first of a fresh run.
+    last_turn: Option<usize>,
+
+    /// Monotonic count of turn-counter resets the cache has seen.
+    ///
+    /// Stepped by [`enter_dispatch`] when a dispatch reports a lower turn
+    /// than the last one; stamped on each entry at insertion and read by
+    /// [`trim_to_capacity`], which drops the entries of earlier epochs
+    /// before choosing a victim among the rest.
+    reset_epoch: u64,
+
+    /// Monotonic counter stamped onto each inserted entry's sequence.
+    ///
+    /// Compared beside `turn_inserted` by [`trim_to_capacity`], so two
+    /// entries inserted on the same turn evict in insertion order.
+    next_seq: u64,
+
+    /// Most entries this cache keeps before evicting the oldest.
+    ///
+    /// Set by [`MemoizingMiddleware::with_max_entries`]; defaults to
+    /// [`DEFAULT_MAX_ENTRIES`].
+    max_entries: usize,
+}
+
+impl Default for CacheState {
+    /// The empty state, keeping [`DEFAULT_MAX_ENTRIES`] entries.
+    ///
+    /// Every cache starts here, with no entry, no write behind it, and the
+    /// sequence counter at zero; the cap moves only when a host sets it
+    /// through `MemoizingMiddleware::with_max_entries`.
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            write_epoch: 0,
+            last_turn: None,
+            reset_epoch: 0,
+            next_seq: 0,
+            max_entries: DEFAULT_MAX_ENTRIES,
+        }
+    }
 }
 
 /// Deduplicates repeat tool calls by `(tool_name, hash(canonical input))`.
@@ -223,10 +308,29 @@ struct CacheState {
 ///
 /// # Cache size
 ///
-/// The cache grows with distinct `(tool, input)` pairs up to TTL
-/// expiry. There is no LRU eviction in this middleware; if a long
-/// session produces many distinct inputs, pair it with a tighter
-/// `ttl_turns`.
+/// The cache is bounded at [`DEFAULT_MAX_ENTRIES`] entries regardless
+/// of the TTL. Lazy TTL expiry only frees a key that is looked up
+/// again, so a long session calling a tool with many distinct inputs
+/// would otherwise retain every result it ever stored; when an insert
+/// would exceed the cap, the entries a turn reset has already expired
+/// are dropped first and then the oldest entry (earliest `turn_number`,
+/// then earliest insertion) is evicted. Pair a tighter
+/// `ttl_turns` with [`with_max_entries`](Self::with_max_entries) when
+/// the cached results are large.
+///
+/// # One turn counter
+///
+/// The cache reads the turn every dispatch reports, and takes a lower turn
+/// than the last one for a fresh run's restart: such an entry is expired
+/// on lookup and goes first at the cap. That reading is right for one
+/// middleware serving one loop, whose runs number their turns in one
+/// series. A middleware shared between sessions that number their turns
+/// independently is not partitioned: a lookup compares turn numbers, never
+/// sessions, so a session is served another's result whenever the two
+/// happen to be on the same turn, while the other's lower counter still
+/// reads as a reset and sends the first session's entries to the cap early.
+/// Give each such session its own middleware; share one only where the
+/// turn numbering is shared and the sessions may see each other's results.
 ///
 /// # Registration
 ///
@@ -295,13 +399,34 @@ impl MemoizingMiddleware {
             ttl_turns,
         }
     }
+
+    /// Cap how many distinct entries the cache keeps.
+    ///
+    /// Builder-style; the default is [`DEFAULT_MAX_ENTRIES`]. The cap
+    /// is clamped to at least one — a cache that can hold nothing
+    /// would only pay the bookkeeping. When an insert pushes the
+    /// count past the cap, the entries a turn reset has already expired
+    /// go first, then the entry with the earliest `turn_number` (then the
+    /// earliest insertion) is removed until the cap holds; an existing
+    /// cache is trimmed by age when the cap is set.
+    #[must_use]
+    pub fn with_max_entries(mut self, max_entries: usize) -> Self {
+        let state = crate::error::recover_guard(self.cache.get_mut());
+        state.max_entries = max_entries.max(1);
+        trim_to_capacity(state);
+        self
+    }
 }
 
 impl std::fmt::Debug for MemoizingMiddleware {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let len = crate::error::recover_guard(self.cache.lock()).entries.len();
+        let (len, max_entries) = {
+            let guard = crate::error::recover_guard(self.cache.lock());
+            (guard.entries.len(), guard.max_entries)
+        };
         f.debug_struct("MemoizingMiddleware")
             .field("cache_entries", &len)
+            .field("max_entries", &max_entries)
             .field("tools", &self.tools)
             .field("write_tools", &self.write_tools)
             .field("ttl_turns", &self.ttl_turns)
@@ -326,15 +451,10 @@ impl ToolMiddleware for MemoizingMiddleware {
         } else {
             None
         };
-        // The invalidation paths stored beside a cache entry must
-        // describe the same input the key was built from — an inner
-        // middleware may rewrite `ctx.input` during dispatch, and paths
-        // taken from the rewritten input would never match the writes
-        // that need to evict this entry.
         let input_at_key = is_memoized.then(|| ctx.input.clone());
         let ttl_turns = self.ttl_turns;
         let current_turn = ctx.turn_number;
-        let epoch_at_dispatch = is_memoized.then(|| current_epoch(&self.cache));
+        let epochs_at_dispatch = is_memoized.then(|| enter_dispatch(&self.cache, current_turn));
 
         Box::pin(async move {
             if is_memoized
@@ -370,8 +490,16 @@ impl ToolMiddleware for MemoizingMiddleware {
                     input,
                     &ctx.tool_context.cwd,
                 );
-                if let (Some(key), Some(epoch)) = (key, epoch_at_dispatch) {
-                    insert(&self.cache, key, result.clone(), current_turn, paths, epoch);
+                if let (Some(key), Some((epoch, reset_epoch))) = (key, epochs_at_dispatch) {
+                    insert(
+                        &self.cache,
+                        key,
+                        result.clone(),
+                        current_turn,
+                        paths,
+                        epoch,
+                        reset_epoch,
+                    );
                 }
             }
 
@@ -418,6 +546,29 @@ fn record_cache_miss(is_memoized: bool) {
     }
 }
 
+/// Whether an entry has outlived its TTL at `current_turn`.
+///
+/// A turn counter that moved *backwards* — a fresh run reusing this
+/// middleware with its count reset — reads as expired too. The
+/// saturating subtraction this replaces made such a reset look like an
+/// age of zero, so a result stored on a previous run's later turn was
+/// served as fresh until the new count climbed past it.
+fn is_expired(current_turn: usize, inserted_at: usize, ttl_turns: u32) -> bool {
+    predates_turn_reset(current_turn, inserted_at)
+        || current_turn.saturating_sub(inserted_at) >= ttl_turns as usize
+}
+
+/// Whether `inserted_at` lies beyond the current turn, as it does once a
+/// fresh run has restarted the turn counter.
+///
+/// The condition [`is_expired`] reads as expiry and the capacity eviction
+/// reads as dead weight: such an entry's turn is in the previous run's
+/// numbering, so it never becomes fresh again and never deserves to
+/// outlive a live entry at the cap.
+fn predates_turn_reset(current_turn: usize, inserted_at: usize) -> bool {
+    current_turn < inserted_at
+}
+
 /// Look up a key in the cache, returning a cloned entry only if it
 /// exists and is not TTL-expired. Stale entries are evicted as a side
 /// effect of the lookup (lazy expiry).
@@ -428,10 +579,8 @@ fn lookup_fresh(
     ttl_turns: u32,
 ) -> Option<ToolDispatchResult> {
     let mut guard = crate::error::recover_guard(cache.lock());
-    let expired =
-        |entry: &CacheEntry| current_turn.saturating_sub(entry.turn_inserted) >= ttl_turns as usize;
     if let Some(entry) = guard.entries.get(key)
-        && expired(entry)
+        && is_expired(current_turn, entry.turn_inserted, ttl_turns)
     {
         guard.entries.remove(key);
         return None;
@@ -452,7 +601,9 @@ fn lookup_fresh(
 /// epoch since (a write may have completed while this call was in
 /// flight), the insert is skipped — the computed result may reflect
 /// pre-write state and would otherwise outlive the invalidation until
-/// the TTL expires. Returns whether the entry was stored.
+/// the TTL expires. `reset_epoch_at_dispatch` is the reset epoch captured
+/// at the same moment and is only stamped on the entry, for the trim.
+/// Returns whether the entry was stored.
 fn insert(
     cache: &Mutex<CacheState>,
     key: CacheKey,
@@ -460,27 +611,87 @@ fn insert(
     turn_inserted: usize,
     paths: Vec<String>,
     epoch_at_dispatch: u64,
+    reset_epoch_at_dispatch: u64,
 ) -> bool {
     let mut guard = crate::error::recover_guard(cache.lock());
     if guard.write_epoch != epoch_at_dispatch {
         return false;
     }
+    let seq = guard.next_seq;
+    guard.next_seq = guard.next_seq.saturating_add(1);
     guard.entries.insert(
         key,
         CacheEntry {
             result,
             turn_inserted,
             paths,
+            seq,
+            reset_epoch: reset_epoch_at_dispatch,
         },
     );
+    trim_to_capacity(&mut guard);
     true
+}
+
+/// Note a dispatch of turn `turn` at its entry, and read both epochs it
+/// is dispatched under.
+///
+/// Under the lock: a turn lower than the last one a dispatch reported is a
+/// fresh run's restart, so the reset epoch steps; the latest turn is then
+/// this one. The write epoch is read beside it. Deciding the reset here —
+/// from the order dispatches *start* in, which a run keeps monotonic — is
+/// what keeps a slow call's completion from reading as one: its result
+/// arrives carrying the epoch it started in, whatever turn the run has
+/// reached since.
+fn enter_dispatch(cache: &Mutex<CacheState>, turn: usize) -> (u64, u64) {
+    let mut guard = crate::error::recover_guard(cache.lock());
+    if guard.last_turn.is_some_and(|last| turn < last) {
+        guard.reset_epoch = guard.reset_epoch.saturating_add(1);
+    }
+    guard.last_turn = Some(turn);
+    (guard.write_epoch, guard.reset_epoch)
+}
+
+/// Evict the oldest entries until the state holds at most its cap.
+///
+/// "Oldest" is the smallest `(turn_number, insertion sequence)` pair:
+/// TTL expiry is lazy and only touches a key someone looks up again, so
+/// without this bound every distinct input ever seen would stay
+/// allocated for the life of the middleware. Over the cap, the entries of
+/// earlier reset epochs are dropped first: their turns belong to the
+/// previous run's numbering, so after the counter restarted they sort
+/// *after* every fresh entry, and the fresh one would otherwise be the
+/// victim of its own insert, over and over, until the counter caught up.
+/// The epoch each entry was dispatched in decides it, never the turn the
+/// inserting call was dispatched on — a slow call finishing on a later
+/// turn is no reset, and its own entry is the one that goes.
+fn trim_to_capacity(state: &mut CacheState) {
+    if state.entries.len() > state.max_entries {
+        let current = state.reset_epoch;
+        state
+            .entries
+            .retain(|_, entry| entry.reset_epoch == current);
+    }
+    while state.entries.len() > state.max_entries {
+        let Some(victim) = state
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| (entry.turn_inserted, entry.seq))
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
+        state.entries.remove(&victim);
+    }
 }
 
 /// Read the current invalidation epoch under the cache lock.
 ///
-/// Captured by the dispatch path before the inner call runs, so the
-/// post-dispatch [`insert`] can detect a concurrent write-class
-/// invalidation.
+/// For the tests that insert entries directly: the dispatch path reads
+/// both epochs through [`enter_dispatch`] under one hold instead, and
+/// [`insert`] compares the one it captured with the live value to detect a
+/// write-class invalidation that landed while the call ran.
+#[cfg(test)]
 fn current_epoch(cache: &Mutex<CacheState>) -> u64 {
     crate::error::recover_guard(cache.lock()).write_epoch
 }
@@ -1002,6 +1213,7 @@ mod tests {
             0,
             vec![],
             0,
+            0,
         );
         let result = lookup_fresh(&cache, &key, 1, 10);
         assert!(result.is_some(), "fresh entry should hit");
@@ -1026,6 +1238,7 @@ mod tests {
             },
             0,
             vec![],
+            0,
             0,
         );
         // ttl_turns=2: entry inserted at turn 0 is fresh at turn 1
@@ -1066,6 +1279,7 @@ mod tests {
             0,
             vec![],
             0,
+            0,
         );
         insert(
             &cache,
@@ -1082,6 +1296,7 @@ mod tests {
             },
             1,
             vec![],
+            0,
             0,
         );
         let result = lookup_fresh(&cache, &key, 2, 10).unwrap();
@@ -1115,6 +1330,7 @@ mod tests {
             0,
             vec!["a.rs".to_string()],
             0,
+            0,
         );
         insert(
             &cache,
@@ -1122,6 +1338,7 @@ mod tests {
             result,
             0,
             vec!["b.rs".to_string()],
+            0,
             0,
         );
 
@@ -1158,6 +1375,7 @@ mod tests {
             },
             0,
             vec!["x".to_string()],
+            0,
             0,
         );
         invalidate_paths(&cache, &[]);
@@ -1198,8 +1416,9 @@ mod tests {
             0,
             vec!["shared.rs".to_string()],
             0,
+            0,
         );
-        insert(&cache, k2, result, 0, vec!["shared.rs".to_string()], 0);
+        insert(&cache, k2, result, 0, vec!["shared.rs".to_string()], 0, 0);
 
         invalidate_paths(&cache, &["shared.rs".to_string()]);
         let guard = crate::error::recover_guard(cache.lock());
@@ -1256,7 +1475,7 @@ mod tests {
             "an eviction bumps the invalidation epoch"
         );
         assert!(
-            !insert(&cache, key, result, 0, vec!["x".to_string()], epoch),
+            !insert(&cache, key, result, 0, vec!["x".to_string()], epoch, 0),
             "an insert whose dispatch predated the invalidation must be skipped"
         );
         assert!(
@@ -1281,7 +1500,15 @@ mod tests {
         };
         let epoch = current_epoch(&cache);
         assert!(
-            insert(&cache, key.clone(), result, 0, vec!["x".to_string()], epoch),
+            insert(
+                &cache,
+                key.clone(),
+                result,
+                0,
+                vec!["x".to_string()],
+                epoch,
+                0
+            ),
             "an insert at the current epoch must be stored"
         );
         assert!(
@@ -1728,5 +1955,219 @@ mod tests {
             cached.output.to_string().contains("[cached]"),
             "after the wave settles, the next identical read is served from the cache"
         );
+    }
+
+    #[tokio::test]
+    async fn cache_keeps_at_most_its_cap_evicting_the_oldest_entry() {
+        let mw = make_middleware(Arc::new(PathFromInput), 10).with_max_entries(2);
+        let (pipeline, calls) = pipeline(mw, ToolContent::from_string("file contents"), false);
+
+        for path in ["a.rs", "b.rs", "c.rs"] {
+            let mut ctx = ctx_for("Read", serde_json::json!({"path": path}), 0);
+            pipeline.dispatch(&mut ctx).await;
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        let mut ctx = ctx_for("Read", serde_json::json!({"path": "a.rs"}), 0);
+        let evicted = pipeline.dispatch(&mut ctx).await;
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "the oldest entry was evicted, so its read runs again"
+        );
+        assert!(!evicted.output.to_string().contains("[cached]"));
+
+        let mut ctx = ctx_for("Read", serde_json::json!({"path": "c.rs"}), 0);
+        let cached = pipeline.dispatch(&mut ctx).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert!(
+            cached.output.to_string().contains("[cached]"),
+            "the newest entry is the one that stays"
+        );
+    }
+
+    #[test]
+    fn trim_to_capacity_evicts_the_earliest_turn_first() {
+        let cache = Mutex::new(CacheState {
+            max_entries: 2,
+            ..CacheState::default()
+        });
+        let result = || ToolDispatchResult {
+            tool_call_id: String::new(),
+            output: ToolContent::from_string("content"),
+            is_error: false,
+            duration: Duration::ZERO,
+            resolved_tool_name: String::new(),
+            display_hint: None,
+            retention: None,
+            gate: None,
+        };
+        let early = make_key("Read", &serde_json::json!({"path": "early"}));
+        let late = make_key("Read", &serde_json::json!({"path": "late"}));
+        let newest = make_key("Read", &serde_json::json!({"path": "newest"}));
+        insert(&cache, early.clone(), result(), 5, vec![], 0, 0);
+        insert(&cache, late.clone(), result(), 9, vec![], 0, 0);
+        insert(&cache, newest.clone(), result(), 9, vec![], 0, 0);
+
+        let guard = crate::error::recover_guard(cache.lock());
+        assert_eq!(guard.entries.len(), 2, "the cap holds");
+        assert!(
+            !guard.entries.contains_key(&early),
+            "the entry from the earliest turn was evicted"
+        );
+        assert!(guard.entries.contains_key(&late));
+        assert!(guard.entries.contains_key(&newest));
+    }
+
+    #[tokio::test]
+    async fn a_reset_turn_counter_expires_entries_from_the_older_count() {
+        let mw = make_middleware(Arc::new(PathFromInput), 10);
+        let (pipeline, calls) = pipeline(mw, ToolContent::from_string("file contents"), false);
+        let mut ctx = ctx_for("Read", serde_json::json!({"path": "foo.rs"}), 5);
+        pipeline.dispatch(&mut ctx).await;
+
+        // A fresh run reuses the middleware with its turn count reset to
+        // zero; a stored entry from the previous run's later turn must
+        // not read as age zero and answer the new run from cache.
+        let mut ctx = ctx_for("Read", serde_json::json!({"path": "foo.rs"}), 0);
+        let fresh = pipeline.dispatch(&mut ctx).await;
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the backwards turn count expires the old entry"
+        );
+        assert!(!fresh.output.to_string().contains("[cached]"));
+    }
+
+    #[tokio::test]
+    async fn after_a_turn_reset_a_fresh_entry_replaces_the_expired_one_instead_of_itself() {
+        let mw = make_middleware(Arc::new(PathFromInput), 10).with_max_entries(1);
+        let (pipeline, calls) = pipeline(mw, ToolContent::from_string("file contents"), false);
+        let mut ctx = ctx_for("Read", serde_json::json!({"path": "a.rs"}), 5);
+        pipeline.dispatch(&mut ctx).await;
+
+        // A new run restarts the turn counter at zero. The turn-5 entry is
+        // expired from here on, but only a lookup of its own key would have
+        // noticed — so the eviction has to see it too, or the fresh entry
+        // sorts "older" than it and evicts itself on every insert.
+        let mut ctx = ctx_for("Read", serde_json::json!({"path": "b.rs"}), 0);
+        pipeline.dispatch(&mut ctx).await;
+        let mut ctx = ctx_for("Read", serde_json::json!({"path": "b.rs"}), 0);
+        let again = pipeline.dispatch(&mut ctx).await;
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the second read of b.rs is served from the cache: a.rs went, not b.rs"
+        );
+        assert!(again.output.to_string().contains("[cached]"));
+    }
+
+    #[tokio::test]
+    async fn a_delayed_completion_evicts_itself_and_keeps_the_newer_entries() {
+        // Read A starts on turn 0 and finishes late; B and C run and finish
+        // on turn 1 and fill a cache of two. A's result then arrives
+        // carrying the turn it was dispatched on — a slow call, not a reset
+        // — and must be the entry that goes to the cap, not the newer two.
+        struct GatedRead {
+            gate: Arc<tokio::sync::Notify>,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl ToolMiddleware for GatedRead {
+            fn name(&self) -> &'static str {
+                "gated_read"
+            }
+            fn dispatch<'a>(
+                &'a self,
+                ctx: &'a mut ToolDispatchContext,
+                _next: &'a ToolPipeline,
+            ) -> Pin<Box<dyn Future<Output = ToolDispatchResult> + Send + 'a>> {
+                let calls = Arc::clone(&self.calls);
+                let gate = Arc::clone(&self.gate);
+                let gated = ctx.input.get("path").and_then(Value::as_str) == Some("a.rs");
+                Box::pin(async move {
+                    if gated {
+                        gate.notified().await;
+                    }
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    ToolDispatchResult {
+                        output: ToolContent::from_string(if gated { "a" } else { "bc" }),
+                        is_error: false,
+                        resolved_tool_name: String::new(),
+                        tool_call_id: String::new(),
+                        duration: std::time::Duration::ZERO,
+                        display_hint: None,
+                        retention: None,
+                        gate: None,
+                    }
+                })
+            }
+        }
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pipeline = ToolPipeline::builder()
+            .with_middleware(make_middleware(Arc::new(PathFromInput), 10).with_max_entries(2))
+            .with_middleware(GatedRead {
+                gate: Arc::clone(&gate),
+                calls: Arc::clone(&calls),
+            })
+            .with_core(Arc::new(ToolRegistry::new()))
+            .build()
+            .expect("pipeline builds");
+
+        let mut ctx_a = ctx_for("Read", serde_json::json!({"path": "a.rs"}), 0);
+        let a = pipeline.dispatch(&mut ctx_a);
+        tokio::pin!(a);
+        assert!(
+            futures::poll!(a.as_mut()).is_pending(),
+            "a.rs is held at the gate"
+        );
+        for path in ["b.rs", "c.rs"] {
+            let mut ctx = ctx_for("Read", serde_json::json!({"path": path}), 1);
+            pipeline.dispatch(&mut ctx).await;
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        gate.notify_one();
+        a.await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        let mut ctx = ctx_for("Read", serde_json::json!({"path": "b.rs"}), 1);
+        let again = pipeline.dispatch(&mut ctx).await;
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "b.rs is still cached: the slow a.rs went to the cap, not the newer entries"
+        );
+        assert!(again.output.to_string().contains("[cached]"));
+    }
+
+    #[tokio::test]
+    async fn a_memoizer_shared_between_two_turn_numberings_hits_across_them_on_equal_turns_and_evicts_the_older_session_first()
+     {
+        // Session A numbers its turns 0..; session B, sharing the pipeline,
+        // restarts at 0. The cache compares turn numbers, not sessions: B's
+        // lookup of x.rs at turn 0 is a hit on A's turn-0 entry — the
+        // cross-session reuse the doc admits. Every dispatch still reports
+        // its turn, so B's lower turn reads as a reset, and the cost falls
+        // at the cap: A's entries go first.
+        let mw = make_middleware(Arc::new(PathFromInput), 10).with_max_entries(2);
+        let (pipeline, calls) = pipeline(mw, ToolContent::from_string("file contents"), false);
+        for (path, turn) in [("x.rs", 0), ("y.rs", 5)] {
+            let mut ctx = ctx_for("Read", serde_json::json!({"path": path}), turn);
+            pipeline.dispatch(&mut ctx).await;
+        }
+        let mut ctx = ctx_for("Read", serde_json::json!({"path": "x.rs"}), 0);
+        let from_b = pipeline.dispatch(&mut ctx).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(from_b.output.to_string().contains("[cached]"));
+        let mut ctx = ctx_for("Read", serde_json::json!({"path": "z.rs"}), 5);
+        pipeline.dispatch(&mut ctx).await;
+        let mut ctx = ctx_for("Read", serde_json::json!({"path": "y.rs"}), 5);
+        let y_again = pipeline.dispatch(&mut ctx).await;
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "B's lower turn stepped the reset epoch, so A's x.rs and y.rs went before z.rs at the cap"
+        );
+        assert!(!y_again.output.to_string().contains("[cached]"));
     }
 }

@@ -687,3 +687,317 @@ async fn a_count_error_reads_as_zero_with_the_entry_table_gone() {
     drop(saboteur);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_locked_database_never_holds_the_thread_polling_a_store_write() {
+    let dir = temp_dir("busy-handshake");
+    let path = dir.join("memory.db");
+    let store = std::sync::Arc::new(SqliteMemoryStore::open(&path).unwrap());
+
+    // A second connection holds the write lock until the test has seen the
+    // writer polled once and found it still pending. A store that waited
+    // inside that poll could never signal, so the holder also stops on a
+    // watchdog, and that case fails on the assertion below instead of
+    // hanging.
+    let blocker = rusqlite::Connection::open(&path).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (polled_tx, polled_rx) = std::sync::mpsc::channel::<()>();
+    let release = std::thread::spawn(move || {
+        let handshake = polled_rx.recv_timeout(Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(100));
+        blocker.execute_batch("ROLLBACK").unwrap();
+        handshake
+    });
+
+    let writer_store = std::sync::Arc::clone(&store);
+    let writer = tokio::spawn(async move {
+        writer_store
+            .store(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "waits for the lock another connection holds",
+            ))
+            .await
+    });
+
+    tokio::task::yield_now().await;
+    assert!(
+        !writer.is_finished(),
+        "the first poll answered while the lock was still held: the store waited for the database inside its poll"
+    );
+    polled_tx
+        .send(())
+        .expect("the holder still waits for the handshake");
+    writer.await.unwrap().unwrap();
+    assert!(
+        release.join().unwrap().is_ok(),
+        "the holder released on the handshake, not on the watchdog"
+    );
+    assert_eq!(
+        store.len(),
+        1,
+        "the write committed once the lock was released"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A subscriber that keeps the message of every event it is given.
+#[derive(Clone, Default)]
+struct Messages(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Messages {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _id: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _id: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Keep(Option<String>);
+        impl tracing::field::Visit for Keep {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "message" {
+                    self.0 = Some(value.to_string());
+                }
+            }
+
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = Some(format!("{value:?}"));
+                }
+            }
+        }
+        let mut keep = Keep(None);
+        event.record(&mut keep);
+        if let Some(message) = keep.0 {
+            self.0.lock().unwrap().push(message);
+        }
+    }
+
+    fn enter(&self, _id: &tracing::span::Id) {}
+
+    fn exit(&self, _id: &tracing::span::Id) {}
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_warning_raised_inside_the_blocking_worker_reaches_a_scoped_subscriber() {
+    let dir = temp_dir("scoped-subscriber");
+    let path = dir.join("memory.db");
+    let store = SqliteMemoryStore::open(&path).unwrap();
+    store
+        .store(MemoryEntry::new(
+            MemoryCategory::Fact,
+            "an entry the query word reaches",
+        ))
+        .await
+        .unwrap();
+    // The access-stamp write is the operation's own warning path: with the
+    // table gone, a retrieve that matches the entry tries to stamp, fails,
+    // and says so — from the worker thread.
+    let saboteur = rusqlite::Connection::open(&path).unwrap();
+    saboteur.execute_batch("DROP TABLE access_stamps").unwrap();
+
+    let messages = Messages::default();
+    {
+        let _scoped = tracing::subscriber::set_default(messages.clone());
+        store.retrieve("reaches", 5).await.unwrap();
+    }
+    assert!(
+        messages
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|message| message.contains("recording access stamps failed")),
+        "the worker's warning reaches the scoped subscriber on the thread that polled: {:?}",
+        messages.0
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn an_older_database_gains_the_generation_columns_on_open() {
+    // A file written before rows and stamps carried a generation keeps its
+    // shape through `CREATE TABLE IF NOT EXISTS`; opening it adds the column
+    // to both tables with the default a fresh file would have, and nothing
+    // in the file is lost.
+    let dir = temp_dir("older-database");
+    let path = dir.join("memory.db");
+    {
+        let old = rusqlite::Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE memory_entries (
+                id TEXT PRIMARY KEY, category TEXT NOT NULL, memory TEXT NOT NULL,
+                tags TEXT NOT NULL, created_at INTEGER NOT NULL, relevance REAL NOT NULL,
+                access_count INTEGER NOT NULL, validated INTEGER NOT NULL,
+                last_accessed INTEGER, last_decayed INTEGER);
+             CREATE TABLE access_stamps (id TEXT PRIMARY KEY, stamped_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+        let columns: i64 = old
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('memory_entries')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 10, "the old table has no generation column");
+    }
+    let store = SqliteMemoryStore::open(&path).unwrap();
+    let columns = |table: &str| -> i64 {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row(
+                &format!("SELECT COUNT(*) FROM pragma_table_info('{table}')"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(columns("memory_entries"), 11);
+    assert_eq!(columns("access_stamps"), 3);
+    let sequence: i64 = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM generation_sequence", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        sequence, 0,
+        "nothing on file to seed from: the first store allocates 0 as a fresh file's does"
+    );
+    drop(SqliteMemoryStore::open(&path).unwrap());
+    assert_eq!(columns("memory_entries"), 11, "a second open adds nothing");
+    store
+        .store(MemoryEntry::new(
+            MemoryCategory::Fact,
+            "a row in the migrated file",
+        ))
+        .await
+        .unwrap();
+    store.consolidate().await.unwrap();
+    let kept = store.retrieve("migrated", 5).await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].access_count, 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn an_older_database_with_rows_opens_with_its_sequence_seeded() {
+    // A file written before rows carried a generation holds its rows at the
+    // default once the columns are added, and nothing has allocated from a
+    // sequence it never had. Opening it starts the sequence from the highest
+    // generation on file, so the first store through this version allocates
+    // above them — an id pruned before that store and restored afterwards
+    // never takes back the generation a delayed stamp still names.
+    let dir = temp_dir("older-database-seeded");
+    let path = dir.join("memory.db");
+    let mut old_row = MemoryEntry::new(MemoryCategory::Fact, "a row the old binary kept");
+    let old_row_id = old_row.id.to_string();
+    {
+        let old = rusqlite::Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE memory_entries (
+                id TEXT PRIMARY KEY, category TEXT NOT NULL, memory TEXT NOT NULL,
+                tags TEXT NOT NULL, created_at INTEGER NOT NULL, relevance REAL NOT NULL,
+                access_count INTEGER NOT NULL, validated INTEGER NOT NULL,
+                last_accessed INTEGER, last_decayed INTEGER);
+             CREATE TABLE access_stamps (id TEXT PRIMARY KEY, stamped_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+        old.execute(
+            "INSERT INTO memory_entries \
+                 (id, category, memory, tags, created_at, relevance, access_count, validated) \
+             VALUES (?1, 'fact', ?2, '[]', 1, 1.0, 0, 1)",
+            [old_row.id.to_string(), old_row.memory.clone()],
+        )
+        .unwrap();
+    }
+    let store = SqliteMemoryStore::open(&path).unwrap();
+    let sequence: i64 = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT generation FROM generation_sequence WHERE singleton = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        sequence, 0,
+        "the open started the sequence from the generations on file"
+    );
+    let generation = |id: &str| -> i64 {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT generation FROM memory_entries WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let fresh = MemoryEntry::new(MemoryCategory::Fact, "a row stored after the migration");
+    let fresh_id = fresh.id.to_string();
+    store.store(fresh).await.unwrap();
+    assert_eq!(
+        generation(&fresh_id),
+        1,
+        "the first store on a migrated file allocates above the generations it held"
+    );
+    old_row.memory = "the old row restored under new content".to_string();
+    store.store(old_row).await.unwrap();
+    assert_eq!(
+        generation(&old_row_id),
+        2,
+        "and a row the file held is replaced at the next generation, not its own again"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_fresh_database_keeps_last_decayed_nullable() {
+    // The bootstrap's DDL gives every column its own definition: a missing
+    // comma once made `last_decayed` swallow the next column's NOT NULL
+    // DEFAULT 0, and because the writer is INSERT OR REPLACE, every new
+    // entry then came back with a decay stamp at the epoch — and no error.
+    let dir = temp_dir("fresh-schema");
+    let path = dir.join("memory.db");
+    let store = SqliteMemoryStore::open(&path).unwrap();
+    let probe = rusqlite::Connection::open(&path).unwrap();
+    let column = |table: &str, name: &str| -> Option<(i64, Option<String>)> {
+        let mut statement = probe
+            .prepare(&format!("SELECT * FROM pragma_table_info('{table}')"))
+            .unwrap();
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|(column, _, _)| column == name)
+            .map(|(_, notnull, default)| (notnull, default))
+    };
+    let (notnull, default) = column("memory_entries", "last_decayed").expect("the column exists");
+    assert_eq!(notnull, 0, "last_decayed stays nullable");
+    assert_eq!(default, None, "and takes no default");
+    let (notnull, default) = column("memory_entries", "generation").expect("a column of its own");
+    assert_eq!((notnull, default.as_deref()), (1, Some("0")));
+    store
+        .store(MemoryEntry::new(MemoryCategory::Fact, "a fresh entry"))
+        .await
+        .unwrap();
+    let kept = store.retrieve("fresh", 5).await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        kept[0].last_decayed, None,
+        "a new entry has no decay stamp; the epoch is not one"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

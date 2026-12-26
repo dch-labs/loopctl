@@ -75,7 +75,9 @@ use std::sync::Arc;
 
 pub use crate::tool::ToolDispatchResult;
 
-pub use memoize::{MemoizingMiddleware, NoopPathExtractor, PathExtractor, WritePathExtractor};
+pub use memoize::{
+    DEFAULT_MAX_ENTRIES, MemoizingMiddleware, NoopPathExtractor, PathExtractor, WritePathExtractor,
+};
 
 pub use crate::tool::permission::{GateDecision, GateRuleSource, GateVerdict};
 pub use output_limit::OutputLimitMiddleware;

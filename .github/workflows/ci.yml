@@ -46,6 +46,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --all-features
       - run: cargo test -p loopctl-derive
+      - run: cargo test -p loopctl-otel --features logs
       - name: Conformance matrix
         if: always()
         run: cat target/provider-conformance/matrix.md || echo "no matrix produced"
@@ -69,6 +70,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo clippy --all-targets -p loopctl-derive -- -D warnings
+      - run: cargo clippy --all-targets -p loopctl-otel --features logs -- -D warnings
 
   clippy-default:
     runs-on: ubuntu-latest
@@ -148,6 +150,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo doc --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo doc --no-deps -p loopctl-otel --features logs
         env:
           RUSTDOCFLAGS: -D warnings
 

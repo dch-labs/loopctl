@@ -178,10 +178,12 @@ pub struct Header {
     /// Whether the value is a credential.
     ///
     /// `true` for a header built with [`Header::sensitive`]; `Debug`
-    /// then prints `[REDACTED]` in the value's place, and the mark is
-    /// what a recorder scrubs by before writing. Deserializes to `false`
-    /// when absent, so a recording written before the flag existed reads
-    /// as plain.
+    /// then prints `[REDACTED]` in the value's place, and the wire tap
+    /// reports the value as redacted. A cassette recording (the `cassette`
+    /// feature) drops a marked header whole, on the request and the response
+    /// side alike, whatever its name — the mark outranks the name-based
+    /// scrub. Deserializes to `false` when absent, so a recording written
+    /// before the flag existed reads as plain.
     #[serde(default)]
     pub sensitive: bool,
 }

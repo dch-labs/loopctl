@@ -391,8 +391,59 @@ pub struct OtelTracingLayer {
     /// layer (which holds `None`) or a pipeline whose meter lost the
     /// set-once race cannot mark another pipeline's exports dead.
     installed_meter: Option<Arc<crate::metrics::MeterHandle>>,
+
+    /// The bridge that turns the host's `tracing` events into `OTLP` log
+    /// records, when a logs pipeline was built.
+    ///
+    /// A second inner layer beside the span bridge, fed the same events,
+    /// so a host installs one subscriber and both signals leave. It reads
+    /// the current span's context when a record is built, which is what
+    /// puts the `trace_id` and `span_id` on it.
+    #[cfg(feature = "logs")]
+    logs: Option<Box<dyn Layer<Registry> + Send + Sync>>,
+
+    /// The logger provider behind `logs`, flushed and stopped by
+    /// [`shutdown`](Self::shutdown).
+    ///
+    /// Owned here as the tracer and meter providers are, so the exact
+    /// provider this layer built is the one torn down. A layer with no logs
+    /// pipeline holds `None` and stops nothing.
+    #[cfg(feature = "logs")]
+    logger_provider: Option<SdkLoggerProvider>,
+
+    /// The result of the first [`shutdown`](Self::shutdown), for every later
+    /// caller.
+    ///
+    /// Shared by all the clones of a layer, since the providers are, and
+    /// written once: the first teardown flushes and stops the providers and
+    /// keeps its result, and every later call hands that result back without
+    /// touching the providers again. The SDK answers a second shutdown with
+    /// `AlreadyShutdown`, which would read as a teardown that failed when it
+    /// had succeeded.
+    teardown: Arc<std::sync::Mutex<Option<Result<(), crate::OtelInstallError>>>>,
+
+    /// The dispatcher this layer is registered with, held weakly.
+    ///
+    /// A layer callback already runs inside that dispatcher's own
+    /// `get_default`, and a nested `get_default` answers `Dispatch::none`
+    /// once any scoped dispatcher has been set in the process — so the
+    /// ambient lookup cannot reach the registry the bridge keeps its span
+    /// contexts in. [`Layer::on_register_dispatch`] hands the layer its
+    /// dispatcher when the host composes it; the handle is weak, so the
+    /// layer never keeps the subscriber alive. `None` until then.
+    registered: std::sync::Mutex<Option<tracing::dispatcher::WeakDispatch>>,
+
+    /// The field names the host withholds, for the logs bridge.
+    ///
+    /// Empty unless the host set
+    /// [`OtelConfig::withheld_fields`](crate::OtelConfig::withheld_fields);
+    /// the span exporter holds its own copy for spans.
+    #[cfg(feature = "logs")]
+    withheld: Vec<String>,
 }
 
+#[cfg(feature = "logs")]
+use opentelemetry_sdk::logs::SdkLoggerProvider;
 use tracing_subscriber::Registry;
 
 impl std::fmt::Debug for OtelTracingLayer {
@@ -429,7 +480,29 @@ impl OtelTracingLayer {
             tracer_provider,
             meter_provider,
             installed_meter: None,
+            #[cfg(feature = "logs")]
+            logs: None,
+            #[cfg(feature = "logs")]
+            logger_provider: None,
+            teardown: Arc::new(std::sync::Mutex::new(None)),
+            registered: std::sync::Mutex::new(None),
+            #[cfg(feature = "logs")]
+            withheld: Vec::new(),
         }
+    }
+
+    /// Name the fields the logs bridge withholds from an event.
+    ///
+    /// The host's
+    /// [`OtelConfig::withheld_fields`](crate::OtelConfig::withheld_fields),
+    /// for the bridge alone: an event that records one is handed to the
+    /// appender reduced to its message, since the appender renames fields as
+    /// it goes and a withheld error would otherwise leave as
+    /// `exception.message`.
+    #[cfg(feature = "logs")]
+    pub(crate) fn withholding(mut self, names: Vec<String>) -> Self {
+        self.withheld = names;
+        self
     }
 
     /// Record the pipeline handle this layer's build created.
@@ -442,6 +515,22 @@ impl OtelTracingLayer {
     #[must_use]
     pub(crate) fn owning_meter(mut self, handle: Option<Arc<crate::metrics::MeterHandle>>) -> Self {
         self.installed_meter = handle;
+        self
+    }
+
+    /// Bridge the host's `tracing` events into `provider` as `OTLP` log
+    /// records.
+    ///
+    /// The bridge is a layer beside the span bridge, fed the same events,
+    /// and it reads the current span's context when it builds a record. The
+    /// provider is kept for [`shutdown`](Self::shutdown), which flushes and
+    /// stops it after the tracer.
+    #[cfg(feature = "logs")]
+    pub(crate) fn with_logs(mut self, provider: SdkLoggerProvider) -> Self {
+        self.logs = Some(Box::new(
+            opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(&provider),
+        ));
+        self.logger_provider = Some(provider);
         self
     }
 
@@ -467,15 +556,120 @@ impl OtelTracingLayer {
         }
     }
 
+    /// The dispatcher this layer is registered with, if still alive.
+    ///
+    /// Upgraded from the weak handle [`Layer::on_register_dispatch`] kept;
+    /// `None` before the registration and once the subscriber is gone.
+    fn registered_dispatch(&self) -> Option<tracing::Dispatch> {
+        let kept = self
+            .registered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.as_ref()
+            .and_then(tracing::dispatcher::WeakDispatch::upgrade)
+    }
+
+    /// The `OTel` context of span `id`, read through the span bridge.
+    ///
+    /// Resolved through the dispatcher this layer is registered with: a
+    /// layer callback runs inside that dispatcher's `get_default`, whose
+    /// nested call answers `Dispatch::none` under a scoped subscriber, so
+    /// the ambient dispatcher would hand the bridge no registry and no
+    /// context — a named parent's ids went missing that way. The ambient
+    /// one stands in only when the layer was never registered with a
+    /// dispatcher, or that one is gone.
+    fn span_context(&self, id: &tracing::span::Id) -> Option<opentelemetry::Context> {
+        let dispatch = self
+            .registered_dispatch()
+            .unwrap_or_else(|| tracing::dispatcher::get_default(Clone::clone));
+        tracing_opentelemetry::get_otel_context(id, &dispatch)
+    }
+
+    /// The `OTel` context a log record for `event` is filed under.
+    ///
+    /// The appender fills a record's trace context from the ambient `OTel`
+    /// context, which span activation sets to whatever span is entered — so
+    /// an event that names another span as its parent would be filed under
+    /// the entered one, and an explicit root under a span it renounced. The
+    /// event's own parent decides instead: a named parent's context, read
+    /// through [`span_context`](Self::span_context), entered or not; an
+    /// empty context for an explicit `parent: None`; and the ambient one
+    /// for a contextual event, which is the entered span's by definition.
+    /// A named parent the registry no longer holds reads as no context
+    /// rather than as the entered span's.
+    ///
+    /// Whichever context is chosen carries the ambient telemetry suppression
+    /// with it, as the ambient one would have: the appender and the `SDK`
+    /// read that flag off the attached context, so a replacement context
+    /// without it would export a record the suppressed scope meant to drop.
+    #[cfg(feature = "logs")]
+    fn event_context(&self, event: &tracing::Event<'_>) -> opentelemetry::Context {
+        let suppressed = opentelemetry::Context::is_current_telemetry_suppressed();
+        let context = if event.is_root() {
+            opentelemetry::Context::new()
+        } else {
+            match event.parent() {
+                Some(id) => self.span_context(id).unwrap_or_default(),
+                None => opentelemetry::Context::current(),
+            }
+        };
+        if suppressed {
+            context.with_telemetry_suppressed()
+        } else {
+            context
+        }
+    }
+
     /// Flush and shut the underlying providers down (graceful teardown for
     /// hosts that composed the layer themselves).
+    ///
+    /// Takes `&self`, not `self`: hosts arm the layer through a
+    /// `reload::Layer` slot and keep a second `Arc` clone alive in the
+    /// install (and in the flush hook itself), so a consuming shutdown
+    /// fails `Arc::try_unwrap` on every exit and the meter provider never
+    /// gets its final flush — a run shorter than the export interval then
+    /// ships no metrics at all.
+    /// Teardown runs once per layer, however many clones call it: the first
+    /// call flushes and stops the providers and keeps its result, and every
+    /// later call — from any surviving clone — answers with that same result
+    /// rather than going to the providers again, since the SDK answers a
+    /// second shutdown with `AlreadyShutdown`, which is not the failure of a
+    /// teardown that succeeded. A genuine error from the first call is kept
+    /// as faithfully as its success.
+    ///
+    /// # Errors
+    ///
+    /// [`OtelInstallError::Flush`](crate::OtelInstallError::Flush) when a
+    /// provider's flush or shutdown fails; the providers are shut down
+    /// either way, and the first call's result is what every later caller
+    /// hears.
+    pub fn shutdown(&self) -> Result<(), crate::OtelInstallError> {
+        let mut kept = self
+            .teardown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(result) = kept.as_ref() {
+            return result.clone();
+        }
+        let result = self.shut_down_providers();
+        *kept = Some(result.clone());
+        result
+    }
+
+    /// Flush and stop the providers, once — the body of the first
+    /// [`shutdown`](Self::shutdown).
+    ///
+    /// The tracer first, the logger after it, and the meter last, so the
+    /// meter's final flush lands after the spans it belongs to and the
+    /// logger's records go out behind the trace context they cite. The first
+    /// provider's error is kept and the rest still stop.
     ///
     /// # Errors
     ///
     /// [`OtelInstallError::Flush`](crate::OtelInstallError::Flush) when a
     /// provider's flush or shutdown fails; the providers are shut down
     /// either way.
-    pub fn shutdown(self) -> Result<(), crate::OtelInstallError> {
+    fn shut_down_providers(&self) -> Result<(), crate::OtelInstallError> {
         let mut first = Ok(());
         if let Some(handle) = &self.installed_meter {
             handle.mark_shut_down();
@@ -484,6 +678,18 @@ impl OtelTracingLayer {
         let stopped = self.tracer_provider.shutdown();
         if let Err(err) = flushed.and(stopped) {
             first = Err(crate::OtelInstallError::Flush(err.to_string()));
+        }
+        #[cfg(feature = "logs")]
+        if let Some(logger) = &self.logger_provider {
+            let flushed = logger
+                .force_flush()
+                .map_err(|err| crate::OtelInstallError::Flush(err.to_string()));
+            let stopped = logger
+                .shutdown()
+                .map_err(|err| crate::OtelInstallError::Flush(err.to_string()));
+            if first.is_ok() {
+                first = flushed.and(stopped);
+            }
         }
         if let Some(meter) = &self.meter_provider {
             let flush_result = meter
@@ -532,24 +738,22 @@ impl OtelTracingLayer {
         if !probe.0 {
             return;
         }
-        tracing::dispatcher::get_default(|dispatch| {
-            let Some(otel_cx) = tracing_opentelemetry::get_otel_context(id, dispatch) else {
-                return;
-            };
-            let otel_span = otel_cx.span();
-            if let Some(observer) = &stamper.observer {
-                for kv in bounded_run_attributes(&observer.snapshot()) {
-                    otel_span.set_attribute(kv);
-                }
+        let Some(otel_cx) = self.span_context(id) else {
+            return;
+        };
+        let otel_span = otel_cx.span();
+        if let Some(observer) = &stamper.observer {
+            for kv in bounded_run_attributes(&observer.snapshot()) {
+                otel_span.set_attribute(kv);
             }
-            if stamper.span_attributes
-                && let Some(registry) = &stamper.registry
-            {
-                for kv in bounded_registry_attributes(&registry.snapshot()) {
-                    otel_span.set_attribute(kv);
-                }
+        }
+        if stamper.span_attributes
+            && let Some(registry) = &stamper.registry
+        {
+            for kv in bounded_registry_attributes(&registry.snapshot()) {
+                otel_span.set_attribute(kv);
             }
-        });
+        }
     }
 }
 
@@ -584,13 +788,284 @@ impl tracing::field::Visit for OutcomeProbe {
     }
 }
 
+/// Run `with_event` on `event`, or on a copy of it with every field named in
+/// `withheld` left out when it records one.
+///
+/// The one place a withheld field can be dropped by its tracing name: the
+/// appender renames as it goes — an error value leaves as `exception.message`
+/// whatever field recorded it — so a filter on the record's attributes
+/// cannot see the name, and a withheld field recorded as an error would
+/// export its text. The copy keeps the event's metadata, its parent, and
+/// every other field with its text, as a span keeps its other attributes;
+/// the name `message` is never withheld, since the message is the record's
+/// body. An event that records an error value is the one exception: a
+/// visitor cannot hold an error past the visit to re-record it under the
+/// appender's name, so such an event keeps its message alone. An event that
+/// records none of the names is handed over as it is.
+#[cfg(feature = "logs")]
+fn with_event_without_withheld<R>(
+    event: &tracing::Event<'_>,
+    withheld: &[String],
+    with_event: impl FnOnce(&tracing::Event<'_>) -> R,
+) -> R {
+    let names: Vec<&str> = withheld
+        .iter()
+        .map(String::as_str)
+        .filter(|name| *name != "message")
+        .collect();
+    if names.is_empty() {
+        return with_event(event);
+    }
+    let mut probe = WithheldProbe {
+        withheld: &names,
+        carries_withheld: false,
+        kept: Vec::new(),
+        records_an_error: false,
+    };
+    event.record(&mut probe);
+    if !probe.carries_withheld {
+        return with_event(event);
+    }
+    let metadata = event.metadata();
+    let byte_slices: Vec<&[u8]> = probe
+        .kept
+        .iter()
+        .filter_map(|(_, value)| match value {
+            KeptValue::Bytes(bytes) => Some(bytes.as_slice()),
+            _ => None,
+        })
+        .collect();
+    let mut byte_slices = byte_slices.iter();
+    let values: Vec<Option<&dyn tracing::field::Value>> = metadata
+        .fields()
+        .iter()
+        .map(|field| {
+            if probe.records_an_error && field.name() != "message" {
+                return None;
+            }
+            probe
+                .kept
+                .iter()
+                .find(|(name, _)| *name == field.name())
+                .and_then(|(_, kept)| {
+                    kept.as_value().or_else(|| {
+                        byte_slices
+                            .next()
+                            .map(|slice| slice as &dyn tracing::field::Value)
+                    })
+                })
+        })
+        .collect();
+    let fields = metadata.fields().value_set_all(&values);
+    let rebuilt = match (event.is_root(), event.parent()) {
+        (true, _) => tracing::Event::new_child_of(None, metadata, &fields),
+        (false, Some(parent)) => tracing::Event::new_child_of(parent.clone(), metadata, &fields),
+        _ => tracing::Event::new(metadata, &fields),
+    };
+    with_event(&rebuilt)
+}
+
+/// A field value as the event recorded it, kept as text or as its number so
+/// a rebuilt event can record it back.
+///
+/// Strings and debug renderings are copied as text — the appender exports
+/// both as text — and the numbers, booleans, and byte slices copy as
+/// themselves.
+#[cfg(feature = "logs")]
+enum KeptValue {
+    /// A `&str` or `Debug` field, as text.
+    ///
+    /// Recorded back through `record_str`, so the rebuilt event carries the
+    /// same text the appender would have formatted from the original.
+    Text(String),
+
+    /// An `i64` field.
+    ///
+    /// Recorded back through `record_i64`, so the rebuilt event carries the
+    /// number and not a string of it.
+    I64(i64),
+
+    /// A `u64` field.
+    ///
+    /// Recorded back through `record_u64`, as a number.
+    U64(u64),
+
+    /// An `i128` field.
+    ///
+    /// Recorded back through `record_i128`, as a number.
+    I128(i128),
+
+    /// A `u128` field.
+    ///
+    /// Recorded back through `record_u128`, as a number.
+    U128(u128),
+
+    /// An `f64` field.
+    ///
+    /// Recorded back through `record_f64`, as a number.
+    F64(f64),
+
+    /// A `bool` field.
+    ///
+    /// Recorded back through `record_bool`, as a boolean.
+    Bool(bool),
+
+    /// A `&[u8]` field, as bytes.
+    ///
+    /// Recorded back through `record_bytes`, so the appender exports it as
+    /// bytes and not as the debug rendering of a byte slice.
+    Bytes(Vec<u8>),
+}
+
+#[cfg(feature = "logs")]
+impl KeptValue {
+    /// The kept value as a `Value` a rebuilt event can record, for every
+    /// kind but bytes.
+    ///
+    /// A reference into the kept value itself, so the rebuilt event's field
+    /// set borrows the probe's copies for as long as it lives. Bytes are the
+    /// exception: `[u8]` is a `Value` without a size, so the reference a
+    /// rebuilt event records has to be a reference to a slice stored
+    /// elsewhere, which the builder keeps beside the copy.
+    fn as_value(&self) -> Option<&dyn tracing::field::Value> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::I64(value) => Some(value),
+            Self::U64(value) => Some(value),
+            Self::I128(value) => Some(value),
+            Self::U128(value) => Some(value),
+            Self::F64(value) => Some(value),
+            Self::Bool(value) => Some(value),
+            Self::Bytes(_) => None,
+        }
+    }
+}
+
+/// Whether an event records a withheld field, and every field it kept.
+///
+/// A visitor can only look: each value lives for the call, so what it keeps
+/// is a copy, and an error value — which cannot be copied — is only noted.
+#[cfg(feature = "logs")]
+struct WithheldProbe<'w, 'a> {
+    /// The names withheld, matched against each recorded field's name.
+    ///
+    /// Borrowed from the layer for the length of one visit, with `message`
+    /// already left out of it.
+    withheld: &'w [&'a str],
+
+    /// Whether a recorded field is named in `withheld`.
+    ///
+    /// Set by every `record_*` call that sees one, whatever the value's
+    /// type — the name is all the probe can judge.
+    carries_withheld: bool,
+
+    /// The recorded fields not named in `withheld`, in record order.
+    ///
+    /// The rebuilt event's fields are looked up here by name, in the order
+    /// the callsite lists them, so a field the event never recorded is
+    /// simply absent from the copy too.
+    kept: Vec<(&'a str, KeptValue)>,
+
+    /// Whether the event recorded an error value, which cannot be rebuilt.
+    ///
+    /// Decides between the full rebuild and the message alone: an error
+    /// would have to be re-recorded under the appender's own name, and no
+    /// visitor can hold one past the visit.
+    records_an_error: bool,
+}
+
+#[cfg(feature = "logs")]
+impl tracing::field::Visit for WithheldProbe<'_, '_> {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.note(field);
+        self.kept
+            .push((field.name(), KeptValue::Text(value.to_string())));
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.note(field);
+        self.kept
+            .push((field.name(), KeptValue::Text(format!("{value:?}"))));
+    }
+
+    fn record_error(
+        &mut self,
+        field: &tracing::field::Field,
+        _value: &(dyn std::error::Error + 'static),
+    ) {
+        self.note(field);
+        self.records_an_error = true;
+    }
+
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.note(field);
+        self.kept.push((field.name(), KeptValue::I64(value)));
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.note(field);
+        self.kept.push((field.name(), KeptValue::U64(value)));
+    }
+
+    fn record_i128(&mut self, field: &tracing::field::Field, value: i128) {
+        self.note(field);
+        self.kept.push((field.name(), KeptValue::I128(value)));
+    }
+
+    fn record_u128(&mut self, field: &tracing::field::Field, value: u128) {
+        self.note(field);
+        self.kept.push((field.name(), KeptValue::U128(value)));
+    }
+
+    fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
+        self.note(field);
+        self.kept.push((field.name(), KeptValue::F64(value)));
+    }
+
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.note(field);
+        self.kept.push((field.name(), KeptValue::Bool(value)));
+    }
+
+    fn record_bytes(&mut self, field: &tracing::field::Field, value: &[u8]) {
+        self.note(field);
+        self.kept
+            .push((field.name(), KeptValue::Bytes(value.to_vec())));
+    }
+}
+
+#[cfg(feature = "logs")]
+impl WithheldProbe<'_, '_> {
+    /// Note a recorded field's name against the withheld ones.
+    ///
+    /// The numbers and the booleans share this path; strings, debug values,
+    /// and errors have their own, since each is also copied or noted.
+    fn note(&mut self, field: &tracing::field::Field) {
+        if self.withheld.iter().any(|name| *name == field.name()) {
+            self.carries_withheld = true;
+        }
+    }
+}
+
 impl Layer<Registry> for OtelTracingLayer {
+    fn on_register_dispatch(&self, subscriber: &tracing::Dispatch) {
+        let mut kept = self
+            .registered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *kept = Some(subscriber.downgrade());
+    }
+
     fn on_new_span(
         &self,
         attrs: &Attributes<'_>,
         id: &tracing::span::Id,
         ctx: Context<'_, Registry>,
     ) {
+        #[cfg(feature = "logs")]
+        if let Some(logs) = &self.logs {
+            logs.on_new_span(attrs, id, ctx.clone());
+        }
         self.inner.on_new_span(attrs, id, ctx);
     }
 
@@ -601,6 +1076,10 @@ impl Layer<Registry> for OtelTracingLayer {
         ctx: Context<'_, Registry>,
     ) {
         self.stamp_run_end(id, values, &ctx);
+        #[cfg(feature = "logs")]
+        if let Some(logs) = &self.logs {
+            logs.on_record(id, values, ctx.clone());
+        }
         self.inner.on_record(id, values, ctx);
     }
 
@@ -608,18 +1087,37 @@ impl Layer<Registry> for OtelTracingLayer {
         if metrics_event(event) {
             return;
         }
+        #[cfg(feature = "logs")]
+        if let Some(logs) = &self.logs {
+            let _context = self.event_context(event).attach();
+            with_event_without_withheld(event, &self.withheld, |event| {
+                logs.on_event(event, ctx.clone());
+            });
+        }
         self.inner.on_event(event, ctx);
     }
 
     fn on_enter(&self, id: &tracing::span::Id, ctx: Context<'_, Registry>) {
+        #[cfg(feature = "logs")]
+        if let Some(logs) = &self.logs {
+            logs.on_enter(id, ctx.clone());
+        }
         self.inner.on_enter(id, ctx);
     }
 
     fn on_exit(&self, id: &tracing::span::Id, ctx: Context<'_, Registry>) {
+        #[cfg(feature = "logs")]
+        if let Some(logs) = &self.logs {
+            logs.on_exit(id, ctx.clone());
+        }
         self.inner.on_exit(id, ctx);
     }
 
     fn on_close(&self, id: tracing::span::Id, ctx: Context<'_, Registry>) {
+        #[cfg(feature = "logs")]
+        if let Some(logs) = &self.logs {
+            logs.on_close(id.clone(), ctx.clone());
+        }
         self.inner.on_close(id, ctx);
     }
 
@@ -862,6 +1360,107 @@ mod tests {
             !crate::metrics::record_registry(&owner, 0xA3, &snapshot),
             "the owning pipeline's shutdown ends the exports its handle \
              fronts"
+        );
+    }
+
+    #[test]
+    fn test_shutdown_from_a_non_owning_layer_still_flushes_the_meter() {
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+        use opentelemetry_sdk::metrics::{
+            InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
+        };
+
+        // The host's shape on an ordinary exit: the layer sits behind an
+        // `Arc` that the reload slot, the install, and the flush hook each
+        // hold a clone of, so nobody owns it outright. A consuming shutdown
+        // does not even compile from here, and a `try_unwrap` would fail on
+        // every clone — the meter's final flush must depend on neither.
+        let exporter = InMemoryMetricExporter::default();
+        let reader = PeriodicReader::builder(exporter.clone())
+            .with_interval(std::time::Duration::from_secs(3600))
+            .build();
+        let meter_provider = SdkMeterProvider::builder().with_reader(reader).build();
+        meter_provider
+            .meter("probe")
+            .u64_counter("probe.calls")
+            .build()
+            .add(7, &[]);
+        assert!(
+            exporter
+                .get_finished_metrics()
+                .expect("the exporter reads")
+                .is_empty(),
+            "nothing reaches the exporter before the shutdown: the reader's \
+             interval is set here, so no environment export interval can fire it \
+             first"
+        );
+
+        let tracer_provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+        let layer = std::sync::Arc::new(OtelTracingLayer::new(
+            crate::compose_layer_inner(&tracer_provider),
+            tracer_provider,
+            Some(meter_provider),
+        ));
+        let reload_slot = std::sync::Arc::clone(&layer);
+        reload_slot
+            .shutdown()
+            .expect("a non-owning handle shuts the pipeline down");
+
+        let collected = exporter.get_finished_metrics().expect("the exporter reads");
+        let sums: Vec<(String, u64)> = collected
+            .iter()
+            .flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics)
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            .filter_map(|metric| match metric.data() {
+                AggregatedMetrics::U64(MetricData::Sum(sum)) => {
+                    Some((metric.name().to_string(), sum.data_points().next()?.value()))
+                }
+                _ => None,
+            })
+            .collect();
+        // A shutdown may collect once more after the explicit flush, so
+        // cumulative data may arrive twice; what must hold is that it
+        // arrived at all, and that it is the recorded counter.
+        assert!(
+            !sums.is_empty()
+                && sums
+                    .iter()
+                    .all(|(name, value)| name == "probe.calls" && *value == 7),
+            "the shutdown's flush carried the counter the pipeline recorded, \
+             so a run shorter than the export interval still ships its metrics: {sums:?}"
+        );
+    }
+
+    #[test]
+    fn a_second_shutdown_from_a_surviving_clone_answers_with_the_first_result() {
+        use opentelemetry_sdk::metrics::{
+            InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
+        };
+
+        // Teardown runs once per layer. A second call — the flush hook after
+        // the reload slot, or two guards over one install — must not reach
+        // the providers again: the SDK would answer `AlreadyShutdown`, which
+        // reads as a failed teardown of one that succeeded.
+        let tracer_provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+        let reader = PeriodicReader::builder(InMemoryMetricExporter::default())
+            .with_interval(std::time::Duration::from_secs(3600))
+            .build();
+        let meter_provider = SdkMeterProvider::builder().with_reader(reader).build();
+        let layer = std::sync::Arc::new(OtelTracingLayer::new(
+            crate::compose_layer_inner(&tracer_provider),
+            tracer_provider,
+            Some(meter_provider),
+        ));
+        let other = std::sync::Arc::clone(&layer);
+        layer.shutdown().expect("the first teardown succeeds");
+        assert!(
+            other.shutdown().is_ok(),
+            "a later caller hears the first result, not the SDK's answer to a second shutdown"
+        );
+        assert!(
+            layer.shutdown().is_ok(),
+            "and so does the clone that shut it down"
         );
     }
 

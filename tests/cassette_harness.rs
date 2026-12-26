@@ -34,6 +34,7 @@ fn recorded_interaction(path: &str, body: &str) -> Interaction {
         when: WhenSpec {
             method: Some("POST".to_string()),
             path: Some(path.to_string()),
+            origin: None,
             query_param: None,
             header: Some(vec![Pair {
                 name: "content-type".to_string(),
@@ -50,6 +51,7 @@ fn recorded_interaction(path: &str, body: &str) -> Interaction {
             }]),
             body: Some("{\"ok\":true}".to_string()),
             body_base64: None,
+            body_complete: None,
         },
     }
 }

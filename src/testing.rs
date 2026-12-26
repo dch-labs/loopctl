@@ -3005,6 +3005,12 @@ mod tests {
 /// marking on `set_var`/`remove_var` warns about. Every mutation — inside an
 /// [`EnvGuard`] or its [`Drop`] — happens while this lock is held, so no two
 /// environment touches from different tests can interleave.
+/// The lock is honoured by guards and nothing else: a thread that reads the
+/// environment without taking it — a test calling `std::env::var` directly,
+/// or a native `getenv` — is outside what a guard can protect, and every
+/// mutation here is sound only while the test binary runs no such reader. A
+/// pin that cannot vouch for that isolates its variable in a subprocess, where
+/// it is set before the process starts.
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 thread_local! {
@@ -3032,6 +3038,11 @@ thread_local! {
 /// its prior value (present or absent) on drop — assertion failures and
 /// panics included. Hold for the whole test body and mutate only through
 /// [`set`](Self::set)/[`remove`](Self::remove).
+/// The lock orders guards against each other and nothing else: while a guard
+/// is alive, no other thread, Rust or native, may read the environment, since
+/// `set_var` is `unsafe` for exactly that reader. A test binary that cannot
+/// vouch for its readers sets its variable in a subprocess instead, before
+/// the process starts.
 pub struct EnvGuard {
     /// Proof that `ENV_LOCK` is held for the guard's lifetime.
     ///
@@ -3100,7 +3111,9 @@ impl EnvGuard {
                 .any(|(snapshotted, _)| *snapshotted == name),
             "setting {name} without a snapshot: Drop would not restore it"
         );
-        // SAFETY: the guard holds the crate-wide env lock for this scope.
+        // SAFETY: the guard holds the env lock, and the test binary runs no
+        // other environment reader meanwhile — the obligation `ENV_LOCK`
+        // states and cannot enforce.
         unsafe { std::env::set_var(name, value) }
     }
 
@@ -3120,7 +3133,9 @@ impl EnvGuard {
                 .any(|(snapshotted, _)| *snapshotted == name),
             "removing {name} without a snapshot: Drop would not restore it"
         );
-        // SAFETY: the guard holds the crate-wide env lock for this scope.
+        // SAFETY: the guard holds the env lock, and the test binary runs no
+        // other environment reader meanwhile — the obligation `ENV_LOCK`
+        // states and cannot enforce.
         unsafe { std::env::remove_var(name) }
     }
 }
@@ -3128,6 +3143,9 @@ impl EnvGuard {
 impl Drop for EnvGuard {
     fn drop(&mut self) {
         ENV_GUARD_HELD.with(|held| held.set(false));
+        // SAFETY: the guard still holds the env lock, and the test binary runs
+        // no other environment reader meanwhile — the obligation `ENV_LOCK`
+        // states and cannot enforce.
         for (name, value) in &self.saved {
             match value {
                 Some(previous) => unsafe { std::env::set_var(name, previous) },

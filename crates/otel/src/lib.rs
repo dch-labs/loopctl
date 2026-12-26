@@ -20,6 +20,11 @@
 //!   [`OtelMetricsMode::SpanAttributes`], the subsystem registry), and
 //!   [`export_metrics`] replays a [`RegistrySnapshot`] into an `OTLP` metrics
 //!   pipeline for Prometheus/Grafana stacks.
+//! * **Carries logs beside the spans** (feature `logs`, the `logs` field on
+//!   [`OtelConfig`]): the host's `tracing` events become `OTLP` log records
+//!   through the same layer it already installs, each carrying the
+//!   `trace_id` and `span_id` of the span it was emitted in, so a trace view
+//!   shows its logs beside it.
 //!
 //! ## Quick start
 //!
@@ -70,9 +75,16 @@ use http::header::{HeaderName, HeaderValue};
 use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
 
 use loopctl::metrics::{AgentMetrics, MetricsObserver, MetricsRegistry};
+#[cfg(feature = "logs")]
+use opentelemetry::logs::{LogRecord as _, Logger as _, LoggerProvider as _};
 use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::error::OTelSdkResult;
+#[cfg(feature = "logs")]
+use opentelemetry_sdk::logs::{
+    BatchConfigBuilder, BatchLogProcessor, LogProcessor, SdkLogRecord, SdkLoggerProvider,
+};
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
 #[cfg(feature = "grpc")]
@@ -111,6 +123,18 @@ pub enum OtelMetricsMode {
     #[default]
     Pipeline,
 }
+
+/// Logs export, beside the spans: no knobs of its own.
+///
+/// Set on [`OtelConfig::logs`] to build an `OTLP` logs pipeline next to the
+/// trace one — the same collector base, re-pathed to `/v1/logs`, the same
+/// resource, and the same headers — and to bridge the host's `tracing`
+/// events into it through the layer the host already installs. The variant
+/// is a marker: everything a logs export needs is shared with the traces,
+/// so a host that turns logs on has nothing further to choose.
+#[cfg(feature = "logs")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LogsExport;
 
 /// Installation knobs.
 ///
@@ -172,6 +196,36 @@ pub struct OtelConfig {
     /// [`export_metrics`] replays registry snapshots through.
     pub metrics: Option<OtelMetricsMode>,
 
+    /// Logs export; `None` (default) keeps today's behaviour.
+    ///
+    /// `Some` builds a logs pipeline beside the traces — an `OTLP` logs
+    /// exporter named off the same endpoint base (`/v1/logs`), the same
+    /// resource, and the same headers — and bridges the host's `tracing`
+    /// events into it through the layer this crate installs, so a host
+    /// installs one subscriber and its events become log records. A record
+    /// emitted inside an exported span carries that span's `trace_id` and
+    /// `span_id`, which is what a trace view's logs query keys on. Requires
+    /// the crate's `logs` feature; a host that leaves this `None` builds no
+    /// pipeline and sends no logs, exactly as before the field existed.
+    ///
+    /// Enabling it opens a second egress path for event content: the bridge
+    /// hands every admitted event to the logs pipeline, its fields as the
+    /// record's attributes and its message as the record's body, where
+    /// before only spans left the process. `withheld_fields` is honoured on
+    /// both paths alike: an event that records a named field is handed to
+    /// the pipeline with that field left out and every other kept, as a span
+    /// is — the appender renames as it goes, an error value leaving as
+    /// `exception.message` whatever field recorded it, so the bridge acts
+    /// at the event, where the name still exists. An event that records an
+    /// error value is kept as its message alone, since the bridge cannot
+    /// re-record an error under the appender's name. The message is the
+    /// body, not an attribute, and is never withheld — the name `message` in
+    /// the list is ignored: a host that relies on the list keeps sensitive
+    /// content out of event messages, or filters those events at its
+    /// subscriber, which is the host's own filter.
+    #[cfg(feature = "logs")]
+    pub logs: Option<LogsExport>,
+
     /// Session rollup source for run-span stamping.
     ///
     /// Hand over the session's [`MetricsObserver`] and each closing run
@@ -222,6 +276,15 @@ pub struct OtelConfig {
     /// usage, and conversation id. Clear the list to export the turn
     /// input, which is what this bridge did before the field existed; add
     /// a name to withhold more. An empty or whitespace-only name is ignored.
+    /// With `logs` enabled the same name governs the logs path: an event
+    /// that records it is exported with that field left out and every other
+    /// kept, as a span is — except an event that records an error value,
+    /// which is exported as its message alone, because the appender's record
+    /// no longer carries the name an error was recorded under — and a record
+    /// that reaches the pipeline carrying a withheld attribute by key is
+    /// rebuilt without it. The name `message` withholds nothing: an event's
+    /// message is the record's body, not an attribute, and stays the host's
+    /// to keep clean.
     ///
     /// The content switches are a second door for the same text: with
     /// [`loopctl::tracing_spans::set_turn_content_capture`] on, a turn span
@@ -240,6 +303,8 @@ impl Default for OtelConfig {
             service_name: "loopctl".to_string(),
             sample_ratio: 1.0,
             metrics: None,
+            #[cfg(feature = "logs")]
+            logs: None,
             observer: None,
             registry: None,
             headers: Vec::new(),
@@ -250,12 +315,16 @@ impl Default for OtelConfig {
 
 impl std::fmt::Debug for OtelConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OtelConfig")
+        let mut listed = f.debug_struct("OtelConfig");
+        listed
             .field("endpoint", &self.endpoint)
             .field("use_grpc", &self.use_grpc)
             .field("service_name", &self.service_name)
             .field("sample_ratio", &self.sample_ratio)
-            .field("metrics", &self.metrics)
+            .field("metrics", &self.metrics);
+        #[cfg(feature = "logs")]
+        listed.field("logs", &self.logs);
+        listed
             .field(
                 "observer",
                 &self.observer.as_ref().map(|_| "MetricsObserver"),
@@ -291,6 +360,15 @@ const TRACES_PATH: &str = "/v1/traces";
 /// instead, its service path belonging to the protocol.
 const METRICS_PATH: &str = "/v1/metrics";
 
+/// The `OTLP`/HTTP path a logs request is delivered at.
+///
+/// The logs twin of [`TRACES_PATH`]: appended by [`logs_endpoint`] to a
+/// collector base, never stripped again by [`http_endpoint`]. A base that
+/// ends in it is a collector mounted behind a proxy prefix that happens to
+/// spell a signal path, and stays the base it was for the other signals.
+#[cfg(feature = "logs")]
+const LOGS_PATH: &str = "/v1/logs";
+
 /// The URL traces are delivered to, for a collector base.
 ///
 /// [`traces_endpoint`] and [`metrics_endpoint`] are public because a host that
@@ -308,6 +386,18 @@ pub fn traces_endpoint(base: &str) -> String {
 #[must_use]
 pub fn metrics_endpoint(base: &str) -> String {
     http_endpoint(base, METRICS_PATH)
+}
+
+/// The URL logs are delivered to, for a collector base.
+///
+/// [`traces_endpoint`]'s logs twin, for the `logs` feature's exporter. A
+/// host that builds its own logs exporter applies the same rule the one here
+/// applies, since `opentelemetry_otlp` does not apply it for a supplied
+/// endpoint.
+#[cfg(feature = "logs")]
+#[must_use]
+pub fn logs_endpoint(base: &str) -> String {
+    http_endpoint(base, LOGS_PATH)
 }
 
 /// Resolve the URL one signal kind is posted to from a collector base.
@@ -367,7 +457,7 @@ fn http_endpoint(base: &str, signal_path: &str) -> String {
 /// Construction is once-per-process territory — `OTel` globals and the
 /// global subscriber are both set-once — so every variant surfaces at
 /// [`install`] or [`otel_layer`], never mid-run.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum OtelInstallError {
     /// A global tracer provider or default subscriber is already installed.
     ///
@@ -447,6 +537,15 @@ pub struct ShutdownGuard {
     /// has nothing to shut down beyond the tracer.
     meter_provider: Option<SdkMeterProvider>,
 
+    /// The logger provider, present when [`OtelConfig::logs`] is set.
+    ///
+    /// Drop stops it after the tracer, so the records a run emitted inside
+    /// its spans are exported once those spans are on their way. The batch
+    /// worker flushes what it holds on the way out, which is what delivers a
+    /// run shorter than one batch interval.
+    #[cfg(feature = "logs")]
+    logger_provider: Option<SdkLoggerProvider>,
+
     /// The pipeline handle this guard's install created, when it built
     /// a meter.
     ///
@@ -469,21 +568,38 @@ impl ShutdownGuard {
     /// Force an immediate flush without tearing down (cheap enough for a
     /// periodic ticker).
     ///
+    /// Every installed provider is attempted, whatever an earlier one did.
+    ///
+    /// A failure in the tracer's flush does not skip the logger's or the
+    /// meter's: a host that calls this before exit is asking for every
+    /// signal's checkpoint, and one signal's refusal to drain is no reason
+    /// to withhold another's. The first failure is what the caller hears,
+    /// and the rest are attempted regardless.
+    ///
     /// # Errors
     ///
-    /// [`OtelInstallError::Flush`] when a provider's flush fails.
+    /// [`OtelInstallError::Flush`] for the first provider whose flush
+    /// fails, after every provider has been tried.
     pub fn force_flush(&self) -> Result<(), OtelInstallError> {
+        let mut first: Option<OtelInstallError> = None;
+        let mut attempt = |result: OTelSdkResult| {
+            if let Err(err) = result
+                && first.is_none()
+            {
+                first = Some(OtelInstallError::Flush(err.to_string()));
+            }
+        };
         if let Some(provider) = &self.tracer_provider {
-            provider
-                .force_flush()
-                .map_err(|err| OtelInstallError::Flush(err.to_string()))?;
+            attempt(provider.force_flush());
+        }
+        #[cfg(feature = "logs")]
+        if let Some(logger) = &self.logger_provider {
+            attempt(logger.force_flush());
         }
         if let Some(meter) = &self.meter_provider {
-            meter
-                .force_flush()
-                .map_err(|err| OtelInstallError::Flush(err.to_string()))?;
+            attempt(meter.force_flush());
         }
-        Ok(())
+        first.map_or(Ok(()), Err)
     }
 }
 
@@ -496,6 +612,12 @@ impl Drop for ShutdownGuard {
             && let Err(err) = provider.shutdown()
         {
             eprintln!("loopctl-otel: tracer shutdown failed: {err}");
+        }
+        #[cfg(feature = "logs")]
+        if let Some(logger) = &self.logger_provider
+            && let Err(err) = logger.shutdown()
+        {
+            eprintln!("loopctl-otel: logger shutdown failed: {err}");
         }
         if let Some(meter) = &self.meter_provider
             && let Err(err) = meter.shutdown()
@@ -526,21 +648,23 @@ impl Drop for ShutdownGuard {
 /// taken; [`OtelInstallError::Exporter`] when the `OTLP` exporter cannot be built.
 pub fn install(config: &OtelConfig) -> Result<ShutdownGuard, OtelInstallError> {
     let stamper = stamper_for(config);
-    let (tracer_provider, meter_provider) = build_providers(config)?;
-    let layer = compose_layer(&tracer_provider, stamper);
+    let providers = build_providers(config)?;
+    let layer = compose_layer(&providers, stamper);
     let subscriber = Registry::default()
         .with(layer)
         .with(Targets::new().with_target("loopctl", LevelFilter::DEBUG));
     tracing::subscriber::set_global_default(subscriber)
         .map_err(|_| OtelInstallError::AlreadyInstalled)?;
-    opentelemetry::global::set_tracer_provider(tracer_provider.clone());
-    let installed_meter = meter_provider.as_ref().map(|meter| {
+    opentelemetry::global::set_tracer_provider(providers.tracer.clone());
+    let installed_meter = providers.meter.as_ref().map(|meter| {
         opentelemetry::global::set_meter_provider(meter.clone());
         metrics::install_meter_handle(meter.meter("loopctl"))
     });
     Ok(ShutdownGuard {
-        tracer_provider: Some(tracer_provider),
-        meter_provider,
+        tracer_provider: Some(providers.tracer),
+        meter_provider: providers.meter,
+        #[cfg(feature = "logs")]
+        logger_provider: providers.logger,
         meter: installed_meter,
     })
 }
@@ -558,16 +682,23 @@ pub fn install(config: &OtelConfig) -> Result<ShutdownGuard, OtelInstallError> {
 /// As [`install`] for the exporter-construction cases.
 pub fn otel_layer(config: &OtelConfig) -> Result<OtelTracingLayer, OtelInstallError> {
     let stamper = stamper_for(config);
-    let (tracer_provider, meter_provider) = build_providers(config)?;
-    let installed_meter = meter_provider
+    let providers = build_providers(config)?;
+    let installed_meter = providers
+        .meter
         .as_ref()
         .map(|meter| metrics::install_meter_handle(meter.meter("loopctl")));
     let composed = OtelTracingLayer::new(
-        compose_layer_inner(&tracer_provider),
-        tracer_provider,
-        meter_provider,
+        compose_layer_inner(&providers.tracer),
+        providers.tracer,
+        providers.meter,
     )
     .owning_meter(installed_meter);
+    #[cfg(feature = "logs")]
+    let composed = match providers.logger {
+        Some(logger) => composed.with_logs(logger),
+        None => composed,
+    }
+    .withholding(providers.withheld);
     Ok(match stamper {
         Some(stamper) => composed.with_stamper(stamper),
         None => composed,
@@ -620,15 +751,53 @@ pub fn export_metrics(
     Ok(())
 }
 
-/// Build the tracer (+ optional meter) provider pair from config.
+/// The providers one [`OtelConfig`] builds, for [`install`] and
+/// [`otel_layer`].
+///
+/// Built together because they share one resource and one collector. They are
+/// stopped together in a fixed order: the tracer first, so the spans a run
+/// recorded are on their way before anything that refers to them; the logger
+/// after it; the meter last, so the final metric flush lands after the spans
+/// it belongs to.
+struct Providers {
+    /// The tracer provider every span is recorded through.
+    ///
+    /// Always built: a trace-only install is the least this crate exports.
+    /// The layer's own shutdown stops it, first of the three.
+    tracer: SdkTracerProvider,
+
+    /// The meter provider, present only in [`OtelMetricsMode::Pipeline`].
+    ///
+    /// `None` in every other mode. `SpanAttributes` stamps spans and builds
+    /// no reader, so there is nothing here to stop.
+    meter: Option<SdkMeterProvider>,
+
+    /// The field names the config withholds, handed to the layer so the
+    /// logs bridge can drop them by name before the appender sees them.
+    ///
+    /// The span exporter took its own copy at build; this one is for the
+    /// bridge, the only place the tracing field name still exists.
+    #[cfg(feature = "logs")]
+    withheld: Vec<String>,
+
+    /// The logger provider, present when [`OtelConfig::logs`] is set.
+    ///
+    /// `None` keeps the behaviour the crate had before logs. No pipeline is
+    /// built, and no `tracing` event leaves the process as a log record.
+    #[cfg(feature = "logs")]
+    logger: Option<SdkLoggerProvider>,
+}
+
+/// Build the tracer (+ optional meter and logger) providers from config.
+///
+/// One resource for all three, so a collector groups a run's signals under
+/// one service; each pipeline is built only when its config knob asks for it.
 ///
 /// # Errors
 ///
-/// [`OtelInstallError::Exporter`] when either OTLP exporter cannot be
+/// [`OtelInstallError::Exporter`] when any OTLP exporter cannot be
 /// constructed.
-fn build_providers(
-    config: &OtelConfig,
-) -> Result<(SdkTracerProvider, Option<SdkMeterProvider>), OtelInstallError> {
+fn build_providers(config: &OtelConfig) -> Result<Providers, OtelInstallError> {
     let resource = Resource::builder()
         .with_service_name(config.service_name.clone())
         .build();
@@ -662,7 +831,254 @@ fn build_providers(
         }
         Some(OtelMetricsMode::SpanAttributes) | None => None,
     };
-    Ok((tracer_provider, meter_provider))
+    #[cfg(feature = "logs")]
+    let logger = build_log_provider(config)?;
+    Ok(Providers {
+        tracer: tracer_provider,
+        meter: meter_provider,
+        #[cfg(feature = "logs")]
+        logger,
+        #[cfg(feature = "logs")]
+        withheld: config.withheld_fields.clone(),
+    })
+}
+
+/// How long the logs batch worker waits between exports.
+///
+/// The traces batch's interval, so the two signals leave on the same
+/// cadence. A run shorter than it still delivers its records: the batch
+/// worker flushes what it holds when the provider is shut down.
+#[cfg(feature = "logs")]
+const LOGS_BATCH_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Build the logger provider from config, when [`OtelConfig::logs`] is set.
+///
+/// The logs pipeline mirrors the trace one: the same resource, the same
+/// headers, and the same collector base re-pathed to `/v1/logs`, over the
+/// same transport. Records are batched and flushed on shutdown, so a run
+/// shorter than a batch interval still delivers them.
+///
+/// # Errors
+///
+/// [`OtelInstallError::Exporter`] when the OTLP logs exporter cannot be
+/// constructed.
+#[cfg(feature = "logs")]
+fn build_log_provider(config: &OtelConfig) -> Result<Option<SdkLoggerProvider>, OtelInstallError> {
+    if config.logs.is_none() {
+        return Ok(None);
+    }
+    let exporter = build_log_exporter(config)?;
+    let batch = BatchLogProcessor::builder(exporter)
+        .with_batch_config(
+            BatchConfigBuilder::default()
+                .with_scheduled_delay(LOGS_BATCH_INTERVAL)
+                .build(),
+        )
+        .build();
+    #[cfg(test)]
+    let freed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(test)]
+    LOGS_PROCESSOR_FREED.with(|slot| {
+        *slot.borrow_mut() = Some(Arc::clone(&freed));
+    });
+    let processor = WithholdingLogs {
+        batch,
+        withheld: config.withheld_fields.clone(),
+        records: record_maker(),
+        #[cfg(test)]
+        freed,
+    };
+    let provider = SdkLoggerProvider::builder()
+        .with_log_processor(processor)
+        .with_resource(
+            Resource::builder()
+                .with_service_name(config.service_name.clone())
+                .build(),
+        )
+        .build();
+    Ok(Some(provider))
+}
+
+/// A logger that makes records and exports nothing.
+///
+/// The processor's record constructor: a provider with no processors has no
+/// worker and no share in the exporting provider, so holding its logger
+/// retires nothing and retains nothing — where a logger of the exporting
+/// provider would close a cycle, provider to processor to provider, that
+/// never lets the batch be dropped.
+#[cfg(feature = "logs")]
+fn record_maker() -> opentelemetry_sdk::logs::SdkLogger {
+    SdkLoggerProvider::builder()
+        .build()
+        .logger("loopctl-otel-record-maker")
+}
+
+#[cfg(feature = "logs")]
+/// The log pipeline's second line for [`OtelConfig::withheld_fields`].
+///
+/// The bridge drops a withheld field from an event before the appender sees
+/// it, where the field's name still exists; this processor guards the record
+/// after the fact, by attribute key, for anything that reaches it carrying
+/// one anyway — a record from another path, or a name the bridge could not
+/// see. A record carrying one is rebuilt with every other field copied and
+/// the named attributes left out, and the batch processor receives the copy;
+/// a record carrying none goes through as it is. The body is never touched.
+///
+/// The provider hands it the batch's resource through `set_resource` before
+/// boxing it, so the batch is owned here and every provider call is
+/// forwarded. Filtered records are made through [`record_maker`], a logger
+/// of a provider with no processors: the SDK offers no public record
+/// constructor, and a logger of the exporting provider would retain it.
+#[derive(Debug)]
+struct WithholdingLogs {
+    /// The batch processor every record, filtered or not, ends in.
+    ///
+    /// Owned, since the provider configures it through this processor
+    /// before boxing the chain; forwarded to on every call.
+    batch: BatchLogProcessor,
+
+    /// The names withheld, matched against each attribute's key exactly as
+    /// the span exporter matches them.
+    ///
+    /// An empty list forwards every record untouched, so a host that
+    /// withholds nothing pays one `is_empty` per record and no rebuild.
+    withheld: Vec<String>,
+
+    /// The logger a filtered record is built through.
+    ///
+    /// Belongs to a provider with no processors, so it retains no worker
+    /// and no exporting provider; a record made by it is a plain new record.
+    records: opentelemetry_sdk::logs::SdkLogger,
+
+    /// Whether this processor was dropped, for the unit test that proves
+    /// the exporting provider does not retain it.
+    ///
+    /// Flipped by `Drop`, which runs only when the last handle to the
+    /// processor goes — never, while a cycle keeps the provider alive.
+    #[cfg(test)]
+    freed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(all(test, feature = "logs"))]
+impl Drop for WithholdingLogs {
+    fn drop(&mut self) {
+        self.freed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(all(test, feature = "logs"))]
+std::thread_local! {
+    /// The last built processor's drop flag, handed to the test that built it.
+    ///
+    /// Per thread, so tests running in parallel each read the processor
+    /// their own build made; the test takes it, and a second read finds none.
+    static LOGS_PROCESSOR_FREED: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "logs")]
+impl LogProcessor for WithholdingLogs {
+    fn emit(&self, data: &mut SdkLogRecord, instrumentation: &opentelemetry::InstrumentationScope) {
+        let carries_withheld = data
+            .attributes_iter()
+            .any(|(key, _)| self.withheld.iter().any(|name| name == key.as_str()));
+        if !carries_withheld {
+            self.batch.emit(data, instrumentation);
+            return;
+        }
+        let mut filtered = self.records.create_log_record();
+        if let Some(name) = data.event_name() {
+            filtered.set_event_name(name);
+        }
+        if let Some(target) = data.target() {
+            filtered.set_target(target.clone());
+        }
+        if let Some(timestamp) = data.timestamp() {
+            filtered.set_timestamp(timestamp);
+        }
+        if let Some(timestamp) = data.observed_timestamp() {
+            filtered.set_observed_timestamp(timestamp);
+        }
+        if let Some(text) = data.severity_text() {
+            filtered.set_severity_text(text);
+        }
+        if let Some(number) = data.severity_number() {
+            filtered.set_severity_number(number);
+        }
+        if let Some(body) = data.body() {
+            filtered.set_body(body.clone());
+        }
+        if let Some(context) = data.trace_context() {
+            filtered.set_trace_context(context.trace_id, context.span_id, context.trace_flags);
+        }
+        filtered.add_attributes(
+            data.attributes_iter()
+                .filter(|(key, _)| !self.withheld.iter().any(|name| name == key.as_str()))
+                .cloned(),
+        );
+        self.batch.emit(&mut filtered, instrumentation);
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.batch.set_resource(resource);
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.batch.force_flush()
+    }
+
+    fn shutdown_with_timeout(&self, timeout: std::time::Duration) -> OTelSdkResult {
+        self.batch.shutdown_with_timeout(timeout)
+    }
+}
+
+/// Construct the log exporter for the configured transport — the
+/// logs-side twin of [`build_span_exporter`].
+///
+/// The same endpoint rule, the same timeout, and the same configured client
+/// as the other two exporters, so a collector sees one host and not three.
+///
+/// # Errors
+///
+/// [`OtelInstallError::Exporter`] when the OTLP builder rejects the
+/// endpoint, a configured header is not valid gRPC metadata, or the
+/// `grpc` feature is missing while requested.
+#[cfg(feature = "logs")]
+fn build_log_exporter(
+    config: &OtelConfig,
+) -> Result<opentelemetry_otlp::LogExporter, OtelInstallError> {
+    use opentelemetry_otlp::{WithExportConfig as _, WithHttpConfig as _};
+    #[cfg(feature = "grpc")]
+    if config.use_grpc {
+        use opentelemetry_otlp::WithTonicConfig as _;
+        let builder = opentelemetry_otlp::LogExporter::builder()
+            .with_tonic()
+            .with_endpoint(config.endpoint.clone())
+            .with_timeout(Duration::from_secs(10));
+        let builder = match configured_metadata(config)? {
+            Some(interceptor) => builder.with_interceptor(interceptor),
+            None => builder,
+        };
+        return builder
+            .build()
+            .map_err(|err| OtelInstallError::Exporter(err.to_string()));
+    }
+    if config.use_grpc && !cfg!(feature = "grpc") {
+        return Err(OtelInstallError::Exporter(
+            "gRPC transport requires the `grpc` feature".to_string(),
+        ));
+    }
+    let builder = opentelemetry_otlp::LogExporter::builder()
+        .with_http()
+        .with_endpoint(logs_endpoint(&config.endpoint))
+        .with_timeout(Duration::from_secs(10));
+    let builder = match configured_http_client(config)? {
+        Some(client) => builder.with_shared_http_client(client),
+        None => builder,
+    };
+    builder
+        .build()
+        .map_err(|err| OtelInstallError::Exporter(err.to_string()))
 }
 
 /// Construct the span exporter for the configured transport.
@@ -1013,11 +1429,18 @@ fn compose_layer_inner(
 /// the composition [`install`] serves its global subscriber
 /// (`otel_layer` builds the same shape inline for its composable
 /// return).
-fn compose_layer(
-    provider: &SdkTracerProvider,
-    stamper: Option<layer::Stamper>,
-) -> OtelTracingLayer {
-    let composed = OtelTracingLayer::new(compose_layer_inner(provider), provider.clone(), None);
+fn compose_layer(providers: &Providers, stamper: Option<layer::Stamper>) -> OtelTracingLayer {
+    let composed = OtelTracingLayer::new(
+        compose_layer_inner(&providers.tracer),
+        providers.tracer.clone(),
+        None,
+    );
+    #[cfg(feature = "logs")]
+    let composed = match &providers.logger {
+        Some(logger) => composed.with_logs(logger.clone()),
+        None => composed,
+    }
+    .withholding(providers.withheld.clone());
     match stamper {
         Some(stamper) => composed.with_stamper(stamper),
         None => composed,
@@ -1399,6 +1822,99 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "logs")]
+    /// A log processor whose flush fails, standing for a collector that
+    /// refuses the logs export.
+    #[derive(Debug)]
+    struct RefusingLogProcessor;
+
+    #[cfg(feature = "logs")]
+    impl opentelemetry_sdk::logs::LogProcessor for RefusingLogProcessor {
+        fn emit(
+            &self,
+            _record: &mut opentelemetry_sdk::logs::SdkLogRecord,
+            _scope: &opentelemetry::InstrumentationScope,
+        ) {
+        }
+
+        fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+            Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
+                "the collector refused".to_string(),
+            ))
+        }
+
+        fn shutdown(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "logs")]
+    #[test]
+    fn a_refusing_logger_does_not_cost_the_checked_flush_its_meter_attempt() {
+        // Every installed signal is attempted whatever an earlier one did: a
+        // collector that refuses the logs export costs the caller its logs
+        // checkpoint and nothing else, so the meter is still flushed before
+        // the caller hears of the refusal.
+        use opentelemetry::metrics::MeterProvider as _;
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let meter_provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        meter_provider
+            .meter("probe")
+            .u64_counter("probe.flushes")
+            .build()
+            .add(1, &[]);
+        let guard = ShutdownGuard {
+            tracer_provider: Some(SdkTracerProvider::builder().build()),
+            meter_provider: Some(meter_provider),
+            logger_provider: Some(
+                SdkLoggerProvider::builder()
+                    .with_log_processor(RefusingLogProcessor)
+                    .build(),
+            ),
+            meter: None,
+        };
+        let outcome = guard.force_flush();
+        assert!(
+            matches!(outcome, Err(OtelInstallError::Flush(_))),
+            "the logger's refusal is what the caller hears: {outcome:?}"
+        );
+        let finished = exporter
+            .get_finished_metrics()
+            .expect("the in-memory exporter reads");
+        assert!(
+            !finished.is_empty(),
+            "and the meter was attempted all the same: its counter was exported"
+        );
+    }
+
+    #[cfg(feature = "logs")]
+    #[test]
+    fn a_base_mounted_behind_a_logs_spelled_prefix_keeps_its_prefix() {
+        // A collector behind a proxy whose mount prefix happens to end in a
+        // signal path is a base, as it always was for traces and metrics:
+        // the resolver strips only the suffixes it is about to re-append,
+        // never the logs one, so turning logs on cannot move the other two
+        // signals out of the prefix an operator configured.
+        let mounted = "https://col.example.com/proxy/v1/logs";
+        assert_eq!(
+            traces_endpoint(mounted),
+            "https://col.example.com/proxy/v1/logs/v1/traces",
+            "traces stay under the configured prefix"
+        );
+        assert_eq!(
+            metrics_endpoint(mounted),
+            "https://col.example.com/proxy/v1/logs/v1/metrics",
+            "and so do metrics"
+        );
+        assert_eq!(
+            logs_endpoint(mounted),
+            "https://col.example.com/proxy/v1/logs/v1/logs",
+            "and logs, by the same rule: the base is the base"
+        );
+    }
+
     #[test]
     fn a_trailing_slash_does_not_double_and_an_empty_base_defers_to_the_sdk() {
         assert_eq!(
@@ -1654,5 +2170,44 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "logs"))]
+mod logs_provider_tests {
+    use super::{LOGS_PROCESSOR_FREED, LogsExport, OtelConfig, build_log_provider};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn dropping_the_logs_provider_frees_its_processor() {
+        // The provider owns its processor; nothing inside the processor may
+        // own the provider back, or the last handle drops and the batch
+        // worker's home stays allocated for the life of the process — the
+        // leak an `AlreadyInstalled` return path would never clean up.
+        let config = OtelConfig {
+            endpoint: "http://127.0.0.1:1".to_string(),
+            logs: Some(LogsExport),
+            ..OtelConfig::default()
+        };
+        let provider = build_log_provider(&config)
+            .expect("the provider builds")
+            .expect("logs were asked for");
+        let freed = LOGS_PROCESSOR_FREED
+            .with(|slot| slot.borrow_mut().take())
+            .expect("the build handed over its processor's flag");
+        assert!(
+            !freed.load(Ordering::SeqCst),
+            "the processor is alive while its provider is"
+        );
+        drop(provider.shutdown());
+        assert!(
+            !freed.load(Ordering::SeqCst),
+            "a shutdown stops the batch worker and frees nothing"
+        );
+        drop(provider);
+        assert!(
+            freed.load(Ordering::SeqCst),
+            "the last provider handle drops the processor: nothing inside it retains the provider"
+        );
     }
 }

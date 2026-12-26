@@ -307,15 +307,16 @@ impl RecordingTransport {
     /// notice says which. The read that decides whether the file is a
     /// cassette is bounded, so a file past the bound is left in place and
     /// named like one that is no cassette: a stale cassette that outgrew it
-    /// survives the refusal, the price of never reading a destination whole
-    /// during a teardown. Nothing bounds what this path publishes, so the
-    /// cassette left behind may be one this very path wrote on an earlier
-    /// run; a host that needs freshness replays only after a checked
-    /// [`Recorder::write`]. The removal and the notice are best effort: should
-    /// the removal fail while stderr also refuses the notice, the earlier
-    /// cassette stays and nothing is said, so a host that must know
-    /// publication succeeded — or whose cassettes may outgrow the bound —
-    /// uses [`new`](Self::new) and [`Recorder::write`] and checks its result.
+    /// survives the refusal, the price of reading at most `64 MiB` of a
+    /// destination, whole and parsed, during a teardown. Nothing bounds what
+    /// this path publishes, so the cassette left behind may be one this very
+    /// path wrote on an earlier run; a host that needs freshness replays only
+    /// after a checked [`Recorder::write`]. The removal and the notice are
+    /// best effort: should the removal fail while stderr also refuses the
+    /// notice, the earlier cassette stays and nothing is said, so a host that
+    /// must know publication succeeded — or whose cassettes may outgrow the
+    /// bound — uses [`new`](Self::new) and [`Recorder::write`] and checks its
+    /// result.
     /// Nothing is written when nothing was recorded and nothing was refused,
     /// so a session that never reached the provider leaves no empty cassette
     /// — and whatever was at `path` stays.
@@ -659,11 +660,11 @@ enum Earlier {
     /// retirement reads.
     ///
     /// The read that decides whether a file is a cassette is bounded by
-    /// [`RETIRE_READ_LIMIT`], so a teardown never reads a destination whole
-    /// whatever its size — a host that left a large file there pays nothing
-    /// for the refusal. The cost is this outcome: a stale cassette that
-    /// outgrew the bound is kept and may replay as this run's, so the notice
-    /// says it may.
+    /// [`RETIRE_READ_LIMIT`]: a destination up to it is read whole and
+    /// parsed during the teardown, a larger one not at all — a host that left
+    /// a large file there pays nothing for the refusal. The cost is this
+    /// outcome: a stale cassette that outgrew the bound is kept and may
+    /// replay as this run's, so the notice says it may.
     Oversized,
 }
 
@@ -703,10 +704,11 @@ impl fmt::Display for Earlier {
 /// decided from this session's own snapshot was decided before that file was
 /// read. The entry's type is checked before it is opened — a pipe or a socket
 /// at the destination would hold the very read that decides, under the locks
-/// the teardown holds — and its size before it is read, so a large file that
-/// is no cassette is never read whole and parsed during a teardown: anything
-/// that is not a regular file, is larger than [`RETIRE_READ_LIMIT`], or does
-/// not read as a cassette is left alone and named. Attempted when there is a
+/// the teardown holds — and its size before it is read, so a file past the
+/// bound is never read at all while one within it is read whole and parsed:
+/// anything that is not a regular file, is larger than
+/// [`RETIRE_READ_LIMIT`], or does not read as a cassette is left alone and
+/// named. Attempted when there is a
 /// cassette and it can be removed, and saying so either way. The outcome
 /// rides into the drop-time notice, which never claims a removal that did not
 /// happen.
@@ -1519,7 +1521,7 @@ mod tests {
         // though it would read as one. At exactly the bound the file is read
         // — a file of NUL bytes there is no cassette, and is left as one
         // rather than as oversized — so the bound is the limit and not less.
-        // A teardown never reads a large file whole.
+        // A teardown reads a destination no further than the bound.
         let directory = tempfile::tempdir().expect("a scratch directory writes");
         let path = directory.path().join("openai").join("oversized.yaml");
         std::fs::create_dir_all(path.parent().expect("the path has a directory"))

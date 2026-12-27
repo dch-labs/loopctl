@@ -38,6 +38,7 @@ use crate::stream::{
 use crate::structured::ToolConstraint;
 use crate::structured::tighten_json_schema;
 use crate::tool::ToolSchema;
+use crate::tool::provider::ProviderToolDefinition;
 use crate::transport::{Header, HttpTransport, TransportResponse};
 
 /// Default Generative Language API endpoint used when a builder sets none.
@@ -355,7 +356,10 @@ impl GeminiClient {
     /// call-carrying part before its text lane, so a mixed part's text
     /// rides this transport only). A single
     /// part may hold both `text` and `functionCall`, in which case it yields
-    /// two parts. Maps `candidates[0].finishReason` to a [`StreamStopReason`]
+    /// two parts. A `groundingMetadata` object on the candidate — what a
+    /// Google Search turn reports its grounding with — becomes one
+    /// [`MessagePart::ProviderEvent`] after the parts, carrying the object
+    /// verbatim. Maps `candidates[0].finishReason` to a [`StreamStopReason`]
     /// using the same mapping the streaming emitter applies: `"MAX_TOKENS"` →
     /// `MaxTokens`, anything else (including the `"STOP"` default) →
     /// `EndTurn`. Reads `usageMetadata.promptTokenCount` and
@@ -409,6 +413,16 @@ impl GeminiClient {
                     ));
                 }
             }
+        }
+        if let Some(grounding) = raw
+            .pointer("/candidates/0/groundingMetadata")
+            .filter(|grounding| grounding.is_object())
+        {
+            parts.push(MessagePart::provider_event(
+                "gemini",
+                "grounding_metadata",
+                grounding.clone(),
+            ));
         }
         let reason = raw
             .pointer("/candidates/0/finishReason")
@@ -545,6 +559,10 @@ impl ApiClient for GeminiClient {
         self.base_url.clone()
     }
 
+    fn supports_provider_tools(&self) -> bool {
+        true
+    }
+
     fn supports_model_override(&self) -> bool {
         true
     }
@@ -675,19 +693,20 @@ impl ApiClient for GeminiClient {
                 Err(strict_unsupported_error("Gemini"))
             }));
         }
-        if let Err(error) = super::ensure_carried(
+        let provider_tools = match super::ensure_carried(
             &request.messages,
             "gemini",
             super::CarriedMedia::ImagesAndDocuments,
         )
-        .and_then(|()| super::refuse_provider_tools(&options))
+        .and_then(|()| encode_provider_tools(&options.provider_tools))
         {
-            return Box::pin(futures::stream::once(async move { Err(error) }));
-        }
+            Ok(tools) => tools,
+            Err(error) => return Box::pin(futures::stream::once(async move { Err(error) })),
+        };
         let system = request.system.clone();
         let tools = request.tools.clone();
         let rf = options.response_format.as_ref();
-        let body = build_request_body(
+        let mut body = build_request_body(
             &request.messages,
             system.as_deref(),
             tools.as_deref(),
@@ -696,6 +715,7 @@ impl ApiClient for GeminiClient {
             self.include_thoughts,
             options.effort.or(self.thinking_effort),
         );
+        super::append_provider_tools(&mut body, &provider_tools);
         let model = options
             .model
             .clone()
@@ -766,19 +786,20 @@ impl ApiClient for GeminiClient {
         if options.response_format.as_ref().is_some_and(|rf| rf.strict) {
             return Box::pin(async move { Err(strict_unsupported_error("Gemini")) });
         }
-        if let Err(error) = super::ensure_carried(
+        let provider_tools = match super::ensure_carried(
             &request.messages,
             "gemini",
             super::CarriedMedia::ImagesAndDocuments,
         )
-        .and_then(|()| super::refuse_provider_tools(&options))
+        .and_then(|()| encode_provider_tools(&options.provider_tools))
         {
-            return Box::pin(async move { Err(error) });
-        }
+            Ok(tools) => tools,
+            Err(error) => return Box::pin(async move { Err(error) }),
+        };
         let system = request.system.clone();
         let tools = request.tools.clone();
         let response_format = options.response_format.as_ref();
-        let body = build_request_body(
+        let mut body = build_request_body(
             &request.messages,
             system.as_deref(),
             tools.as_deref(),
@@ -787,6 +808,7 @@ impl ApiClient for GeminiClient {
             self.include_thoughts,
             options.effort.or(self.thinking_effort),
         );
+        super::append_provider_tools(&mut body, &provider_tools);
         let model = options
             .model
             .clone()
@@ -1306,6 +1328,8 @@ fn convert_message(m: &Message) -> Value {
 /// rode: the token this dialect can return is the signature, and a part
 /// this shape is already foreign to it (pinned by
 /// `a_both_payload_part_answers_with_its_signature_on_gemini`).
+/// A provider event is dropped — this wire's own grounding included, since
+/// the API asks for none of it back — and stays in the history for the host.
 fn convert_part(p: &MessagePart) -> Option<Value> {
     match p {
         MessagePart::Text { text } => Some(serde_json::json!({"text": text})),
@@ -1373,7 +1397,48 @@ fn convert_part(p: &MessagePart) -> Option<Value> {
             super::record_reasoning_skip();
             None
         }
+        MessagePart::ProviderEvent { .. } => None,
     }
+}
+
+/// Spell provider-native tools as Gemini `tools` entries.
+///
+/// Gemini reads one kind of tool per `tools` entry, under the field named
+/// for the tool, and this wire spells one of them: a `google_search`
+/// definition becomes `{"googleSearch": {…}}` with the definition's object
+/// `config` inside, or an empty object when the config is null. A `name`
+/// has no carrier on this wire and is dropped. Any other kind is refused
+/// by name — the host asked for a tool this wire cannot spell, and a model
+/// that never saw it looks exactly like a model that ignored it — and so is
+/// a config that is not an object.
+///
+/// # Errors
+///
+/// [`ApiError::config_validation`] naming the kind, for any kind but
+/// `google_search` or for a config that is not an object.
+fn encode_provider_tools(tools: &[ProviderToolDefinition]) -> Result<Vec<Value>, ApiError> {
+    tools
+        .iter()
+        .map(|tool| {
+            if tool.kind != "google_search" {
+                return Err(ApiError::config_validation(format!(
+                    "the Gemini wire forwards `google_search` provider tools only; `{}` is not carried",
+                    tool.kind
+                )));
+            }
+            let config = if tool.config.is_null() {
+                serde_json::json!({})
+            } else if tool.config.is_object() {
+                tool.config.clone()
+            } else {
+                return Err(ApiError::config_validation(format!(
+                    "provider tool `{}` carries a config that is not an object; the Gemini wire sends a config as the tool's own object",
+                    tool.kind
+                )));
+            };
+            Ok(serde_json::json!({ "googleSearch": config }))
+        })
+        .collect()
 }
 
 /// Convert framework tool schemas into the Gemini `functionDeclarations`
@@ -1636,8 +1701,54 @@ impl StreamEmitter {
         self.note_usage(json);
         if matches!(self.terminal, TerminalStage::Pending) {
             self.extract_parts_with_tools(json);
+            self.extract_grounding(json);
         }
         self.extract_finish_reason(json);
+    }
+
+    /// Forward a chunk's `groundingMetadata` as one whole provider event.
+    ///
+    /// Gemini reports the grounding of a Google Search turn on the candidate
+    /// of a chunk, beside or after the text it grounds, and a turn normally
+    /// carries exactly one object, on its last chunk. Each object is
+    /// forwarded whole, as a `ProviderEvent` part at the next tool index,
+    /// the moment its chunk arrives — after the text and thinking lanes are
+    /// closed, so the event follows the text in the history and the
+    /// accumulator flushes it on its own index. The contract is one part per
+    /// chunk that carries a grounding object: a stream that sent two gets
+    /// two parts, the count the history holds matching the objects the wire
+    /// sent, while a non-streaming answer carries the one object its
+    /// candidate names. Nothing accumulates and nothing reopens.
+    fn extract_grounding(&mut self, json: &Value) {
+        let Some(grounding) = json
+            .pointer("/candidates/0/groundingMetadata")
+            .filter(|grounding| grounding.is_object())
+        else {
+            return;
+        };
+        if matches!(self.thinking, PartLane::Open) {
+            self.thinking = PartLane::Closed;
+            self.push(StreamEvent::PartStop {
+                index: Some(THINKING_PART_INDEX),
+            });
+        }
+        if matches!(self.text, PartLane::Open) {
+            self.text = PartLane::Closed;
+            self.push(StreamEvent::PartStop {
+                index: Some(TEXT_PART_INDEX),
+            });
+        }
+        let index = self.next_tool_index;
+        self.next_tool_index = self.next_tool_index.saturating_add(1);
+        self.push(StreamEvent::PartStart(PartStart {
+            index,
+            part: Some(MessagePart::provider_event(
+                "gemini",
+                "grounding_metadata",
+                grounding.clone(),
+            )),
+        }));
+        self.push(StreamEvent::PartStop { index: Some(index) });
     }
 
     /// Latch the chunk's `usageMetadata` when it carries a non-empty one.
@@ -6179,5 +6290,247 @@ mod tests {
             "page-1-only is the documented bound of the listing surface — \
              a `nextPageToken` must not silently become a second request"
         );
+    }
+
+    #[test]
+    fn provider_tools_spell_as_one_google_search_entry() {
+        use crate::tool::provider::ProviderToolDefinition;
+        assert_eq!(
+            encode_provider_tools(&[
+                ProviderToolDefinition::new("google_search").with_name("web"),
+                ProviderToolDefinition::new("google_search")
+                    .with_config(serde_json::json!({ "excludeDomains": ["example.com"] })),
+            ])
+            .unwrap(),
+            vec![
+                serde_json::json!({ "googleSearch": {} }),
+                serde_json::json!({ "googleSearch": { "excludeDomains": ["example.com"] } }),
+            ],
+            "the tool's field wraps its config, a null config an empty object, and a name has no carrier"
+        );
+        let other = encode_provider_tools(&[ProviderToolDefinition::new("web_search_20250305")])
+            .expect_err("a kind this wire cannot spell is refused, never dropped");
+        assert!(
+            matches!(&other, ApiError::Config(message)
+                if message.contains("google_search") && message.contains("web_search_20250305")),
+            "{other:?}"
+        );
+        let unshapely = encode_provider_tools(&[
+            ProviderToolDefinition::new("google_search").with_config(serde_json::json!(2))
+        ])
+        .expect_err("a config that is not an object cannot ride inside the tool's object");
+        assert!(
+            matches!(&unshapely, ApiError::Config(message) if message.contains("not an object")),
+            "{unshapely:?}"
+        );
+    }
+
+    #[test]
+    fn provider_tools_stand_beside_the_function_declarations() {
+        let google = encode_provider_tools(&[crate::tool::provider::ProviderToolDefinition::new(
+            "google_search",
+        )])
+        .unwrap();
+        let msgs = vec![Message::user("search for it")];
+        let tools = vec![ToolSchema {
+            tool: "echo".into(),
+            description: "Echo".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+        }];
+        let mut body = build_request_body(
+            &msgs,
+            None,
+            Some(&tools),
+            None,
+            &ToolConstraint::None,
+            false,
+            None,
+        );
+        crate::provider::append_provider_tools(&mut body, &google);
+        assert_eq!(
+            body["tools"],
+            serde_json::json!([
+                { "functionDeclarations": [{ "name": "echo", "description": "Echo", "parameters": {"type": "object"} }] },
+                { "googleSearch": {} },
+            ]),
+            "one kind of tool per entry, the server tool after the client's"
+        );
+        let format = crate::structured::ResponseFormat {
+            name: "answer".into(),
+            schema: serde_json::json!({"type": "object"}),
+            strict: false,
+        };
+        let mut body = build_request_body(
+            &msgs,
+            None,
+            Some(&tools),
+            Some(&format),
+            &ToolConstraint::None,
+            false,
+            None,
+        );
+        crate::provider::append_provider_tools(&mut body, &google);
+        assert_eq!(
+            body["tools"],
+            serde_json::json!([{ "googleSearch": {} }]),
+            "structured output suppresses the function declarations, not the server tool"
+        );
+    }
+
+    #[test]
+    fn a_provider_event_is_dropped_on_the_gemini_wire_whatever_its_provider() {
+        let message = Message::new(
+            Role::Assistant,
+            vec![
+                MessagePart::provider_event(
+                    "gemini",
+                    "grounding_metadata",
+                    serde_json::json!({ "webSearchQueries": ["rust"] }),
+                ),
+                MessagePart::provider_event(
+                    "anthropic",
+                    "server_tool_use",
+                    serde_json::json!({ "type": "server_tool_use", "id": "srvtoolu_1" }),
+                ),
+                MessagePart::text("an answer"),
+            ],
+        );
+        assert_eq!(
+            convert_message(&message),
+            serde_json::json!({ "role": "model", "parts": [{ "text": "an answer" }] }),
+            "the API asks for no such block back; the events stay in the history for the host"
+        );
+    }
+
+    #[test]
+    fn grounding_metadata_becomes_a_provider_event_after_the_parts() {
+        let grounding = serde_json::json!({
+            "webSearchQueries": ["rust language"],
+            "groundingChunks": [{ "web": { "uri": "https://rust-lang.org", "title": "Rust" } }],
+        });
+        let raw = serde_json::json!({
+            "candidates": [{
+                "content": {"parts": [{"text": "Rust is a language."}]},
+                "groundingMetadata": grounding,
+                "finishReason": "STOP"
+            }]
+        });
+        let response = GeminiClient::build_response(&raw);
+        let parts = &response.message.parts;
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0].is_text());
+        assert_eq!(
+            parts[1].as_provider_event().map(|(provider, kind, data)| (
+                provider,
+                kind,
+                data.clone()
+            )),
+            Some((
+                "gemini",
+                "grounding_metadata",
+                serde_json::json!({
+                    "webSearchQueries": ["rust language"],
+                    "groundingChunks": [{ "web": { "uri": "https://rust-lang.org", "title": "Rust" } }],
+                })
+            )),
+            "the object rides verbatim after the text"
+        );
+        assert!(response.message.tool_call_parts().is_empty());
+    }
+
+    #[test]
+    fn a_streamed_grounding_object_closes_the_text_and_lands_whole() {
+        let mut em = StreamEmitter::default();
+        em.started = true;
+        em.process_chunk(&serde_json::json!({
+            "candidates": [{"content": {"parts": [{"text": "Rust is a language."}]}}]
+        }));
+        em.drain();
+        let grounding = serde_json::json!({ "webSearchQueries": ["rust language"] });
+        em.process_chunk(&serde_json::json!({
+            "candidates": [{"groundingMetadata": grounding, "finishReason": "STOP"}]
+        }));
+        let events = em.drain();
+        let kinds: Vec<&str> = events
+            .iter()
+            .map(|event| match event {
+                StreamEvent::PartStop { .. } => "stop",
+                StreamEvent::PartStart(_) => "start",
+                StreamEvent::IndexedDelta(_) => "delta",
+                StreamEvent::MessageStop => "message_stop",
+                StreamEvent::MessageDelta(_) => "message_delta",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            ["stop", "start", "stop", "message_delta"],
+            "text closed, event opened and closed, then the terminal delta: {events:?}"
+        );
+        let StreamEvent::PartStart(start) = &events[1] else {
+            panic!("the grounding opens a part: {events:?}");
+        };
+        assert_eq!(
+            start
+                .part
+                .as_ref()
+                .and_then(MessagePart::as_provider_event)
+                .map(|(provider, kind, data)| (provider, kind, data.clone())),
+            Some(("gemini", "grounding_metadata", grounding)),
+            "the whole object rides the start"
+        );
+        let mut accumulated = crate::stream::StreamAccumulator::new();
+        for event in &events {
+            accumulated.process(event).unwrap();
+        }
+        for event in &em.finish().unwrap() {
+            accumulated.process(event).unwrap();
+        }
+        let parts = accumulated.build().parts;
+        assert_eq!(
+            parts.len(),
+            1,
+            "the event alone in this stretch of stream: {parts:?}"
+        );
+        assert!(parts[0].as_provider_event().is_some());
+    }
+
+    #[test]
+    fn a_second_grounding_chunk_lands_as_its_own_part() {
+        let mut em = StreamEmitter::default();
+        em.started = true;
+        let first = serde_json::json!({ "webSearchQueries": ["rust 1.90"] });
+        em.process_chunk(&serde_json::json!({
+            "candidates": [{"content": {"parts": [{"text": "Rust 1.90 is out."}]}}]
+        }));
+        em.process_chunk(&serde_json::json!({ "candidates": [{ "groundingMetadata": first }] }));
+        let second = serde_json::json!({ "webSearchQueries": ["rust release notes"] });
+        em.process_chunk(&serde_json::json!({
+            "candidates": [{
+                "content": {"parts": [{"text": "See the release notes."}]},
+                "groundingMetadata": second
+            }]
+        }));
+        em.process_chunk(&serde_json::json!({
+            "candidates": [{"content": {"parts": [{"text": ""}]}, "finishReason": "STOP"}]
+        }));
+        let mut events = em.drain();
+        events.extend(em.finish().unwrap());
+        let mut accumulated = crate::stream::StreamAccumulator::new();
+        for event in &events {
+            accumulated.process(event).unwrap();
+        }
+        let parts = accumulated.build().parts;
+        let events: Vec<(&str, &serde_json::Value)> = parts
+            .iter()
+            .filter_map(|part| part.as_provider_event().map(|(_, kind, data)| (kind, data)))
+            .collect();
+        assert_eq!(
+            events.len(),
+            2,
+            "one part per chunk that carried grounding: {parts:?}"
+        );
+        assert_eq!(events[0], ("grounding_metadata", &first));
+        assert_eq!(events[1], ("grounding_metadata", &second));
     }
 }

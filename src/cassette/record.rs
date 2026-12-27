@@ -75,6 +75,21 @@ pub struct Recorder {
     published: Mutex<Vec<PathBuf>>,
 }
 
+/// Where a refused capture is written beside its destination, if the
+/// destination names a file.
+///
+/// `<stem>.refused.yaml` in the destination's own directory: the same
+/// directory, so the record of a refusal sits beside the cassette it was
+/// meant to be and an operator looking at one sees the other. A path with
+/// no file name to derive a stem from — the root, a bare `..` — answers
+/// `None`, and nothing is written.
+fn refused_capture_path(path: &Path) -> Option<PathBuf> {
+    let stem = path.file_stem()?;
+    let mut name = stem.to_os_string();
+    name.push(".refused.yaml");
+    Some(path.with_file_name(name))
+}
+
 impl Recorder {
     /// A recorder for `provider`'s wire, with nothing recorded yet.
     ///
@@ -348,8 +363,9 @@ impl Recorder {
     }
 
     /// [`write`](Self::write) for the drop-time publisher: the write, and —
-    /// when it is refused or fails — `retire` run under the same turn, and
-    /// only while this recorder has published nothing.
+    /// when it is refused or fails — the refused capture written beside
+    /// the destination and `retire` run under the same turn, and only
+    /// while this recorder has published nothing.
     ///
     /// The drop-time writer removes the cassette at the path so a stale one is
     /// not replayed as this run's. Run outside the turn, that removal could
@@ -364,14 +380,41 @@ impl Recorder {
     pub(crate) fn write_or_retire<R>(
         &self,
         path: &Path,
-        retire: impl FnOnce() -> R,
+        retire: impl FnOnce(&CassetteError, Option<PathBuf>) -> R,
     ) -> (Result<(), CassetteError>, Option<R>) {
         let _turn = recover_guard(self.publishing.lock());
         let result = self.write_under_turn(path);
-        if result.is_err() && !self.published_to(path) {
-            return (result, Some(retire()));
+        if let Err(error) = &result
+            && !self.published_to(path)
+        {
+            let refused = self.write_refused_capture(path, error);
+            let outcome = retire(error, refused);
+            return (result, Some(outcome));
         }
         (result, None)
+    }
+
+    /// Write what the recorder holds beside `path`, as the record of a
+    /// refused publication, and say where.
+    ///
+    /// A refusal leaves nothing under `path` — replay must miss — but the
+    /// capture it refused is the only account of what the session saw, so
+    /// a scrubbed copy of it goes to `<stem>.refused.yaml` beside the
+    /// destination. The write is best effort: a destination whose
+    /// directory will not take it, or a capture that does not serialize,
+    /// answers `None` and the refusal stands alone, exactly as before.
+    /// A secrets refusal writes nothing: its text is the one thing that
+    /// must not land on disk, findings or no findings.
+    fn write_refused_capture(&self, path: &Path, error: &CassetteError) -> Option<PathBuf> {
+        if matches!(error, CassetteError::Secrets(_)) {
+            return None;
+        }
+        let target = refused_capture_path(path)?;
+        let capture = recover_guard(self.capture.lock());
+        let file = self.scrubbed(capture.interactions.clone());
+        let yaml = file.to_yaml().ok()?;
+        std::fs::write(&target, yaml.as_bytes()).ok()?;
+        Some(target)
     }
 
     /// Whether a write through this recorder has published to `path`.
@@ -880,6 +923,23 @@ mod tests {
             mode & 0o077,
             0,
             "owner-only: no group or other bit, whatever the umask would have given a plain create_dir"
+        );
+    }
+
+    #[test]
+    fn a_refused_capture_path_is_beside_the_destination_or_nothing() {
+        let beside = refused_capture_path(Path::new("/tmp/openai/run.yaml"))
+            .expect("a file path names a capture");
+        assert_eq!(beside, Path::new("/tmp/openai/run.refused.yaml"));
+        assert_eq!(
+            refused_capture_path(Path::new("/")),
+            None,
+            "the root has no stem to write beside"
+        );
+        assert_eq!(
+            refused_capture_path(Path::new("..")),
+            None,
+            "nor does a bare parent"
         );
     }
 }

@@ -519,6 +519,16 @@ pub struct Scenario {
     /// `inlineData` on Gemini, the `file` part on OpenAI, as bytes a
     /// provider accepted.
     pub document: bool,
+    /// Whether the request carries the wire's own web-search tool, as the
+    /// wire spells it: `web_search_20250305` on Anthropic, `google_search`
+    /// on Gemini, `web_search` on the OpenAI chat wire.
+    ///
+    /// A provider tool rides the request's options rather than its body, so
+    /// the drivers send it through [`scenario_options`] beside the request;
+    /// the definition reaches the body all the same — a server-tool entry,
+    /// a `googleSearch` object, a `web_search_options` object — and replay
+    /// must match those bytes like any other.
+    pub provider_tools: bool,
 }
 
 /// A valid one-page PDF (607 bytes) reading "One page PDF for a
@@ -582,6 +592,31 @@ pub fn scenario_request(scenario: &Scenario) -> loopctl::api::StreamRequest {
     request
 }
 
+/// The per-request options every cassette driver sends for one scenario.
+///
+/// Empty but for a provider-tool scenario, which carries the wire's own
+/// web-search definition — the one shape each wire spells, so the recorded
+/// body pins it beside the request. Sent through the `*_with_options` entry
+/// points together with [`scenario_request`], never instead of it, since a
+/// provider tool rides the options while the messages ride the request.
+///
+/// # Panics
+///
+/// Panics for a provider-tool scenario on a wire with no web-search spelling.
+pub fn scenario_options(scenario: &Scenario) -> loopctl::structured::RequestOptions {
+    if !scenario.provider_tools {
+        return loopctl::structured::RequestOptions::default();
+    }
+    use loopctl::tool::provider::ProviderToolDefinition;
+    let definition = match scenario.provider {
+        "anthropic" => ProviderToolDefinition::new("web_search_20250305").with_name("web_search"),
+        "gemini" => ProviderToolDefinition::new("google_search"),
+        "openai" => ProviderToolDefinition::new("web_search"),
+        other => panic!("no provider tool is spelled for {other:?}"),
+    };
+    loopctl::structured::RequestOptions::default().with_provider_tools(vec![definition])
+}
+
 /// The scenario set the record driver and replay suites share.
 ///
 /// The `openai-compat` scenarios are recorded against a local Ollama
@@ -600,6 +635,7 @@ pub fn scenarios() -> Vec<Scenario> {
             tools: false,
             stream_usage: true,
             document: false,
+            provider_tools: false,
         },
         Scenario {
             provider: "openai-compat",
@@ -609,6 +645,17 @@ pub fn scenarios() -> Vec<Scenario> {
             tools: true,
             stream_usage: true,
             document: false,
+            provider_tools: false,
+        },
+        Scenario {
+            provider: "anthropic",
+            name: "server_tool_round_trip",
+            model: "claude-sonnet-4-5",
+            prompt: "Search the web for the latest stable Rust release and cite the source.",
+            tools: false,
+            stream_usage: false,
+            document: false,
+            provider_tools: true,
         },
         Scenario {
             provider: "anthropic",
@@ -618,6 +665,17 @@ pub fn scenarios() -> Vec<Scenario> {
             tools: false,
             stream_usage: false,
             document: false,
+            provider_tools: false,
+        },
+        Scenario {
+            provider: "gemini",
+            name: "server_tool_round_trip",
+            model: "gemini-3.5-flash",
+            prompt: "Search the web for the latest stable Rust release and cite the source.",
+            tools: false,
+            stream_usage: false,
+            document: false,
+            provider_tools: true,
         },
         Scenario {
             provider: "gemini",
@@ -627,6 +685,17 @@ pub fn scenarios() -> Vec<Scenario> {
             tools: false,
             stream_usage: false,
             document: false,
+            provider_tools: false,
+        },
+        Scenario {
+            provider: "openai",
+            name: "server_tool_round_trip",
+            model: "gpt-4.1-mini",
+            prompt: "Search the web for the latest stable Rust release and cite the source.",
+            tools: false,
+            stream_usage: true,
+            document: false,
+            provider_tools: true,
         },
         Scenario {
             provider: "openai",
@@ -636,6 +705,7 @@ pub fn scenarios() -> Vec<Scenario> {
             tools: false,
             stream_usage: true,
             document: false,
+            provider_tools: false,
         },
         Scenario {
             provider: "openai",
@@ -645,6 +715,7 @@ pub fn scenarios() -> Vec<Scenario> {
             tools: true,
             stream_usage: true,
             document: false,
+            provider_tools: false,
         },
         Scenario {
             provider: "openai",
@@ -654,6 +725,7 @@ pub fn scenarios() -> Vec<Scenario> {
             tools: false,
             stream_usage: true,
             document: false,
+            provider_tools: false,
         },
         Scenario {
             provider: "openai",
@@ -663,6 +735,7 @@ pub fn scenarios() -> Vec<Scenario> {
             tools: false,
             stream_usage: true,
             document: false,
+            provider_tools: false,
         },
         Scenario {
             provider: "anthropic",
@@ -672,6 +745,7 @@ pub fn scenarios() -> Vec<Scenario> {
             tools: true,
             stream_usage: false,
             document: false,
+            provider_tools: false,
         },
         Scenario {
             provider: "anthropic",
@@ -681,6 +755,7 @@ pub fn scenarios() -> Vec<Scenario> {
             tools: false,
             stream_usage: false,
             document: false,
+            provider_tools: false,
         },
         Scenario {
             provider: "gemini",
@@ -690,6 +765,7 @@ pub fn scenarios() -> Vec<Scenario> {
             tools: true,
             stream_usage: false,
             document: false,
+            provider_tools: false,
         },
         Scenario {
             provider: "gemini",
@@ -699,6 +775,7 @@ pub fn scenarios() -> Vec<Scenario> {
             tools: false,
             stream_usage: false,
             document: false,
+            provider_tools: false,
         },
         Scenario {
             provider: "deepseek",
@@ -708,6 +785,7 @@ pub fn scenarios() -> Vec<Scenario> {
             tools: false,
             stream_usage: true,
             document: false,
+            provider_tools: false,
         },
         Scenario {
             provider: "grok",
@@ -717,6 +795,7 @@ pub fn scenarios() -> Vec<Scenario> {
             tools: false,
             stream_usage: true,
             document: false,
+            provider_tools: false,
         },
         Scenario {
             provider: "zai",
@@ -726,6 +805,7 @@ pub fn scenarios() -> Vec<Scenario> {
             tools: false,
             stream_usage: false,
             document: false,
+            provider_tools: false,
         },
         // Local Ollama conformance fixtures: recorded without any cloud
         // credential, so every contract family has ground truth that a
@@ -739,6 +819,7 @@ pub fn scenarios() -> Vec<Scenario> {
             tools: false,
             stream_usage: false,
             document: false,
+            provider_tools: false,
         },
         Scenario {
             provider: "openai-compat",
@@ -748,6 +829,7 @@ pub fn scenarios() -> Vec<Scenario> {
             tools: false,
             stream_usage: true,
             document: false,
+            provider_tools: false,
         },
         Scenario {
             provider: "openai-compat",
@@ -757,6 +839,7 @@ pub fn scenarios() -> Vec<Scenario> {
             tools: false,
             stream_usage: true,
             document: false,
+            provider_tools: false,
         },
         Scenario {
             provider: "anthropic",
@@ -766,6 +849,7 @@ pub fn scenarios() -> Vec<Scenario> {
             tools: false,
             stream_usage: false,
             document: true,
+            provider_tools: false,
         },
         Scenario {
             provider: "gemini",
@@ -775,6 +859,7 @@ pub fn scenarios() -> Vec<Scenario> {
             tools: false,
             stream_usage: false,
             document: true,
+            provider_tools: false,
         },
         Scenario {
             provider: "openai",
@@ -784,6 +869,7 @@ pub fn scenarios() -> Vec<Scenario> {
             tools: false,
             stream_usage: true,
             document: true,
+            provider_tools: false,
         },
     ]
 }

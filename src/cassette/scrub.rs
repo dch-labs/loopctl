@@ -113,7 +113,7 @@ fn is_forbidden_header(name: &str) -> bool {
 /// is one of the reasons a cassette's query values are reviewed before it is
 /// shared. A match's value becomes [`CASSETTE_KEY`] on the way into a
 /// cassette, while the recorded pair keeps the name as it was spelled.
-fn is_sensitive_query(name: &str) -> bool {
+pub(crate) fn is_sensitive_query(name: &str) -> bool {
     let spelled = without_ignored_bytes(name);
     spells_sensitive_name(&spelled)
         || percent_decoded(&spelled).is_some_and(|decoded| spells_sensitive_name(&decoded))
@@ -651,14 +651,17 @@ pub fn scrub(interactions: &mut [Interaction]) {
 /// Scan cassette text for anything that must never be committed.
 ///
 /// Returns one violation message per finding — forbidden header names,
-/// bearer tokens, and the well-known shapes of OpenAI, Google, and AWS
-/// keys. A key shape that begins mid-token — inside one of the multi-KiB
+/// bearer and basic credentials, and the well-known shapes of OpenAI,
+/// Google, AWS, `GitHub`, and Slack bot tokens. A key shape that begins
+/// mid-token — inside one of the multi-KiB
 /// base64 signature blobs thinking models attach — is not a finding: that is
 /// payload coincidence, not a credential. A key shape at the start of its
 /// token is a finding at any length, because a real credential always
 /// arrives delimited (a JSON value, a header, a query parameter), never as
-/// the tail of a longer word. The committed-corpus meta-test fails on any
-/// non-empty result.
+/// the tail of a longer word. A `bearer` or `basic` scheme counts with any
+/// whitespace after it — a header value may legally carry a tab, and YAML
+/// serializes one as `\t`, so a needle that assumed a space missed both
+/// forms. The committed-corpus meta-test fails on any non-empty result.
 /// A finding names the shape, the token's prefix, and the token's length —
 /// never the token itself. The message ends up in a write's error and in a
 /// host's log, which must not carry the very thing the cassette was refused
@@ -677,13 +680,32 @@ pub fn scan_for_secrets(text: &str) -> Vec<String> {
             violations.push(format!("forbidden header {forbidden:?} present"));
         }
     }
-    if lowercase.contains("bearer ") {
-        violations.push("bearer token present".to_string());
+    for (scheme, what) in [("bearer", "bearer token"), ("basic", "basic credential")] {
+        let mut from = 0;
+        while let Some(found) = lowercase.get(from..).and_then(|rest| rest.find(scheme)) {
+            let after = from.saturating_add(found).saturating_add(scheme.len());
+            let delimited = lowercase
+                .as_bytes()
+                .get(after.wrapping_sub(scheme.len()).wrapping_sub(1))
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'-' && *b != b'_');
+            let followed = lowercase
+                .as_bytes()
+                .get(after)
+                .is_some_and(u8::is_ascii_whitespace);
+            if delimited && followed {
+                violations.push(format!("{what} present"));
+                break;
+            }
+            from = after;
+        }
     }
-    for (needle, what) in [
-        ("sk-", "OpenAI-style key"),
-        ("AIza", "Google-style key"),
-        ("AKIA", "AWS-style key"),
+    for (needle, what, minimum) in [
+        ("sk-", "OpenAI-style key", 16),
+        ("AIza", "Google-style key", 16),
+        ("AKIA", "AWS-style key", 16),
+        ("ghp_", "GitHub token", 20),
+        ("github_pat_", "GitHub fine-grained token", 20),
+        ("xoxb-", "Slack bot token", 20),
     ] {
         let mut from = 0;
         while let Some(found) = text.get(from..).and_then(|rest| rest.find(needle)) {
@@ -702,7 +724,7 @@ pub fn scan_for_secrets(text: &str) -> Vec<String> {
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
                     .collect()
             });
-            if run.len() >= 16 {
+            if run.len() >= minimum {
                 violations.push(format!(
                     "{what} present ({needle} and {} more characters, withheld)",
                     run.len()

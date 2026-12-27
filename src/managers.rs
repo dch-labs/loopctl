@@ -284,8 +284,24 @@ pub struct LoopManagers {
     ///
     /// `None` (the default) parks without an engine-enforced deadline —
     /// the resolver owns its own liveness; `Some` bounds the wait, and
-    /// an ask that outlives it denies with the expiry verdict.
+    /// an ask that outlives it is settled by
+    /// [`ask_timeout_policy`](Self::ask_timeout_policy), which denies
+    /// with the expiry verdict unless the host chose otherwise.
     ask_timeout: Option<Duration>,
+
+    /// What a run does with an ask whose deadline passes unanswered.
+    ///
+    /// Carried verbatim from
+    /// [`with_ask_timeout_policy`](Self::with_ask_timeout_policy) and read
+    /// only at the expiry: the run refuses the call with the `AskExpired`
+    /// verdict ([`Deny`](crate::engine::core::AskTimeoutPolicy::Deny), the
+    /// default), refuses it as skipped and lets the turn continue
+    /// ([`Skip`](crate::engine::core::AskTimeoutPolicy::Skip)), or stops
+    /// with `LoopError::UserInputRequired`
+    /// ([`Fail`](crate::engine::core::AskTimeoutPolicy::Fail)). An answer
+    /// that arrives in time is unaffected: the policy names the timeout's
+    /// outcome alone.
+    ask_timeout_policy: crate::engine::core::AskTimeoutPolicy,
 }
 
 impl LoopManagers {
@@ -322,6 +338,7 @@ impl LoopManagers {
             id_gen: Arc::new(UuidIdGen),
             ask_resolver: None,
             ask_timeout: None,
+            ask_timeout_policy: crate::engine::core::AskTimeoutPolicy::Deny,
         }
     }
 
@@ -864,6 +881,38 @@ impl LoopManagers {
     #[must_use]
     pub fn ask_timeout(&self) -> Option<Duration> {
         self.ask_timeout
+    }
+
+    /// Set what a run does with an ask whose deadline passes unanswered
+    /// (builder-style).
+    ///
+    /// [`Deny`](crate::engine::core::AskTimeoutPolicy::Deny) — the default
+    /// — refuses the call with the expiry verdict the engine has always
+    /// emitted; [`Skip`](crate::engine::core::AskTimeoutPolicy::Skip)
+    /// refuses it as skipped instead, so the turn carries on with the
+    /// model's next step; [`Fail`](crate::engine::core::AskTimeoutPolicy::Fail)
+    /// stops the run with
+    /// `LoopError::UserInputRequired`,
+    /// for a host whose run cannot proceed without the answer. Read only at
+    /// an expiry, and only when [`with_ask_timeout`](Self::with_ask_timeout)
+    /// bounds the park.
+    #[must_use]
+    pub fn with_ask_timeout_policy(
+        mut self,
+        policy: crate::engine::core::AskTimeoutPolicy,
+    ) -> Self {
+        self.ask_timeout_policy = policy;
+        self
+    }
+
+    /// Borrow the policy an expired ask is settled by.
+    ///
+    /// [`Deny`](crate::engine::core::AskTimeoutPolicy::Deny) unless the host
+    /// set another; the value is the same one the expiry arm reads, so a
+    /// host can report what its run would do without restating it.
+    #[must_use]
+    pub fn ask_timeout_policy(&self) -> crate::engine::core::AskTimeoutPolicy {
+        self.ask_timeout_policy
     }
 
     /// Reset the fallback, detection, and observer managers to their

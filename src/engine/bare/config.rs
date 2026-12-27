@@ -1077,8 +1077,9 @@ impl<C: ApiClient> BareLoop<C> {
     /// turn mode serves it. Whether they reach the wire is the client's
     /// to say: a client whose
     /// [`supports_provider_tools`](crate::api::ApiClient::supports_provider_tools)
-    /// is `false` — no shipped client forwards them, so that is every
-    /// shipped client — refuses the turn with a configuration error naming
+    /// is `false` — Bedrock's, while the OpenAI, Anthropic and Gemini
+    /// clients each spell the kinds their wire carries — refuses the turn
+    /// with a configuration error naming
     /// `provider_tools`, so a tool the host asked for is never silently
     /// dropped. Each call replaces the vec set before it, and an empty vec
     /// clears it; a later [`set_request_options`](BareLoop::set_request_options)

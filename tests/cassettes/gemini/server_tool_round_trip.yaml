@@ -1,0 +1,24 @@
+- when:
+    method: POST
+    path: /v1beta/models/gemini-3.5-flash:streamGenerateContent
+    query_param:
+    - name: alt
+      value: sse
+    header:
+    - name: content-type
+      value: application/json
+    - name: accept
+      value: '*/*'
+    body: '{"contents":[{"parts":[{"text":"Search the web for the latest stable Rust release and cite the source."}],"role":"user"}],"tools":[{"googleSearch":{}}]}'
+  then:
+    status: 200
+    header:
+    - name: content-type
+      value: text/event-stream
+    body: |+
+      data: {"candidates":[{"content":{"role":"model","parts":[{"text":"The latest stable Rust release is 1.90.0, per rust-lang.org."}]},"index":0}],"usageMetadata":{"promptTokenCount":19,"candidatesTokenCount":14,"totalTokenCount":33,"trafficType":"ON_DEMAND"},"modelVersion":"gemini-3.5-flash"}
+
+      data: {"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"index":0,"groundingMetadata":{"webSearchQueries":["latest stable Rust release"],"groundingChunks":[{"web":{"uri":"https://www.rust-lang.org","title":"Rust Programming Language"}}],"searchEntryPoint":{"renderedContent":"<searchEntryPoint>"},"groundingSupports":[{"segment":{"startIndex":0,"endIndex":49,"text":"The latest stable Rust release is 1.90.0, per rust-lang.org."},"groundingChunkIndices":[0],"confidenceScores":[0.98]}]}}],"usageMetadata":{"promptTokenCount":19,"candidatesTokenCount":14,"thoughtsTokenCount":0,"totalTokenCount":33,"promptTokensDetails":[{"modality":"TEXT","tokenCount":19}],"candidatesTokensDetails":[{"modality":"TEXT","tokenCount":14}],"trafficType":"ON_DEMAND"},"modelVersion":"gemini-3.5-flash"}
+
+      data: {"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"index":0,"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":19,"candidatesTokenCount":14,"thoughtsTokenCount":0,"totalTokenCount":33,"promptTokensDetails":[{"modality":"TEXT","tokenCount":19}],"candidatesTokensDetails":[{"modality":"TEXT","tokenCount":14}],"trafficType":"ON_DEMAND"},"modelVersion":"gemini-3.5-flash"}
+

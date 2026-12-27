@@ -1365,6 +1365,8 @@ impl<C: ApiClient> BareLoop<C> {
                 )))
             }
             Parked::Expired => {
+                use crate::engine::core::AskTimeoutPolicy;
+                let policy = self.managers.ask_timeout_policy();
                 let record = GateDecision::new(
                     &tc.tool,
                     GateVerdict::AskExpired,
@@ -1374,10 +1376,32 @@ impl<C: ApiClient> BareLoop<C> {
                 .for_args(&tc.input)
                 .with_reason("ask expired unanswered");
                 self.notify_gate_decision(turn, &tc.id, record);
-                Ok(HookAskResolution::Denied(Self::ask_denied_result(
-                    tc,
-                    &format!("Permission ask expired unanswered for tool '{}'", tc.tool),
-                )))
+                match policy {
+                    AskTimeoutPolicy::Deny => {
+                        Ok(HookAskResolution::Denied(Self::ask_denied_result(
+                            tc,
+                            &format!("Permission ask expired unanswered for tool '{}'", tc.tool),
+                        )))
+                    }
+                    AskTimeoutPolicy::Skip => {
+                        let mut skipped = Self::ask_denied_result(
+                            tc,
+                            &format!(
+                                "Permission ask expired unanswered for tool '{}'; skipped",
+                                tc.tool
+                            ),
+                        );
+                        skipped.is_error = false;
+                        Ok(HookAskResolution::Denied(skipped))
+                    }
+                    AskTimeoutPolicy::Fail => Err(LoopError::UserInputRequired {
+                        message: format!(
+                            "the ask for tool '{}' expired unanswered; the run stops rather than \
+                             guessing the answer",
+                            tc.tool
+                        ),
+                    }),
+                }
             }
             Parked::Cancelled => {
                 let record = GateDecision::new(

@@ -269,9 +269,16 @@ pub trait ApiClient: Send + Sync {
     /// configuration error naming `provider_tools`, rather than dropping
     /// them: a tool the host asked for that never reached the model is
     /// indistinguishable from a model that ignored it. Returns `false` by
-    /// default; no shipped provider client forwards them yet, so the
-    /// three wires that override the `*_with_options` entry points apply
-    /// the same refusal themselves, and the testing mock ties it to its
+    /// default; the `openai`, `anthropic`, and `gemini` clients return
+    /// `true`, each spelling the kinds its wire carries — Anthropic its
+    /// server tools, Gemini `google_search`, the OpenAI chat wire
+    /// `web_search` — and refusing every other kind by name, so `true`
+    /// means a definition is forwarded or refused, never silently trimmed
+    /// of its `kind` or `config`; a `name` is the one field a wire with no
+    /// carrier for it drops, as
+    /// [`name`](crate::tool::provider::ProviderToolDefinition::name)
+    /// says wire by wire. Bedrock keeps the honest `false`, and the mock
+    /// ties it to its
     /// [`with_provider_tool_support`](crate::testing::MockApiClient::with_provider_tool_support)
     /// flag.
     ///
@@ -627,8 +634,9 @@ pub(crate) fn unsupported_options_error(
 /// request, which is why it stands apart from
 /// [`unsupported_options_error`]: `supports` is the client's own answer
 /// from [`ApiClient::supports_provider_tools`]. Used by the trait's
-/// default `*_with_options` implementations and by the shipped wires'
-/// own overrides, none of which forwards a provider tool yet.
+/// default `*_with_options` implementations, which every wire that
+/// forwards no provider tool keeps — Bedrock among them; the three wires
+/// that forward them spell the kinds they carry and refuse the rest.
 pub(crate) fn unsupported_provider_tools_error(
     options: &crate::structured::RequestOptions,
     supports: bool,

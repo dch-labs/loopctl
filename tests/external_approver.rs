@@ -974,4 +974,102 @@ mod engine {
         assert_eq!(decision.verdict, GateVerdict::AskAllowed);
         assert_eq!(decision.rule_source, GateRuleSource::AskResolver);
     }
+
+    #[tokio::test]
+    async fn ask_timeout_policy_skip_continues_the_turn_without_an_error() {
+        let collector = Arc::new(GateCollector::new());
+        let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let registry = deploy_registry(Arc::clone(&executions));
+        let managers = LoopManagers::new()
+            .with_observer(collector.clone() as Arc<dyn LoopObserver>)
+            .with_hook_executor(asking_executor())
+            .with_ask_resolver(Arc::new(NeverResolves))
+            .with_ask_timeout(Duration::from_millis(50))
+            .with_ask_timeout_policy(loopctl::engine::core::AskTimeoutPolicy::Skip)
+            .with_clock(Arc::new(
+                loopctl::determinism::FixedClock::new(fixed_wall()),
+            ));
+        let client = MockApiClient::new("gated").with_responses(deploy_then_done("/prod", None));
+        let mut agent = BareLoop::new_with_managers(
+            Arc::new(client),
+            registry,
+            SessionConfig::default(),
+            managers,
+        );
+        let run = agent
+            .run("deploy", &RunConfig::default())
+            .await
+            .expect("a skipped expiry lets the turn continue");
+        assert_eq!(
+            run.output.as_deref(),
+            Some("done"),
+            "the model carried on after the skip"
+        );
+        assert_eq!(
+            executions.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the expired call never executed"
+        );
+        let recorded = collector.recorded();
+        assert_eq!(recorded.len(), 1, "the expiry is still audited");
+        assert_eq!(
+            recorded[0].2.verdict,
+            GateVerdict::AskExpired,
+            "under the same verdict the refusal has always carried"
+        );
+        assert!(
+            collector
+                .order()
+                .last()
+                .is_some_and(|(_, _, is_error)| !is_error),
+            "and the model sees a skipped result, not a failed one"
+        );
+    }
+
+    #[tokio::test]
+    async fn ask_timeout_policy_fail_stops_the_run_naming_the_tool() {
+        let collector = Arc::new(GateCollector::new());
+        let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let registry = deploy_registry(Arc::clone(&executions));
+        let managers = LoopManagers::new()
+            .with_observer(collector.clone() as Arc<dyn LoopObserver>)
+            .with_hook_executor(asking_executor())
+            .with_ask_resolver(Arc::new(NeverResolves))
+            .with_ask_timeout(Duration::from_millis(50))
+            .with_ask_timeout_policy(loopctl::engine::core::AskTimeoutPolicy::Fail)
+            .with_clock(Arc::new(
+                loopctl::determinism::FixedClock::new(fixed_wall()),
+            ));
+        let client = MockApiClient::new("gated").with_responses(deploy_then_done("/prod", None));
+        let mut agent = BareLoop::new_with_managers(
+            Arc::new(client),
+            registry,
+            SessionConfig::default(),
+            managers,
+        );
+        let error = agent
+            .run("deploy", &RunConfig::default())
+            .await
+            .expect_err("a failed expiry stops the run");
+        assert!(
+            matches!(
+                &error,
+                loopctl::error::LoopError::UserInputRequired { message }
+                    if message.contains("deploy")
+            ),
+            "the typed signal names the tool the unanswered ask was about: {error:?}"
+        );
+        assert_eq!(
+            executions.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the expired call never executed"
+        );
+        let recorded = collector.recorded();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "the refusal is audited before the run ends"
+        );
+        assert_eq!(recorded[0].2.verdict, GateVerdict::AskExpired);
+    }
 }

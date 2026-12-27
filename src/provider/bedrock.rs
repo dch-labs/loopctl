@@ -1441,7 +1441,9 @@ fn converse_body(request: &StreamRequest, max_tokens: u32) -> serde_json::Value 
 /// stream emitter reads is flat — `text`/`signature`/`redactedContent`
 /// — but that flatness belongs to `ReasoningContentBlockDelta`, not to
 /// the block; the two must not be confused.) Image parts are not
-/// supported on this path, matching the sibling providers.
+/// supported on this path, matching the sibling providers, and a provider
+/// event is dropped: this wire forwards no provider tool, so it carries
+/// none of their blocks back either.
 fn converse_message(message: &crate::message::Message) -> serde_json::Value {
     let role = if message.role == crate::message::Role::Assistant {
         "assistant"
@@ -1503,7 +1505,8 @@ fn converse_message(message: &crate::message::Message) -> serde_json::Value {
                     super::record_reasoning_skip();
                 }
             }
-            crate::message::MessagePart::Image { .. }
+            crate::message::MessagePart::ProviderEvent { .. }
+            | crate::message::MessagePart::Image { .. }
             | crate::message::MessagePart::Document { .. } => {}
         }
     }

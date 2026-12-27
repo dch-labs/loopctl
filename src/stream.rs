@@ -1164,6 +1164,16 @@ enum OpenPartKind {
     ///
     /// [`Thinking`]: crate::stream::DeltaPart::Thinking
     Thinking,
+
+    /// A server-side tool's block, carried whole by the
+    /// [`PartStart`](StreamEvent::PartStart) that opens it.
+    ///
+    /// Nothing accumulates: the slot holds the
+    /// [`MessagePart::ProviderEvent`] as it arrived and flushes it
+    /// unchanged on close, so a block a provider reports in one piece —
+    /// Anthropic's `server_tool_use`, a Gemini grounding object — reaches
+    /// the history exactly as the non-streaming path would read it.
+    Event,
 }
 
 /// A single in-progress part being accumulated between open and close.
@@ -1257,6 +1267,13 @@ struct OpenPart {
     /// [`MessagePart::ToolCall`] input when the slot closes. Empty for
     /// text slots.
     tool_input: String,
+
+    /// The whole part an [`Event`](OpenPartKind::Event) slot carries.
+    ///
+    /// Set at open time from the
+    /// [`PartStart::part`](crate::stream::PartStart::part) and moved out
+    /// on close; `None` on every other lane.
+    whole: Option<MessagePart>,
 }
 
 /// Count a thinking lane that closed with nothing to keep.
@@ -1372,6 +1389,7 @@ impl StreamAccumulator {
             StreamEvent::PartStart(part_start) => {
                 let kind = match &part_start.part {
                     Some(MessagePart::ToolCall { .. }) => OpenPartKind::Tool,
+                    Some(MessagePart::ProviderEvent { .. }) => OpenPartKind::Event,
                     Some(_) => OpenPartKind::Text,
                     None => OpenPartKind::Thinking,
                 };
@@ -1380,6 +1398,9 @@ impl StreamAccumulator {
                     kind,
                     ..Default::default()
                 };
+                if let Some(MessagePart::ProviderEvent { .. }) = &part_start.part {
+                    slot.whole.clone_from(&part_start.part);
+                }
                 if let Some(MessagePart::ToolCall {
                     id,
                     name,
@@ -1445,6 +1466,7 @@ impl StreamAccumulator {
                 };
                 let slot = self.open.remove(pos);
                 let flushed = match slot.kind {
+                    OpenPartKind::Event => slot.whole,
                     OpenPartKind::Text if !slot.text.is_empty() => {
                         Some(MessagePart::text(slot.text))
                     }

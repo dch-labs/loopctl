@@ -694,6 +694,25 @@ pub enum LoopError {
         /// response.
         retry_after: Option<std::time::Duration>,
     },
+
+    /// A memory backend refused an operation because another writer
+    /// holds its lock, and the wait for it ran out.
+    ///
+    /// Contention, not damage: the store is intact and the same
+    /// operation succeeds once the other writer lets go. A host that
+    /// retries with backoff matches this variant where it would parse
+    /// [`Memory`](Self::Memory)'s text otherwise; the engine itself
+    /// treats it like any memory failure, since whether a retry is in
+    /// order depends on what the host was doing.
+    #[error("memory backend busy: {backend}")]
+    MemoryBusy {
+        /// The backend that was contended, by its crate's name for it.
+        ///
+        /// `"loopctl-sqlite"` today — the one backend that can refuse
+        /// for contention; the field says which store a retry should
+        /// address when more than one is in play.
+        backend: String,
+    },
 }
 
 impl LoopError {

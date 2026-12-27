@@ -924,8 +924,8 @@ impl MockApiClient {
     /// ride the options, the scripted response is served unchanged, and
     /// each call's count is recorded for
     /// [`provider_tools_per_call`](MockApiClient::provider_tools_per_call).
-    /// Off by default, which is the honest answer every shipped client
-    /// gives: none forwards them yet.
+    /// Off by default, which is the answer Bedrock — the one shipped
+    /// client that forwards no provider tool — gives.
     ///
     /// # Example
     ///

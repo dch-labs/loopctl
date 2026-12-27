@@ -1,0 +1,54 @@
+{
+  "max_tokens": 8192,
+  "messages": [
+    {
+      "content": "What is Rust?",
+      "role": "user"
+    },
+    {
+      "content": [
+        {
+          "id": "srvtoolu_gold_1",
+          "input": {
+            "query": "Rust programming language"
+          },
+          "name": "web_search",
+          "type": "server_tool_use"
+        },
+        {
+          "content": [
+            {
+              "title": "Rust Programming Language",
+              "type": "web_search_result",
+              "url": "https://rust-lang.org"
+            }
+          ],
+          "tool_use_id": "srvtoolu_gold_1",
+          "type": "web_search_tool_result"
+        },
+        {
+          "text": "Rust is a systems programming language.",
+          "type": "text"
+        }
+      ],
+      "role": "assistant"
+    },
+    {
+      "content": "And who maintains it?",
+      "role": "user"
+    }
+  ],
+  "model": "claude-sonnet-4-5",
+  "stream": true,
+  "system": "",
+  "tools": [
+    {
+      "max_uses": 3,
+      "name": "web_search",
+      "type": "web_search_20250305"
+    },
+    {
+      "type": "code_execution_20250522"
+    }
+  ]
+}

@@ -333,6 +333,28 @@ pub enum CassetteError {
         /// would be.
         refused: usize,
     },
+    /// The file at the path is larger than a cassette is read for.
+    ///
+    /// Both readers of a destination — this constructor, and a `to_file`
+    /// recording's retirement of what sits at its path — read at most
+    /// [`CassetteFile::READ_LIMIT`] bytes, so a host-sized file is never
+    /// pulled into memory whole and parsed before it fails. A cassette past
+    /// the bound exists only for a recording few hosts make; one that
+    /// large is left where it is, and the operator decides.
+    TooLarge {
+        /// The file's size in bytes, as the filesystem reported it.
+        ///
+        /// Measured by `metadata` before any byte was read, so an operator
+        /// comparing it with `limit` knows how far past the bound the file
+        /// is without opening it.
+        size: u64,
+        /// The most a reader reads, in bytes.
+        ///
+        /// The bound the reader was given —
+        /// [`CassetteFile::READ_LIMIT`](CassetteFile::READ_LIMIT) for both
+        /// shipped readers — so the message names the rule it enforced.
+        limit: u64,
+    },
     /// Record mode was asked for with no transport to forward through.
     ///
     /// A recording needs a carrier to the real provider, and running the
@@ -365,21 +387,60 @@ impl From<serde_yaml_ng::Error> for CassetteError {
     }
 }
 
+/// Read at most `limit` bytes of the file at `path` as text, refusing a
+/// larger file by name before any of it is read.
+///
+/// The one reader both destinations share: `CassetteFile::read` for a host
+/// opening a cassette, and a recording's retirement of what sits at its
+/// path. The size is taken from the file's metadata, so an oversized file
+/// costs a stat and nothing else, and the read itself is capped at `limit`
+/// as well, so a file that grew between the two checks is cut off rather
+/// than read whole.
+///
+/// # Errors
+///
+/// [`CassetteError::Io`] when the file cannot be opened, measured, or read;
+/// [`CassetteError::TooLarge`] when its size exceeds `limit`.
+pub(crate) fn read_within(path: &Path, limit: u64) -> Result<String, CassetteError> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    if size > limit {
+        return Err(CassetteError::TooLarge { size, limit });
+    }
+    let mut text = String::new();
+    file.take(limit).read_to_string(&mut text)?;
+    Ok(text)
+}
+
 impl CassetteFile {
     /// Read the cassette at `path`.
     ///
+    /// The most bytes of a file either reader reads as a cassette.
+    ///
+    /// Generous beside any cassette a session writes, so the bound is met
+    /// only by a file that is not one or a recording few hosts make. A
+    /// reader that finds a larger file refuses it as
+    /// [`TooLarge`](CassetteError::TooLarge) rather than reading it into
+    /// memory whole, and reads a file at or under it whole and parses it.
+    pub const READ_LIMIT: u64 = 64 * 1024 * 1024;
+
     /// A bare sequence takes its provider from the file's directory; a
     /// mapping names its own. The version is checked after the shape.
+    /// The file is read only up to [`READ_LIMIT`](Self::READ_LIMIT) bytes:
+    /// a larger one is refused by name, never pulled into memory whole.
     ///
     /// # Errors
     ///
     /// [`CassetteError::Io`] when the file cannot be read;
-    /// [`CassetteError::Parse`] when the text is neither framing or names a
-    /// field the format does not define; [`CassetteError::Version`] when the
-    /// file names a version other than [`FORMAT_VERSION`].
+    /// [`CassetteError::TooLarge`] when it exceeds
+    /// [`READ_LIMIT`](Self::READ_LIMIT); [`CassetteError::Parse`] when the
+    /// text is neither framing or names a field the format does not define;
+    /// [`CassetteError::Version`] when the file names a version other than
+    /// [`FORMAT_VERSION`].
     pub fn read(path: impl AsRef<Path>) -> Result<Self, CassetteError> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path)?;
+        let text = read_within(path, Self::READ_LIMIT)?;
         Self::parse(&text, &directory_provider(path))
     }
 

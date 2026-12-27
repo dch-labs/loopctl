@@ -156,6 +156,10 @@ impl fmt::Display for CassetteError {
                 f,
                 "cassette record mode needs an inner transport to forward through; nothing was recorded"
             ),
+            Self::TooLarge { size, limit } => write!(
+                f,
+                "cassette is {size} bytes, more than the {limit} a reader reads; it was not opened"
+            ),
         }
     }
 }
@@ -169,7 +173,8 @@ impl std::error::Error for CassetteError {
             | Self::Version { .. }
             | Self::BinaryBody
             | Self::IncompleteCapture { .. }
-            | Self::RecordingWithoutTransport => None,
+            | Self::RecordingWithoutTransport
+            | Self::TooLarge { .. } => None,
         }
     }
 }

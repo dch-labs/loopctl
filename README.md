@@ -146,6 +146,7 @@ use loopctl::structured::RequestOptions;
 use loopctl::tool::provider::ProviderToolDefinition;
 
 let search = ProviderToolDefinition::new("web_search_20250305")
+    .with_name("web_search")
     .with_config(serde_json::json!({ "max_uses": 3 }));
 let options = RequestOptions::default().with_provider_tools(vec![search]);
 ```
@@ -156,9 +157,20 @@ once for every turn. **The honesty rule:** whether they reach the wire is the cl
 to say — `ApiClient::supports_provider_tools()` — and a client that cannot forward them
 refuses the turn with a configuration error naming `provider_tools` rather than dropping
 them, because a tool the host asked for that never reached the model is indistinguishable
-from a model that ignored it. No shipped client forwards them yet; the three wires that
-honour the other request options apply the same refusal, and the testing mock opts in with
-`MockApiClient::with_provider_tool_support`.
+from a model that ignored it. The OpenAI, Anthropic and Gemini clients forward them, each
+spelling the kinds its wire carries — Anthropic any server tool (`web_search_20250305`,
+`code_execution_20250522`: a `name` where the API wants one, an object `config` flattened
+into the tool entry), Gemini `google_search`, the OpenAI chat wire `web_search` — and
+refusing every other kind by name before the request leaves; Bedrock refuses the request.
+The testing mock opts in with `MockApiClient::with_provider_tool_support`.
+
+What the provider's tool did comes back in the turn as `MessagePart::ProviderEvent { provider,
+kind, data }` parts — Anthropic's `server_tool_use` and `web_search_tool_result` blocks,
+Gemini's `groundingMetadata`, OpenAI's `url_citation` annotations — each carried verbatim
+and never dispatched: the loop completes the turn on its text with nothing to run. Anthropic
+replays its own events on the next turn, as its API requires of server-tool blocks; the
+other wires, and every wire for another provider's event, drop them at request-build time,
+so the part stays in the history for the host to read with `MessagePart::as_provider_event`.
 
 ### Run an Agent Loop
 
@@ -225,7 +237,7 @@ The `cassette` feature turns any provider client's transport into a cassette: a 
 
 Recording wraps the carrier the client already uses and writes the cassette when the transport is dropped — a relative path is resolved against the working directory when the transport is built; a write the drop cannot complete — a refusal, a failure, or a capture that refused an exchange — is announced on stderr and removes whatever cassette was at the path when it can, it is a regular file, and it reads as a cassette — never one the host published to that same path through the handle, while a backup it published elsewhere shields nothing, and never a file that is no cassette — saying which — best effort, since a removal that fails while stderr also refuses the notice leaves it in place unsaid, so a host that must be certain writes through `Recorder::write` and checks the result; a stale one is then never silently replayed as the new run's; a host that must know publication succeeded builds with `new` and writes itself. The recorder keeps every completed exchange in memory until the transport is dropped — the tee copies each response chunk as the caller polls it — so a long session or a large response costs host memory before publication: `RecordingTransport::with_max_response_bytes` bounds one response (a capture that passes it is refused whole, the live response untouched), `Cassette::from_env_with` passes the same cap to the recorder the environment switch builds, and nothing bounds a session as a whole, so record long ones in shorter pieces.
 
-The scrub keeps credentials out of a file where it can: a request header that carries one is dropped by its name or by the host's own `Header::sensitive` mark, sensitive query values (`key`, `api_key`, `apikey`, `token`, `access_token`, `sig`, matched after one round of percent-decoding, with tabs and newlines ignored as a URL parser ignores them) are replaced by the replay dummy, a marked response header is dropped the same way, and `scan_for_secrets` refuses a file carrying the credential shapes it knows. A secret it does not recognize is kept — a token of an unknown shape, a secret inside a request or response body, or a value under a name escaped more than once — so review a cassette's bodies and query values before sharing one. A miss message names the request's method, path, and query names and elides every query value, so nothing under a query name reaches a host's log.
+The scrub keeps credentials out of a file where it can: a request header that carries one is dropped by its name or by the host's own `Header::sensitive` mark, sensitive query values (`key`, `api_key`, `apikey`, `token`, `access_token`, `sig`, matched after one round of percent-decoding, with tabs and newlines ignored as a URL parser ignores them) are replaced by the replay dummy, a marked response header is dropped the same way, and `scan_for_secrets` refuses a file carrying the credential shapes it knows. A secret it does not recognize is kept — a token of an unknown shape, a secret inside a request or response body, a value under a name escaped more than once, or a credential in a **path segment** (`/v1/files/<token>`), which is recorded verbatim as the route and spelled in full in every miss message, since the route is what a replay matches on — so review a cassette's bodies, query values, and paths before sharing one, and keep credentials out of paths at the provider's end. A miss message names the request's method, path, and query names and elides every query value, so nothing under a query name reaches a host's log — but the path reaches it whole.
 
 A capture that speaks to several hosts on one path records each exchange's origin beside its path and replays each host its own response; a route with one host replays wherever the cassette is replayed — portable by design, so replay on its own never catches a client pointed at the wrong base URL; a host that relied on that asserts the destination itself, or turns on `require_origin_match` on the replay transport or in `CassetteOptions`, which holds every recorded origin to the request's host — and a cassette written before origins were recorded — or a fixture that leaves them out — matches on path alone, so split a multi-host capture by destination when writing one by hand. One recording session owns a path at a time: a session that still holds a send or a body publishes when the last of them is gone, so settle it before another session records to the same file, or give each session its own path.
 

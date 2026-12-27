@@ -531,6 +531,9 @@ fn render_message_with(msg: &Message, thinking_chars: usize, omit_requery: bool)
             }
             MessagePart::Image { .. } => line.push_str(" [image]"),
             MessagePart::Document { .. } => line.push_str(" [document]"),
+            MessagePart::ProviderEvent { kind, .. } => {
+                let _ignored = write!(line, " [provider tool: {kind}]");
+            }
             MessagePart::Text { .. } => {}
         }
     }

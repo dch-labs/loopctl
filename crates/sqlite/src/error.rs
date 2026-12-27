@@ -14,11 +14,11 @@ pub enum SqliteMemoryError {
     /// A SQLite operation failed.
     ///
     /// Wraps the `rusqlite` error verbatim — schema bootstrap, statement
-    /// execution, or a row conversion failure. Retriable conditions
-    /// (`SQLITE_BUSY` after the configured busy timeout) surface here
-    /// too, since the store holds no background retry state.
+    /// execution, or a row conversion failure. A lock the operation's
+    /// busy budget could not win is [`Busy`](Self::Busy) instead, so a
+    /// host can tell contention from everything here.
     #[error("sqlite error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(rusqlite::Error),
 
     /// Serializing or deserializing an entry failed.
     ///
@@ -47,10 +47,41 @@ pub enum SqliteMemoryError {
     /// since the caller that would have read it is gone.
     #[error("the database worker task failed: {0}")]
     Worker(String),
+
+    /// Another writer holds the database's lock, and the wait ran out.
+    ///
+    /// `SQLITE_BUSY` and `SQLITE_LOCKED` after the operation's busy
+    /// budget — five seconds for a write, a tenth of that for a
+    /// retrieval's stamps. Contention rather than damage: the store is
+    /// intact, and the same operation succeeds once the other writer
+    /// lets go, so a host retries this with backoff where it would not
+    /// retry a [`Sqlite`](Self::Sqlite) failure. The store holds no
+    /// retry of its own, so the decision stays the host's.
+    #[error("the database is locked by another writer: {0}")]
+    Busy(String),
+}
+
+impl From<rusqlite::Error> for SqliteMemoryError {
+    fn from(error: rusqlite::Error) -> Self {
+        let contention = matches!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        );
+        if contention {
+            Self::Busy(error.to_string())
+        } else {
+            Self::Sqlite(error)
+        }
+    }
 }
 
 impl From<SqliteMemoryError> for LoopError {
     fn from(error: SqliteMemoryError) -> Self {
-        LoopError::Memory(format!("sqlite memory store: {error}"))
+        match error {
+            SqliteMemoryError::Busy(_) => LoopError::MemoryBusy {
+                backend: "loopctl-sqlite".to_string(),
+            },
+            other => LoopError::Memory(format!("sqlite memory store: {other}")),
+        }
     }
 }

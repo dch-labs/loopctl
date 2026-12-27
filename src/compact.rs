@@ -305,7 +305,8 @@ impl TokenCounter for HeuristicTokenCounter {
 /// Text and thinking parts count their `char`s, image parts a flat 256
 /// (the vision-token ballpark), document parts their decoded byte count
 /// as a floor, tool calls their name plus the JSON-rendered input, tool
-/// results their text or multipart content.
+/// results their text or multipart content, provider events their kind and
+/// JSON-rendered block — the bytes a wire that replays them sends.
 /// Both [`HeuristicTokenCounter`] and [`RatioTokenCounter`] share this
 /// rendering so the counters cannot drift in *what* they count — only
 /// in how they divide it.
@@ -333,6 +334,8 @@ fn rendered_message_chars(message: &Message) -> u64 {
                     })
                     .sum(),
             },
+            MessagePart::ProviderEvent { kind, data, .. } => (kind.chars().count() as u64)
+                .saturating_add(data.to_string().chars().count() as u64),
         })
         .sum()
 }

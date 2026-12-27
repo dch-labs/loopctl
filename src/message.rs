@@ -379,6 +379,9 @@ impl fmt::Display for Message {
                         media_type.as_mime()
                     ));
                 }
+                MessagePart::ProviderEvent { provider, kind, .. } => {
+                    chunks.push(format!("[Provider event: {provider} {kind}]"));
+                }
             }
         }
         write!(f, "{}", chunks.join("\n"))
@@ -687,6 +690,48 @@ pub enum MessagePart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retention: Option<crate::tool::Retention>,
     },
+
+    /// A server-side tool's use, result or citation, as the provider that
+    /// ran it reported the block.
+    ///
+    /// Nothing in the loop dispatches a provider event: the provider's own
+    /// search or code execution ran inside the request, and the block rides
+    /// the history so the turn can be replayed and the host can read what
+    /// the tool did. `provider` is the wire the block came from by this
+    /// crate's name for the client (`"anthropic"`, `"gemini"`, `"openai"`),
+    /// `kind` the provider's own spelling of the block, and `data` the
+    /// block verbatim. Anthropic replays its own events in the next assistant
+    /// turn, as its API requires of server-tool blocks; every other wire,
+    /// and every wire for another provider's event, drops them when the
+    /// request is built — the event stays in the history for the host.
+    /// Read back through [`as_provider_event`](Self::as_provider_event).
+    ///
+    /// Serialized as
+    /// `{"type":"provider_event","provider":"…","kind":"…","data":{…}}`.
+    #[serde(rename = "provider_event")]
+    ProviderEvent {
+        /// The wire the event came from, by this crate's name for the client.
+        ///
+        /// Compared literally when a request is built, to decide whether
+        /// the wire replays the event or drops it; a host-built part names
+        /// the wire it wants the event replayed on, or any other name to
+        /// keep it for itself.
+        provider: String,
+
+        /// The provider's own spelling of the block.
+        ///
+        /// The block's own `type` where it has one — `server_tool_use`,
+        /// `web_search_tool_result` — and the field's name where the
+        /// provider reports no block type — `grounding_metadata`,
+        /// `url_citation`. Never translated from one vocabulary to another.
+        kind: String,
+
+        /// The block as the provider wrote it.
+        ///
+        /// Replayed byte-exact where a wire replays it and otherwise the
+        /// host's to read: the crate inspects nothing inside it.
+        data: Value,
+    },
 }
 
 impl MessagePart {
@@ -964,6 +1009,78 @@ impl MessagePart {
             return None;
         };
         base64_decoded_len(&source.data)
+    }
+
+    /// Create a provider event part: a server-side tool's block, as the
+    /// provider that ran it reported it.
+    ///
+    /// Constructor for the [`ProviderEvent`](MessagePart::ProviderEvent)
+    /// variant. `provider` is the wire the block came from by this crate's
+    /// name for the client, `kind` the provider's spelling of the block, and
+    /// `data` the block verbatim; the variant's docs say what each wire does
+    /// with the part on the next request.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use loopctl::message::MessagePart;
+    ///
+    /// let citation = MessagePart::provider_event(
+    ///     "openai",
+    ///     "url_citation",
+    ///     serde_json::json!({ "url": "https://example.com", "title": "x" }),
+    /// );
+    /// assert_eq!(
+    ///     citation
+    ///         .as_provider_event()
+    ///         .map(|(provider, kind, _)| (provider, kind)),
+    ///     Some(("openai", "url_citation"))
+    /// );
+    /// ```
+    #[must_use]
+    pub fn provider_event(
+        provider: impl Into<String>,
+        kind: impl Into<String>,
+        data: Value,
+    ) -> Self {
+        Self::ProviderEvent {
+            provider: provider.into(),
+            kind: kind.into(),
+            data,
+        }
+    }
+
+    /// The provider, kind and block of a
+    /// [`ProviderEvent`](MessagePart::ProviderEvent) part, or `None`.
+    ///
+    /// The one reader for the variant's three fields, so a host reads a
+    /// server tool's block without naming the enum's shape; `data` is the
+    /// block exactly as the provider wrote it.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use loopctl::message::MessagePart;
+    ///
+    /// let part = MessagePart::provider_event(
+    ///     "gemini",
+    ///     "grounding_metadata",
+    ///     serde_json::json!({}),
+    /// );
+    /// let (_, kind, _) = part.as_provider_event().expect("a provider event");
+    /// assert_eq!(kind, "grounding_metadata");
+    /// assert!(MessagePart::text("plain").as_provider_event().is_none());
+    /// ```
+    #[must_use]
+    pub fn as_provider_event(&self) -> Option<(&str, &str, &Value)> {
+        match self {
+            Self::ProviderEvent {
+                provider,
+                kind,
+                data,
+            } => Some((provider, kind, data)),
+            _ => None,
+        }
     }
 
     /// Returns `true` if this is a [`Text`](MessagePart::Text) block.
@@ -1676,6 +1793,50 @@ mod tests {
             "a source with a field beyond `data` is refused at the edge"
         );
         assert_eq!(DocumentMediaType::Pdf.as_mime(), "application/pdf");
+    }
+
+    #[test]
+    fn test_provider_event_part_serde_round_trips() {
+        let json = r#"{"type":"provider_event","provider":"anthropic","kind":"server_tool_use","data":{"id":"srvtoolu_1","name":"web_search"}}"#;
+        let part: MessagePart = serde_json::from_str(json).expect("a provider event deserializes");
+        match &part {
+            MessagePart::ProviderEvent {
+                provider,
+                kind,
+                data,
+            } => {
+                assert_eq!(provider, "anthropic");
+                assert_eq!(kind, "server_tool_use");
+                assert_eq!(data["id"], "srvtoolu_1");
+            }
+            other => panic!("expected a provider event, got {other:?}"),
+        }
+        assert_eq!(
+            serde_json::to_string(&part).expect("serializes"),
+            json,
+            "the wire shape is the type tag and the three fields, in order"
+        );
+        assert_eq!(
+            serde_json::to_string(&MessagePart::provider_event(
+                "anthropic",
+                "server_tool_use",
+                serde_json::json!({ "id": "srvtoolu_1", "name": "web_search" }),
+            ))
+            .expect("serializes"),
+            json,
+            "the constructor serializes to the same shape"
+        );
+        assert!(
+            serde_json::from_str::<MessagePart>(r#"{"type":"provider_event_unknown"}"#).is_err(),
+            "a type outside the vocabulary is refused, never read as another part"
+        );
+        assert!(
+            serde_json::from_str::<MessagePart>(
+                r#"{"type":"provider_event","provider":"anthropic","kind":"x"}"#
+            )
+            .is_err(),
+            "the block is required: the part is the provider's words, and none are droppable"
+        );
     }
 
     #[test]

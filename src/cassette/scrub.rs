@@ -648,6 +648,68 @@ pub fn scrub(interactions: &mut [Interaction]) {
     apply_id_renames(interactions, &renames);
 }
 
+/// Whether a scheme at `at` stands at the start of its own word.
+///
+/// True at the start of the text, after any byte that is not a word
+/// character, and after a two-byte escape — `\n`, `\t`, `\r` — whose
+/// letter is a word character to a naive check but is how a quoted JSON
+/// or YAML string writes the whitespace that ended the previous word.
+/// `unbearable` fails here; `\nbearer` passes.
+fn scheme_delimited_before(lowercase: &str, at: usize) -> bool {
+    let bytes = lowercase.as_bytes();
+    let Some(before) = at.checked_sub(1) else {
+        return true;
+    };
+    let Some(&b) = bytes.get(before) else {
+        return true;
+    };
+    if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+        return matches!(
+            (before.checked_sub(1).and_then(|at| bytes.get(at)), b),
+            (Some(b'\\'), b'n' | b't' | b'r')
+        );
+    }
+    true
+}
+
+/// Where the credential after an authentication scheme starts, if one does.
+///
+/// A scheme names a credential only when whitespace separates them: real
+/// whitespace, or the two bytes a JSON or YAML string writes for it —
+/// `\n`, `\t`, `\r` — since response text lives inside a quoted string
+/// where a literal newline cannot appear and the escape is how the
+/// separator reaches the file. Answers the offset of the first byte after
+/// that whitespace, or `None` when the scheme is followed by anything
+/// else — the end of the text, a quote, another word.
+fn scheme_whitespace_then(lowercase: &str, at: usize) -> Option<usize> {
+    let bytes = lowercase.as_bytes();
+    if bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+        return Some(at.saturating_add(1));
+    }
+    let escaped = matches!(
+        bytes.get(at),
+        Some(b'\\') if matches!(bytes.get(at.saturating_add(1)), Some(b'n' | b't' | b'r'))
+    );
+    escaped.then(|| at.saturating_add(2))
+}
+
+/// Whether a base64-shaped credential of at least twelve characters
+/// follows `at` — the syntax a `Basic` scheme actually carries.
+///
+/// The scheme word alone is prose ("a basic example") in a way `Bearer`
+/// never is, so the word is not enough: a real `Basic` header value is
+/// the base64 of `user:password`, a run of the base64 alphabet — the
+/// shortest real ones decode to a one-letter user and password, twelve
+/// characters on the wire. A run shorter than that, or one that is not
+/// base64 at all, is the word in a sentence, and not a finding.
+fn basic_credential_at(lowercase: &str, at: usize) -> bool {
+    let run: usize = lowercase[at..]
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/' || *b == b'=')
+        .count();
+    run >= 12
+}
+
 /// Scan cassette text for anything that must never be committed.
 ///
 /// Returns one violation message per finding — forbidden header names,
@@ -658,10 +720,14 @@ pub fn scrub(interactions: &mut [Interaction]) {
 /// payload coincidence, not a credential. A key shape at the start of its
 /// token is a finding at any length, because a real credential always
 /// arrives delimited (a JSON value, a header, a query parameter), never as
-/// the tail of a longer word. A `bearer` or `basic` scheme counts with any
-/// whitespace after it — a header value may legally carry a tab, and YAML
-/// serializes one as `\t`, so a needle that assumed a space missed both
-/// forms. The committed-corpus meta-test fails on any non-empty result.
+/// the tail of a longer word. A `bearer` or `basic` scheme counts with real
+/// whitespace after it or with the `\n`/`\t`/`\r` a quoted JSON or YAML
+/// string writes in its place — a header value may legally carry a tab,
+/// and a JSON body carries every newline escaped, so a needle that
+/// assumed a literal space missed both. `basic` additionally requires the
+/// base64 credential the scheme carries, since the word is ordinary
+/// English ("a basic example") where `bearer` is not. The
+/// committed-corpus meta-test fails on any non-empty result.
 /// A finding names the shape, the token's prefix, and the token's length —
 /// never the token itself. The message ends up in a write's error and in a
 /// host's log, which must not carry the very thing the cassette was refused
@@ -684,15 +750,17 @@ pub fn scan_for_secrets(text: &str) -> Vec<String> {
         let mut from = 0;
         while let Some(found) = lowercase.get(from..).and_then(|rest| rest.find(scheme)) {
             let after = from.saturating_add(found).saturating_add(scheme.len());
-            let delimited = lowercase
-                .as_bytes()
-                .get(after.wrapping_sub(scheme.len()).wrapping_sub(1))
-                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'-' && *b != b'_');
-            let followed = lowercase
-                .as_bytes()
-                .get(after)
-                .is_some_and(u8::is_ascii_whitespace);
-            if delimited && followed {
+            let delimited = scheme_delimited_before(&lowercase, after.saturating_sub(scheme.len()));
+            let Some(token_start) = scheme_whitespace_then(&lowercase, after) else {
+                from = after;
+                continue;
+            };
+            let credential = if scheme == "basic" {
+                basic_credential_at(&lowercase, token_start)
+            } else {
+                true
+            };
+            if delimited && credential {
                 violations.push(format!("{what} present"));
                 break;
             }

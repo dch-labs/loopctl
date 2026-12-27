@@ -596,6 +596,51 @@ impl AnthropicClient {
     }
 }
 
+/// Parse a server tool's streamed `input` fragments into the JSON object
+/// the non-streaming shape carries in the block.
+///
+/// The accumulator's own rule for a client tool's arguments: no fragments
+/// is the empty object, anything else is parsed whole. A fragment stream
+/// that does not parse answers `None`, and the block keeps the `input` its
+/// start carried — an unparseable input is never invented, only the one
+/// the provider actually sent is filled in.
+fn parse_json_fragments(fragments: &str) -> Option<Value> {
+    if fragments.is_empty() {
+        return Some(serde_json::json!({}));
+    }
+    serde_json::from_str(fragments).ok()
+}
+
+/// A server-tool block between its `content_block_start` and its stop.
+///
+/// Held by the emitter rather than forwarded at once, since its `input`
+/// streams in fragments after the start the way a client tool's arguments
+/// do; the stop (or `message_stop`) assembles it and forwards the block.
+#[derive(Debug, Clone)]
+struct OpenServerTool {
+    /// The block's index on the wire, for the event's own part slot.
+    ///
+    /// Emitted on the event's `PartStart` and `PartStop` so the accumulator
+    /// files the part where the stream placed it.
+    index: usize,
+    /// The block's `type`, which names the tool — `server_tool_use`.
+    ///
+    /// Carried as the provider event's `kind`, exactly as the wire spelled
+    /// it.
+    kind: String,
+    /// The block as sent, whose `input` is filled in from the fragments
+    /// once they parse.
+    ///
+    /// Forwarded verbatim otherwise: every other field is the provider's
+    /// own, and nothing here reshapes it.
+    block: Value,
+    /// The `input_json_delta` fragments so far, unparsed.
+    ///
+    /// Concatenated in arrival order and parsed whole at the stop, which is
+    /// the accumulator's rule for a client tool's arguments.
+    input_json: String,
+}
+
 /// Whether a content block type names a server-side tool's block.
 ///
 /// `server_tool_use`, which every server tool's invocation carries, and the
@@ -2242,7 +2287,7 @@ fn build_request_body(
     );
     let msgs: Vec<Value> = non_system
         .iter()
-        .map(|m| convert_message(m, replay_reasoning, effort))
+        .map(|m| convert_message(m, replay_reasoning, effort, ProviderEvents::Replay))
         .collect();
     let effective_system = effective_system.unwrap_or_default();
     let (tools_val, tool_choice) = if let Some(rf) = response_format {
@@ -2469,14 +2514,16 @@ fn native_thinking_block(text: &str, signature: Option<&str>, redacted: Option<&
 ///   message as a base64 `image` block and a document as a base64
 ///   `document` block under its title, each in part order beside the text —
 ///   one anywhere else is refused before the body is built.
-///   A provider event from this wire rides back verbatim, as the API
-///   requires of server-tool blocks, and a message carrying one is
-///   written in part order so the blocks keep their interleaving; an
-///   event from any other wire is dropped.
+///   A provider event from this wire rides back verbatim under
+///   [`ProviderEvents::Replay`], as the API requires of server-tool
+///   blocks, and a message carrying one is written in part order so the
+///   blocks keep their interleaving; an event from any other wire, and
+///   every event under [`ProviderEvents::Drop`], is dropped.
 pub(super) fn convert_message(
     m: &Message,
     replay_reasoning: bool,
     effort: Option<crate::structured::ThinkingEffort>,
+    events: ProviderEvents,
 ) -> Value {
     let thinking_on =
         effort.is_some_and(|effort| effort != crate::structured::ThinkingEffort::None);
@@ -2552,7 +2599,9 @@ pub(super) fn convert_message(
                 tool_results.push(block.clone());
                 in_order.push(block);
             }
-            MessagePart::ProviderEvent { provider, data, .. } if provider == "anthropic" => {
+            MessagePart::ProviderEvent { provider, data, .. }
+                if events == ProviderEvents::Replay && provider == "anthropic" =>
+            {
                 own_events = own_events.saturating_add(1);
                 in_order.push(data.clone());
             }
@@ -2661,6 +2710,31 @@ fn encode_provider_tool(tool: &ProviderToolDefinition) -> Result<Value, ApiError
         )));
     }
     Ok(Value::Object(entry))
+}
+
+/// Whether a history's provider events ride back on the wire being built.
+///
+/// The Anthropic Messages API requires a server-tool block returned
+/// verbatim on the next request, so [`AnthropicClient`](super::AnthropicClient)
+/// replays them; the Bedrock Converse path shares this converter and has
+/// no such contract, so it drops them — the blocks reach it only from a
+/// history the Messages API wrote, and Converse would refuse the request
+/// that carried one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProviderEvents {
+    /// This wire's own events are written back, in their place.
+    ///
+    /// Only an event whose `provider` names the wire being built rides
+    /// back, and only in a message written in part order so the blocks keep
+    /// their interleaving with the text and tool calls around them.
+    Replay,
+    /// Every provider event is left out of the wire, whatever wire it
+    /// came from.
+    ///
+    /// The wire has no shape for a server-tool block, so one from the
+    /// history would only be refused; the part stays in the history for the
+    /// host, exactly as a foreign wire's event does under `Replay`.
+    Drop,
 }
 
 /// One text, image, or document part as an Anthropic content block.
@@ -2884,16 +2958,22 @@ pub(super) struct StreamEmitter {
     /// for the reasoning lane.
     thinking_index: Option<usize>,
 
-    /// Index of the server-tool block currently open, if any.
+    /// The server-tool block currently open, if any: its index and the
+    /// block as the stream has assembled it so far.
     ///
     /// Anthropic opens a server-side tool's block — `server_tool_use`,
     /// `web_search_tool_result` — with a `content_block_start` that carries
-    /// the whole block, and closes it with `content_block_stop` with no
-    /// deltas in between. The block is forwarded whole at the start; this
-    /// holds the index so the matching stop emits its
-    /// [`StreamEvent::PartStop`] and none of the other lanes' open state is
-    /// mistaken for the block that closed.
-    server_tool_index: Option<usize>,
+    /// the block, and closes it with `content_block_stop`. A result block
+    /// arrives whole in its start; a `server_tool_use` block's `input`
+    /// arrives empty in the start and streams in `input_json_delta`
+    /// fragments, exactly as a client tool's arguments do — so the block is
+    /// held here and the fragments are parsed into its `input` before the
+    /// block is forwarded as one whole provider event at the stop. Nothing
+    /// is forwarded at the start: a block whose `input` is still `{}` is
+    /// not the block the provider sent. The index makes the matching stop
+    /// emit the event and its [`StreamEvent::PartStop`], and none of the
+    /// other lanes' open state is mistaken for the block that closed.
+    server_tool: Option<OpenServerTool>,
 
     /// Whether the terminal stop signal has been processed.
     ///
@@ -3093,11 +3173,12 @@ impl StreamEmitter {
             }
             Some(kind) if is_server_tool_block(kind) => {
                 let block = v.pointer("/content_block").cloned().unwrap_or(Value::Null);
-                self.push(StreamEvent::PartStart(PartStart {
+                self.server_tool = Some(OpenServerTool {
                     index,
-                    part: Some(MessagePart::provider_event("anthropic", kind, block)),
-                }));
-                self.server_tool_index = Some(index);
+                    kind: kind.to_string(),
+                    block,
+                    input_json: String::new(),
+                });
             }
             _ => {}
         }
@@ -3145,7 +3226,11 @@ impl StreamEmitter {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                if !json.is_empty() {
+                if !json.is_empty()
+                    && let Some(server_tool) = self.server_tool.as_mut()
+                {
+                    server_tool.input_json.push_str(&json);
+                } else if !json.is_empty() {
                     // Use the index from the corresponding content_block_start.
                     let tool_index = self.current_tool_index.unwrap_or(0);
                     self.push(StreamEvent::IndexedDelta(IndexedDelta {
@@ -3205,8 +3290,8 @@ impl StreamEmitter {
     /// does not carry useful information on this event beyond the
     /// implicit close).
     fn on_block_stop(&mut self, _data: Option<Value>) {
-        if let Some(index) = self.server_tool_index.take() {
-            self.push(StreamEvent::PartStop { index: Some(index) });
+        if let Some(server_tool) = self.server_tool.take() {
+            self.forward_server_tool(server_tool);
         } else if let Some(index) = self.text_index.take() {
             self.push(StreamEvent::PartStop { index: Some(index) });
         } else if self.thinking_part_open {
@@ -3318,9 +3403,11 @@ impl StreamEmitter {
     /// Handle a `message_stop` event.
     ///
     /// Marks the stream finished, closes any content blocks still marked
-    /// open (one [`StreamEvent::PartStop`] for an open thinking block, one
-    /// for an open text block, then one per open tool block, with all
-    /// counters reset), and emits the terminal [`StreamEvent::MessageStop`]
+    /// open (a held server-tool block is forwarded whole and closed first,
+    /// with the input it had streamed by then; then one
+    /// [`StreamEvent::PartStop`] for an open thinking block, one for an
+    /// open text block, then one per open tool block, with all counters
+    /// reset), and emits the terminal [`StreamEvent::MessageStop`]
     /// that consumers rely on to know the stream is complete. The closing
     /// `PartStop`s are pushed first so the event order matches the
     /// documented protocol (`PartStop* → MessageStop`).
@@ -3332,6 +3419,9 @@ impl StreamEmitter {
     /// [`StreamEvent::MessageStop`].
     fn on_message_stop(&mut self) {
         self.finished = true;
+        if let Some(server_tool) = self.server_tool.take() {
+            self.forward_server_tool(server_tool);
+        }
         if self.thinking_part_open {
             self.push(StreamEvent::PartStop {
                 index: self.thinking_index,
@@ -3350,6 +3440,32 @@ impl StreamEmitter {
         self.tool_parts_open = 0;
         self.text_index = None;
         self.push(StreamEvent::MessageStop);
+    }
+
+    /// Forward a closed server-tool block as one whole provider event.
+    ///
+    /// The fragments the block streamed are parsed into its `input` first,
+    /// so the event carries what the provider sent and not the start's
+    /// empty object; a fragment stream that does not parse leaves the
+    /// input as the start carried it. The part opens and closes at the
+    /// block's own index, and nothing here touches a client-tool lane.
+    fn forward_server_tool(&mut self, mut server_tool: OpenServerTool) {
+        if let Some(input) = parse_json_fragments(&server_tool.input_json)
+            && let Some(block) = server_tool.block.as_object_mut()
+        {
+            block.insert("input".to_string(), input);
+        }
+        self.push(StreamEvent::PartStart(PartStart {
+            index: server_tool.index,
+            part: Some(MessagePart::provider_event(
+                "anthropic",
+                &server_tool.kind,
+                server_tool.block,
+            )),
+        }));
+        self.push(StreamEvent::PartStop {
+            index: Some(server_tool.index),
+        });
     }
 
     /// Handle a terminal `error` event.
@@ -4109,7 +4225,7 @@ mod tests {
                 redacted: None,
             }],
         );
-        let body = convert_message(&history, false, None);
+        let body = convert_message(&history, false, None, ProviderEvents::Replay);
         let blocks = body["content"].as_array().unwrap();
         assert!(
             blocks.is_empty(),
@@ -4128,7 +4244,7 @@ mod tests {
                 redacted: None,
             }],
         );
-        let body = convert_message(&history, true, None);
+        let body = convert_message(&history, true, None, ProviderEvents::Replay);
         let blocks = body["content"].as_array().unwrap();
         assert_eq!(blocks.len(), 1, "one text block: {blocks:?}");
         assert_eq!(blocks[0]["type"], "text");
@@ -4153,7 +4269,7 @@ mod tests {
                 Some("sig-fc".into()),
             )],
         );
-        let body = convert_message(&history, false, None);
+        let body = convert_message(&history, false, None, ProviderEvents::Replay);
         let rendered = body.to_string();
         assert!(
             !rendered.contains("sig-fc") && !rendered.contains("thoughtSignature"),
@@ -4582,7 +4698,7 @@ mod tests {
                 ),
             ],
         );
-        let json = convert_message(&message, false, None);
+        let json = convert_message(&message, false, None, ProviderEvents::Replay);
         let blocks = json["content"].as_array().expect("an array of blocks");
         let types: Vec<&str> = blocks
             .iter()
@@ -4605,7 +4721,7 @@ mod tests {
                 source: crate::message::ImageSource::new_base64("image/png", "iVBORw0KGgo="),
             }],
         );
-        let json = convert_message(&message, false, None);
+        let json = convert_message(&message, false, None, ProviderEvents::Replay);
         let blocks = json["content"].as_array().expect("an array of blocks");
         assert_eq!(blocks.len(), 1, "the image alone, nothing dropped");
         assert_eq!(blocks[0]["type"], "image");
@@ -6398,7 +6514,7 @@ mod tests {
                 true,
             )],
         );
-        let json = convert_message(&msg, false, None);
+        let json = convert_message(&msg, false, None, ProviderEvents::Replay);
         assert_eq!(
             json.pointer("/content/0/is_error"),
             Some(&serde_json::json!(true)),
@@ -6413,7 +6529,7 @@ mod tests {
                 false,
             )],
         );
-        let ok_json = convert_message(&ok, false, None);
+        let ok_json = convert_message(&ok, false, None, ProviderEvents::Replay);
         assert!(
             ok_json.pointer("/content/0/is_error").is_none(),
             "successful results carry no is_error (the wire default is false): {ok_json}"
@@ -8664,7 +8780,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            convert_message(&message, false, None),
+            convert_message(&message, false, None, ProviderEvents::Replay),
             serde_json::json!({
                 "role": "assistant",
                 "content": [
@@ -8692,7 +8808,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            convert_message(&message, false, None),
+            convert_message(&message, false, None, ProviderEvents::Replay),
             serde_json::json!({ "role": "assistant", "content": "an answer" }),
             "the event is dropped and the message takes its ordinary shape"
         );
@@ -8742,18 +8858,129 @@ mod tests {
     }
 
     #[test]
-    fn a_streamed_server_tool_block_is_forwarded_whole_and_closed_its_own() {
+    fn a_server_tool_block_left_open_at_message_stop_is_forwarded_with_what_it_had() {
+        // A stream that ends without the block's `content_block_stop` — a
+        // provider cut short after the fragments landed — still carries the
+        // block into the history: the accumulator drops a part whose stop
+        // never came, so `message_stop` forwards the held block, with the
+        // input it streamed by then, before it closes the stream.
+        let mut em = StreamEmitter::default();
+        em.started = true;
+        em.on_block_start(Some(serde_json::json!({
+            "index": 0,
+            "content_block": { "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {} }
+        })));
+        em.on_block_delta(Some(serde_json::json!({
+            "index": 0,
+            "delta": { "type": "input_json_delta", "partial_json": r#"{"query":"cut short"}"# }
+        })));
+        em.on_message_stop();
+        let events = em.drain();
+        let StreamEvent::PartStart(start) = &events[0] else {
+            panic!("the held block is forwarded before the stream closes: {events:?}");
+        };
+        assert_eq!(
+            start
+                .part
+                .as_ref()
+                .and_then(MessagePart::as_provider_event)
+                .map(|(_, _, data)| data["input"]["query"].clone()),
+            Some(serde_json::json!("cut short")),
+            "with the input it had streamed"
+        );
+        assert!(matches!(
+            &events[1],
+            StreamEvent::PartStop { index: Some(0) }
+        ));
+        assert!(
+            matches!(&events[2], StreamEvent::MessageStop),
+            "and the stop precedes the stream's end: {events:?}"
+        );
+        let mut accumulated = crate::stream::StreamAccumulator::new();
+        for event in &events {
+            accumulated.process(event).unwrap();
+        }
+        assert_eq!(
+            accumulated.build().parts.len(),
+            1,
+            "so the block is not dropped"
+        );
+    }
+
+    #[test]
+    fn a_paused_turn_is_named_on_both_stop_reason_paths() {
+        // With server tools the API can end a response with `pause_turn`
+        // rather than `end_turn`; the stop reason must say so on the
+        // non-streaming and the streaming path alike, since the engine
+        // refuses the turn on it instead of completing on the partial
+        // answer — an unmapped reason would read as an ordinary ending.
+        let raw = serde_json::json!({
+            "content": [{ "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {} }],
+            "stop_reason": "pause_turn",
+            "usage": { "input_tokens": 1, "output_tokens": 1 }
+        });
+        assert_eq!(
+            AnthropicClient::build_response(&raw).stop_reason,
+            StreamStopReason::PauseTurn,
+            "the non-streaming path"
+        );
         let mut em = StreamEmitter::default();
         em.on_message_start(Some(&serde_json::json!({
             "message": { "id": "msg_1", "model": "claude-3", "usage": { "input_tokens": 1, "output_tokens": 1 } }
         })));
         em.drain();
-        let block = serde_json::json!({
-            "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": { "query": "rust" }
+        em.on_message_delta(Some(serde_json::json!({
+            "delta": { "stop_reason": "pause_turn" },
+            "usage": { "output_tokens": 2 }
+        })));
+        let reason = em.drain().into_iter().find_map(|event| match event {
+            StreamEvent::MessageDelta(delta) => delta.delta.stop_reason,
+            _ => None,
         });
-        em.on_block_start(Some(
-            serde_json::json!({ "index": 0, "content_block": block }),
-        ));
+        assert_eq!(
+            reason.as_deref(),
+            Some("pause_turn"),
+            "the streaming path carries the provider's own spelling for the engine to map"
+        );
+        assert_eq!(
+            StreamStopReason::PauseTurn.to_api_str(),
+            "pause_turn",
+            "and the variant spells itself back the way the provider does"
+        );
+    }
+
+    #[test]
+    fn a_streamed_server_tool_input_is_assembled_before_the_event_is_forwarded() {
+        // On the wire a `server_tool_use` block opens with `input: {}` and
+        // its query streams in `input_json_delta` fragments, the way a
+        // client tool's arguments do. The event is held until the block
+        // closes, the fragments are parsed into its `input`, and only then
+        // is the block forwarded — whole, as the non-streaming path reads
+        // it — never through a client-tool slot, so nothing is left for the
+        // loop to dispatch.
+        let mut em = StreamEmitter::default();
+        em.on_message_start(Some(&serde_json::json!({
+            "message": { "id": "msg_1", "model": "claude-3", "usage": { "input_tokens": 1, "output_tokens": 1 } }
+        })));
+        em.drain();
+        em.on_block_start(Some(serde_json::json!({
+            "index": 0,
+            "content_block": {
+                "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}
+            }
+        })));
+        em.on_block_delta(Some(serde_json::json!({
+            "index": 0,
+            "delta": { "type": "input_json_delta", "partial_json": r#"{"query":"rust "# }
+        })));
+        assert!(
+            em.drain().is_empty(),
+            "nothing is forwarded while the input is still streaming: the start's `input` is not the block"
+        );
+        em.on_block_delta(Some(serde_json::json!({
+            "index": 0,
+            "delta": { "type": "input_json_delta", "partial_json": r#"language"}"# }
+        })));
         em.on_block_stop(None);
         em.on_block_start(Some(
             serde_json::json!({ "index": 1, "content_block": { "type": "text" } }),
@@ -8764,29 +8991,35 @@ mod tests {
         em.on_block_stop(None);
         let events = em.drain();
         let StreamEvent::PartStart(start) = &events[0] else {
-            panic!("the server tool's block opens a part: {events:?}");
+            panic!("the closed server-tool block opens its part whole: {events:?}");
         };
         assert_eq!(start.index, 0);
+        let assembled = serde_json::json!({
+            "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+            "input": { "query": "rust language" }
+        });
         assert_eq!(
             start
                 .part
                 .as_ref()
                 .and_then(MessagePart::as_provider_event)
-                .map(|(provider, kind, _)| (provider, kind)),
-            Some(("anthropic", "server_tool_use")),
-            "the whole block rides the start"
+                .map(|(provider, kind, data)| (provider, kind, data.clone())),
+            Some(("anthropic", "server_tool_use", assembled.clone())),
+            "the fragments are parsed into the input the provider sent"
         );
         assert!(
             matches!(&events[1], StreamEvent::PartStop { index: Some(0) }),
             "and the stop closes that index alone: {events:?}"
         );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| matches!(event, StreamEvent::PartStop { .. }))
-                .count(),
-            2,
-            "one stop per block, the text block's included"
+        assert!(
+            events.iter().all(|event| !matches!(
+                event,
+                StreamEvent::IndexedDelta(IndexedDelta {
+                    delta: DeltaPart::InputJson { .. },
+                    ..
+                })
+            )),
+            "no fragment ever reached a client-tool slot: {events:?}"
         );
 
         let mut accumulated = crate::stream::StreamAccumulator::new();
@@ -8799,8 +9032,12 @@ mod tests {
             message.parts[0]
                 .as_provider_event()
                 .map(|(_, kind, data)| (kind, data.clone())),
-            Some(("server_tool_use", block)),
+            Some(("server_tool_use", assembled)),
             "the streamed block reaches the history as the non-streaming path would read it"
+        );
+        assert!(
+            message.tool_call_parts().is_empty(),
+            "and nothing is left to dispatch"
         );
         assert!(
             message.parts[1].is_text(),

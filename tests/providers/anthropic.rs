@@ -191,11 +191,11 @@ async fn rate_limit_error_replays_from_cassette() {
     );
 }
 
-/// The server-tool exchange: the wire's own web search rides the request
-/// as the cassette recorded it, and the provider's server-tool blocks come
-/// back as provider events in the order the stream carried them — nothing
-/// for the loop to dispatch, and the events in the history for the next
-/// request to replay or the host to read.
+// The server-tool exchange: the wire's own web search rides the request
+// as the cassette recorded it, and the provider's server-tool blocks come
+// back as provider events in the order the stream carried them — nothing
+// for the loop to dispatch, and the events in the history for the next
+// request to replay or the host to read.
 #[tokio::test]
 async fn server_tool_round_trip_replays_from_cassette() {
     let scenario = cassette::scenarios()
@@ -235,6 +235,14 @@ async fn server_tool_round_trip_replays_from_cassette() {
         ["server_tool_use", "web_search_tool_result"],
         "the server-tool blocks, in stream order: {:?}",
         message.parts
+    );
+    let query: &serde_json::Value = &message.parts[0]
+        .as_provider_event()
+        .expect("the first part is the server tool's use")
+        .2["input"]["query"];
+    assert_eq!(
+        query, "latest stable Rust release",
+        "the input streamed as fragments after the start block is assembled into the event, as the recorded answer's query"
     );
     assert!(
         message.text_content().contains("1.90.0"),

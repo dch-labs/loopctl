@@ -1937,16 +1937,29 @@ async fn test_a_session_whose_every_exchange_was_refused_retires_the_earlier_cas
         !path.exists(),
         "the earlier cassette is not left to replay as a run that captured nothing usable"
     );
-    let stale = path.with_file_name("all_refused.stale.yaml");
-    let kept =
-        CassetteFile::read(&stale).expect("the earlier cassette survives under its stale name");
+    let artifacts: Vec<std::path::PathBuf> =
+        std::fs::read_dir(path.parent().expect("the directory"))
+            .expect("the directory lists")
+            .map(|entry| entry.expect("each entry reads").path())
+            .filter(|candidate| candidate.to_string_lossy().contains("all_refused."))
+            .collect();
+    let stale = artifacts
+        .iter()
+        .find(|candidate| candidate.to_string_lossy().contains(".stale."))
+        .expect("the earlier cassette survives under a stale name stamped for the attempt");
+    let kept = CassetteFile::read(stale).expect("the stale copy is the cassette");
     assert_eq!(
         kept.interactions.len(),
         1,
         "yesterday's fixture is not lost to a transient, non-secret refusal"
     );
-    let refused = CassetteFile::read(path.with_file_name("all_refused.refused.yaml"))
-        .expect("the refused session's account is written beside it");
+    let refused = CassetteFile::read(
+        artifacts
+            .iter()
+            .find(|candidate| candidate.to_string_lossy().contains(".refused."))
+            .expect("the refused account sits beside it, stamped for the same attempt"),
+    )
+    .expect("the refused session's account is written beside it");
     assert_eq!(
         refused.interactions.len(),
         0,

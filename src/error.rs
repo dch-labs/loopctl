@@ -704,6 +704,40 @@ pub enum LoopError {
     /// [`Memory`](Self::Memory)'s text otherwise; the engine itself
     /// treats it like any memory failure, since whether a retry is in
     /// order depends on what the host was doing.
+    /// The provider paused the turn and expects a continuation this
+    /// engine does not issue.
+    ///
+    /// Anthropic's `pause_turn` with server tools: the turn came back
+    /// with the blocks the provider ran and a stop reason asking for
+    /// another request carrying them. The engine stops the run here
+    /// rather than completing on a partial answer that reads as whole,
+    /// and a host that wants the turn continued drives that request itself
+    /// from the parts the message carries. Distinct from
+    /// [`Config`](Self::Config) so a host can match it without parsing
+    /// prose, and paired with
+    /// [`StreamStopReason::PauseTurn`](crate::stream::StreamStopReason::PauseTurn)
+    /// on the observers' turn-end event.
+    #[error(
+        "the provider paused the turn and expects a continuation this engine does not issue: {message}"
+    )]
+    PausedTurn {
+        /// What the provider returned and what a continuation needs.
+        ///
+        /// Names the stop reason and the server-tool blocks on the
+        /// message, so a host reading only the error knows what it would
+        /// have to send.
+        message: String,
+    },
+
+    /// A memory backend refused an operation because another writer
+    /// holds its lock, and the wait for it ran out.
+    ///
+    /// Contention, not damage: the store is intact and the same
+    /// operation succeeds once the other writer lets go. A host that
+    /// retries with backoff matches this variant where it would parse
+    /// [`Memory`](Self::Memory)'s text otherwise; the engine itself
+    /// treats it like any memory failure, since whether a retry is in
+    /// order depends on what the host was doing.
     #[error("memory backend busy: {backend}")]
     MemoryBusy {
         /// The backend that was contended, by its crate's name for it.

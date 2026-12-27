@@ -1291,7 +1291,10 @@ fn deadline_after(budget: Duration) -> std::time::Instant {
 ///
 /// The counterpart of [`arm_lock_wait`], run whether the statement
 /// succeeded or failed, so one transaction's short budget never shortens
-/// the next one's wait.
+/// the next one's wait. A fallback that [`keep_waiting`] set for the
+/// statement goes with it: the cell returns to `previous` exactly, so a
+/// wait that armed nothing and one that armed a budget both leave the
+/// thread as they found it.
 fn restore_lock_wait(previous: Option<std::time::Instant>) {
     LOCK_DEADLINE.with(|deadline| deadline.set(previous));
 }
@@ -1303,25 +1306,35 @@ fn restore_lock_wait(previous: Option<std::time::Instant>) {
 /// installs its own handler to observe the wait replaces a handler, not a
 /// timeout set per statement. Each retry sleeps a millisecond — a busy
 /// loop would spin the thread the waiter is blocking — and the wait ends
-/// when the deadline [`arm_lock_wait`] set for the statement passes; a
-/// statement that waits with no deadline in force gets the ordinary
-/// [`WRITE_BUSY_TIMEOUT`] from its first retry, so nothing can wait
-/// forever.
+/// when the deadline in force passes. The deadline is the one
+/// [`arm_lock_wait`] set for the statement, or, for a statement that armed
+/// nothing — the bootstrap's `CREATE` statements, a `PRAGMA`, a read that
+/// met a writer before any budget — one this handler sets on its first
+/// retry and then keeps for the rest of the episode: it is written back
+/// into the cell, not computed anew on every retry, so the wait is bounded
+/// by [`WRITE_BUSY_TIMEOUT`] from the first retry and the statement that
+/// waits without a budget cannot wait forever. An explicitly armed budget
+/// is never replaced: the fallback fills an empty cell and nothing else.
 fn keep_waiting(_count: i32) -> bool {
     std::thread::sleep(Duration::from_millis(1));
     let deadline = LOCK_DEADLINE.with(|deadline| {
-        *deadline
-            .get()
-            .get_or_insert_with(|| deadline_after(WRITE_BUSY_TIMEOUT))
+        if deadline.get().is_none() {
+            deadline.set(Some(deadline_after(WRITE_BUSY_TIMEOUT)));
+        }
+        deadline.get()
     });
+    let Some(deadline) = deadline else {
+        return false;
+    };
     std::time::Instant::now() < deadline
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        EntryRow, SqliteMemoryStore, WRITE_BUSY_TIMEOUT, access_count_column, category_from_name,
-        category_name, decode_entry, keep_waiting, millis_to_time, time_to_millis,
+        EntryRow, LOCK_DEADLINE, SqliteMemoryStore, WRITE_BUSY_TIMEOUT, access_count_column,
+        arm_lock_wait, category_from_name, category_name, decode_entry, keep_waiting,
+        millis_to_time, restore_lock_wait, time_to_millis,
     };
     use crate::error::SqliteMemoryError;
     use loopctl::memory::consolidate::ConsolidationConfig;
@@ -2999,5 +3012,52 @@ mod tests {
             "the store is intact: the same operation succeeds once the lock is free"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_wait_that_arms_nothing_gets_one_fallback_deadline_and_keeps_it() {
+        restore_lock_wait(None);
+        assert!(
+            keep_waiting(0),
+            "the first retry of an unbudgeted wait keeps waiting"
+        );
+        let first = LOCK_DEADLINE
+            .with(std::cell::Cell::get)
+            .expect("the handler stored its fallback in the cell, not in a copy");
+        let until = first.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            until <= WRITE_BUSY_TIMEOUT
+                && until > WRITE_BUSY_TIMEOUT.saturating_sub(Duration::from_secs(1)),
+            "bounded by the write timeout from the first retry: {until:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(keep_waiting(1), "a later retry keeps waiting");
+        let again = LOCK_DEADLINE.with(std::cell::Cell::get).expect("still set");
+        assert_eq!(
+            first, again,
+            "and the deadline is the one the first retry set, never recomputed, or the wait would never end"
+        );
+        restore_lock_wait(None);
+        assert!(
+            LOCK_DEADLINE.with(|deadline| deadline.get().is_none()),
+            "and restoring clears the fallback with the budget, so the next episode starts afresh"
+        );
+    }
+
+    #[test]
+    fn a_fallback_never_replaces_an_armed_budget() {
+        restore_lock_wait(None);
+        let previous = arm_lock_wait(Duration::from_millis(60));
+        assert!(previous.is_none(), "the cell was empty before arming");
+        assert!(keep_waiting(0));
+        let deadline = LOCK_DEADLINE
+            .with(std::cell::Cell::get)
+            .expect("a deadline is in force");
+        let until = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            until <= Duration::from_millis(60),
+            "the armed short budget stands; the fallback did not widen it to five seconds: {until:?}"
+        );
+        restore_lock_wait(None);
     }
 }

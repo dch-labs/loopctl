@@ -18,7 +18,7 @@ pub enum SqliteMemoryError {
     /// busy budget could not win is [`Busy`](Self::Busy) instead, so a
     /// host can tell contention from everything here.
     #[error("sqlite error: {0}")]
-    Sqlite(rusqlite::Error),
+    Sqlite(#[source] rusqlite::Error),
 
     /// Serializing or deserializing an entry failed.
     ///
@@ -83,5 +83,33 @@ impl From<SqliteMemoryError> for LoopError {
             },
             other => LoopError::Memory(format!("sqlite memory store: {other}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SqliteMemoryError;
+
+    #[test]
+    fn a_sqlite_failure_keeps_its_source_and_a_busy_one_is_its_own_variant() {
+        let failure = rusqlite::Error::InvalidParameterName("missing".to_string());
+        let error = SqliteMemoryError::from(failure);
+        assert!(
+            matches!(error, SqliteMemoryError::Sqlite(_)),
+            "an ordinary SQLite failure stays the Sqlite variant"
+        );
+        let source = std::error::Error::source(&error).expect("the rusqlite error is the source");
+        assert_eq!(
+            source.to_string(),
+            "Invalid parameter name: missing",
+            "a consumer that walks the chain reaches the driver's own words"
+        );
+        assert!(
+            matches!(
+                error,
+                SqliteMemoryError::Sqlite(rusqlite::Error::InvalidParameterName(_))
+            ),
+            "and the variant still carries the typed error for a match"
+        );
     }
 }

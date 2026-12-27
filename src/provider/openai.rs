@@ -3168,6 +3168,17 @@ struct StreamEmitter {
     /// [`drain`](Self::drain) after each chunk so events are yielded
     /// promptly rather than buffered until stream end.
     pending: Vec<StreamEvent>,
+
+    /// Annotations the stream has attached and not yet forwarded.
+    ///
+    /// Each complete the moment it arrived, but forwarded only at the
+    /// finish, after every tool part has stopped: the accumulator appends a
+    /// part when it stops, so an annotation forwarded while a tool part was
+    /// still open would land ahead of the tool call in the assembled
+    /// message, the reverse of the non-streaming shape. Held here in arrival
+    /// order and emitted together, so the sequence is text, tool calls, then
+    /// their citations.
+    staged_annotations: Vec<Value>,
 }
 
 impl StreamEmitter {
@@ -3247,35 +3258,52 @@ impl StreamEmitter {
         }
 
         if let Some(annotations) = &delta.annotations {
-            self.process_annotations(annotations);
+            self.stage_annotations(annotations);
         }
     }
 
-    /// Forward a delta's annotations as whole provider events.
+    /// Hold a delta's annotations until the stream finishes.
     ///
     /// The Chat Completions stream attaches a web-search turn's citations
-    /// to a delta's `annotations`, each complete the moment it arrives, so
-    /// each is forwarded whole as a `ProviderEvent` part — the content
-    /// lanes are closed first, so the events follow the text — under an
-    /// index above every tool index the stream has named, since the wire
-    /// gives an annotation none and the tool parts stay open until the end.
-    fn process_annotations(&mut self, annotations: &[Value]) {
-        self.close_content_lanes();
+    /// to a delta's `annotations`, each complete the moment it arrives.
+    /// Only object annotations are held; an empty array, which the wire
+    /// sends on chunks that carry none, changes nothing — in particular it
+    /// does not close the content lanes, since a reasoning fragment ending
+    /// in half the `</thinking>` delimiter must stay pending until the next
+    /// fragment completes it or the stream ends. Nothing is forwarded here:
+    /// see [`staged_annotations`](Self::staged_annotations) for why the
+    /// finish is where they go.
+    fn stage_annotations(&mut self, annotations: &[Value]) {
+        self.staged_annotations.extend(
+            annotations
+                .iter()
+                .filter(|annotation| annotation.is_object())
+                .cloned(),
+        );
+    }
+
+    /// Forward every held annotation as a whole provider event.
+    ///
+    /// Run at the finish, once the tool parts have stopped, so each lands
+    /// after the tool call it cites in the assembled message — the order
+    /// the non-streaming parser produces and the one a host reads a
+    /// complete sequence in. The indices sit above every tool index the
+    /// stream named, since the wire gives an annotation none.
+    fn forward_staged_annotations(&mut self) {
         let base = self
             .seen_tool_indices
             .iter()
             .copied()
             .max()
             .map_or(0, |highest| highest.saturating_add(1));
-        for (offset, annotation) in annotations
-            .iter()
-            .filter(|annotation| annotation.is_object())
+        for (offset, annotation) in std::mem::take(&mut self.staged_annotations)
+            .into_iter()
             .enumerate()
         {
             let index = base.saturating_add(offset);
             self.push(StreamEvent::PartStart(PartStart {
                 index,
-                part: Some(provider_event_annotation(annotation)),
+                part: Some(provider_event_annotation(&annotation)),
             }));
             self.push(StreamEvent::PartStop { index: Some(index) });
         }
@@ -3536,6 +3564,7 @@ impl StreamEmitter {
             self.flush_reasoning_pending();
             self.close_content_lanes();
         }
+        self.forward_staged_annotations();
 
         let stop_reason = match reason {
             "tool_calls" => StreamStopReason::ToolCall,
@@ -7911,6 +7940,97 @@ mod tests {
             "the annotation rides verbatim under its own type"
         );
         assert!(response.message.tool_call_parts().is_empty());
+    }
+
+    #[test]
+    fn a_tool_call_is_assembled_before_the_annotation_that_follows_it() {
+        // The accumulator appends a part when it stops, and a tool part
+        // stays open until the finish. An annotation forwarded the moment
+        // it arrived would stop first and land ahead of the tool call —
+        // the reverse of the non-streaming shape. Held until the finish,
+        // it lands after, and the assembled sequence reads text, tool,
+        // citation.
+        let mut em = StreamEmitter::default();
+        em.process_chunk(
+            &OpenAiChunk::parse(
+                &serde_json::json!({
+                    "id": "c1", "model": "gpt-5",
+                    "choices": [{"delta": {"content": "Let me look."}, "finish_reason": null}]
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        );
+        em.process_chunk(&OpenAiChunk::parse(&serde_json::json!({
+            "id": "c1", "model": "gpt-5",
+            "choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1",
+                "function": {"name": "lookup", "arguments": "{}"}}]}, "finish_reason": null}]
+        }).to_string()).unwrap());
+        em.process_chunk(
+            &OpenAiChunk::parse(
+                &serde_json::json!({
+                    "id": "c1", "model": "gpt-5",
+                    "choices": [{"delta": {"annotations": [{"type": "url_citation",
+                        "url_citation": {"url": "https://example.com"}}]}, "finish_reason": null}]
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        );
+        em.mark_done();
+        let mut events = em.drain();
+        events.extend(em.finish().unwrap());
+        let mut accumulated = crate::stream::StreamAccumulator::new();
+        for event in &events {
+            accumulated.process(event).unwrap();
+        }
+        let message = accumulated.build();
+        let kinds: Vec<&str> = message
+            .parts
+            .iter()
+            .map(|part| match part {
+                MessagePart::Text { .. } => "text",
+                MessagePart::ToolCall { .. } => "tool",
+                MessagePart::ProviderEvent { kind, .. } => kind.as_str(),
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            ["text", "tool", "url_citation"],
+            "the assembled order matches the non-streaming parser: {:?}",
+            message.parts
+        );
+        assert_eq!(message.tool_call_parts().len(), 1);
+    }
+
+    #[test]
+    fn an_empty_annotations_array_does_not_close_the_lanes_or_flush_a_split_delimiter() {
+        // A reasoning fragment ending in half the `</think>` delimiter must
+        // stay pending until the next fragment completes it. The wire sends
+        // `annotations: []` on chunks that carry none; that must not be
+        // mistaken for an annotation, close the content lanes, and flush the
+        // half delimiter as thinking — which would leave the visible answer
+        // classified as reasoning for the rest of the stream.
+        let message = message_from_reasoning_chunks(&[
+            &reasoning_chunk("mulling over it </thin"),
+            r#"{"id":"c1","model":"gpt-4o","choices":[{"delta":{"annotations":[]},"finish_reason":null}]}"#,
+            &reasoning_chunk("k>the answer"),
+        ]);
+        let text = message.text_content();
+        assert!(
+            text.contains("the answer") && !text.contains("</thin") && !text.contains("k>"),
+            "the completed delimiter turned the tail into visible text: {text:?}"
+        );
+        let thinking = message.parts.iter().find_map(|part| match part {
+            MessagePart::Thinking { text, .. } => Some(text.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            thinking.as_deref(),
+            Some("mulling over it "),
+            "the reasoning before the delimiter is thinking, and the delimiter itself is neither"
+        );
     }
 
     #[test]

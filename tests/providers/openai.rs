@@ -201,11 +201,47 @@ async fn model_override_replays_from_cassette() {
     session.finish().await;
 }
 
-/// The server-tool exchange: the wire's own web search rides the request
-/// as the cassette recorded it, and the provider's server-tool blocks come
-/// back as provider events in the order the stream carried them — nothing
-/// for the loop to dispatch, and the events in the history for the next
-/// request to replay or the host to read.
+#[tokio::test]
+async fn the_search_cassette_records_a_search_model_and_the_search_options() {
+    // Web search on the Chat Completions wire needs a search-capable model
+    // and `web_search_options` on the request. A cassette recorded against
+    // another model would replay for a request the live API refuses, so
+    // the recorded request itself is what this pin reads: the model the
+    // scenario names and the options the recorder forwarded — which a
+    // recording that dropped them cannot have written, since replay sends
+    // them and the matcher compares bodies byte for byte.
+    let scenario = cassette::scenarios()
+        .into_iter()
+        .find(|s| s.provider == "openai" && s.name == "server_tool_round_trip")
+        .expect("the openai server_tool_round_trip scenario exists");
+    let interactions = cassette::load_interactions(scenario.provider, scenario.name);
+    assert_eq!(interactions.len(), 1, "one exchange, as recorded");
+    let body = interactions[0]
+        .when
+        .body
+        .as_deref()
+        .expect("the recorded request carries a text body");
+    let request: serde_json::Value = serde_json::from_str(body).expect("the body is JSON");
+    assert_eq!(
+        request["model"], scenario.model,
+        "the model is the scenario's, a search-capable one"
+    );
+    assert_eq!(
+        request["web_search_options"],
+        serde_json::json!({}),
+        "and the recorder forwarded the search options the scenario spells"
+    );
+    assert!(
+        request.get("tools").is_none(),
+        "no client tool rides a search-only scenario"
+    );
+}
+
+// The server-tool exchange: the wire's own web search rides the request
+// as the cassette recorded it, and the provider's server-tool blocks come
+// back as provider events in the order the stream carried them — nothing
+// for the loop to dispatch, and the events in the history for the next
+// request to replay or the host to read.
 #[tokio::test]
 async fn server_tool_round_trip_replays_from_cassette() {
     let scenario = cassette::scenarios()

@@ -407,8 +407,11 @@ impl<C: ApiClient> BareLoop<C> {
     ///
     /// # Errors
     ///
-    /// Returns [`LoopError::Cancelled`] if the run is already cancelled;
-    /// otherwise propagates the selected turn path's error.
+    /// Returns [`LoopError::Cancelled`] if the run is already cancelled,
+    /// and the paused-turn error — after notifying the host — when the
+    /// provider ended the turn with [`StreamStopReason::PauseTurn`]
+    /// (see [`paused_turn_error`](Self::paused_turn_error)); otherwise
+    /// propagates the selected turn path's error.
     pub(super) async fn do_turn(
         &mut self,
         turn: usize,
@@ -420,13 +423,18 @@ impl<C: ApiClient> BareLoop<C> {
         }
         self.check_budget_before_request(turn)?;
         let options = self.turn_request_options()?;
-        match self.turn_mode {
+        let served = match self.turn_mode {
             #[cfg(feature = "streaming")]
-            super::TurnMode::Streaming => self.do_stream(turn, messages, tools, options).await,
+            super::TurnMode::Streaming => self.do_stream(turn, messages, tools, options).await?,
             super::TurnMode::NonStreaming => {
-                self.do_create_message(turn, messages, tools, options).await
+                self.do_create_message(turn, messages, tools, options)
+                    .await?
             }
+        };
+        if served.stop_reason == crate::stream::StreamStopReason::PauseTurn {
+            return Err(Self::paused_turn_error());
         }
+        Ok(served)
     }
 
     /// Consult the budget gate before the turn's model request is sent.

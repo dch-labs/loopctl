@@ -690,7 +690,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             provider: "openai",
             name: "server_tool_round_trip",
-            model: "gpt-4.1-mini",
+            model: "gpt-5-search-api",
             prompt: "Search the web for the latest stable Rust release and cite the source.",
             tools: false,
             stream_usage: true,

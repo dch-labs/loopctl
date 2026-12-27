@@ -78,16 +78,61 @@ pub struct Recorder {
 /// Where a refused capture is written beside its destination, if the
 /// destination names a file.
 ///
-/// `<stem>.refused.yaml` in the destination's own directory: the same
-/// directory, so the record of a refusal sits beside the cassette it was
-/// meant to be and an operator looking at one sees the other. A path with
-/// no file name to derive a stem from — the root, a bare `..` — answers
-/// `None`, and nothing is written.
-fn refused_capture_path(path: &Path) -> Option<PathBuf> {
+/// `<stem>.refused.<attempt>.yaml` in the destination's own directory:
+/// the same directory, so the record of a refusal sits beside the cassette
+/// it was meant to be and an operator looking at one sees the other. The
+/// attempt stamp is the destination's own modification time before the
+/// refusal touched it, so a retry against the same destination writes a
+/// second account instead of truncating the first, and the two sort by
+/// when the fixture they refused was published. A path with no file name
+/// to derive a stem from — the root, a bare `..` — answers `None`, and
+/// nothing is written.
+fn refused_capture_path(path: &Path, attempt: &Attempt) -> Option<PathBuf> {
     let stem = path.file_stem()?;
     let mut name = stem.to_os_string();
-    name.push(".refused.yaml");
+    name.push(".refused.");
+    name.push(&attempt.0);
+    name.push(".yaml");
     Some(path.with_file_name(name))
+}
+
+/// What names one attempt to publish to a destination: the destination's
+/// modification time as the filesystem reported it before the attempt
+/// cleared it, or `none` when nothing was there.
+///
+/// Both recovery names — the refused account and the stale cassette —
+/// carry it, so a second attempt against the same destination never
+/// overwrites the first attempt's artifacts: each keeps the stamp of the
+/// fixture it acted on, and an operator can tell a retry from the
+/// original by the names alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Attempt(String);
+
+impl Attempt {
+    /// The stamp for a destination whose earlier cassette had `modified`
+    /// as its modification time, `None` when nothing was there.
+    ///
+    /// Milliseconds since the epoch, as the filesystem's own figure, or
+    /// `none` for a destination that held nothing — the stamp a first
+    /// attempt against a fresh path carries.
+    pub(crate) fn new(modified: Option<std::time::SystemTime>) -> Self {
+        Self(
+            modified
+                .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or_else(
+                    || "none".to_string(),
+                    |since| format!("{}", since.as_millis()),
+                ),
+        )
+    }
+
+    /// The stamp as the recovery names spell it.
+    ///
+    /// The same figure for the refused account and the stale copy of one
+    /// attempt, so the two can be matched by name.
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl Recorder {
@@ -383,11 +428,16 @@ impl Recorder {
         retire: impl FnOnce(&CassetteError, Option<PathBuf>) -> R,
     ) -> (Result<(), CassetteError>, Option<R>) {
         let _turn = recover_guard(self.publishing.lock());
+        let attempt = Attempt::new(
+            std::fs::symlink_metadata(path)
+                .and_then(|m| m.modified())
+                .ok(),
+        );
         let result = self.write_under_turn(path);
         if let Err(error) = &result
             && !self.published_to(path)
         {
-            let refused = self.write_refused_capture(path, error);
+            let refused = self.write_refused_capture(path, error, &attempt);
             let outcome = retire(error, refused);
             return (result, Some(outcome));
         }
@@ -400,19 +450,27 @@ impl Recorder {
     /// A refusal leaves nothing under `path` — replay must miss — but the
     /// capture it refused is the only account of what the session saw, so
     /// a scrubbed copy of it goes to `<stem>.refused.yaml` beside the
-    /// destination. The write is best effort: a destination whose
-    /// directory will not take it, or a capture that does not serialize,
-    /// answers `None` and the refusal stands alone, exactly as before.
-    /// A secrets refusal writes nothing: its text is the one thing that
-    /// must not land on disk, findings or no findings.
-    fn write_refused_capture(&self, path: &Path, error: &CassetteError) -> Option<PathBuf> {
+    /// destination — scanned first, the way a publication is, since the
+    /// scrub keeps body text and a response may carry a credential the
+    /// real write would have refused: a capture whose text trips the scan
+    /// writes no account, whatever the refusal was. A refusal that is
+    /// itself a secrets finding writes nothing either. The write is best
+    /// effort: a destination whose directory will not take it, or a capture
+    /// that does not serialize, answers `None` and the refusal stands
+    /// alone, exactly as before.
+    fn write_refused_capture(
+        &self,
+        path: &Path,
+        error: &CassetteError,
+        attempt: &Attempt,
+    ) -> Option<PathBuf> {
         if matches!(error, CassetteError::Secrets(_)) {
             return None;
         }
-        let target = refused_capture_path(path)?;
+        let target = refused_capture_path(path, attempt)?;
         let capture = recover_guard(self.capture.lock());
         let file = self.scrubbed(capture.interactions.clone());
-        let yaml = file.to_yaml().ok()?;
+        let yaml = Self::scanned_yaml(&file).ok()?;
         std::fs::write(&target, yaml.as_bytes()).ok()?;
         Some(target)
     }
@@ -449,20 +507,33 @@ impl Recorder {
         Ok(())
     }
 
-    /// The scrubbed file as the text [`write`](Self::write) publishes, once it
-    /// has passed the secret scan every published cassette passes.
+    /// The scrubbed file as the text [`write`](Self::write) publishes, once
+    /// it has passed every check a published cassette passes.
     ///
-    /// The scan reads the serialized text, since a secret can sit anywhere in
-    /// it — inside a response body, which the scrub policy keeps. The checked
-    /// handoff runs it too, so a file handed to replay in memory carries what
-    /// a written one would, and no more.
+    /// The serialized text is bounded by [`CassetteFile::READ_LIMIT`] first:
+    /// both readers of a cassette refuse a larger file, so a publication
+    /// past the bound would replace a fixture nothing can replay — the
+    /// refusal names the size and the bound, and leaves the destination as
+    /// it was. Then the secret scan reads the text, since a secret can sit
+    /// anywhere in it — inside a response body, which the scrub policy
+    /// keeps. The checked handoff runs both too, so a file handed to replay
+    /// in memory is one a reader would take, and no more.
     ///
     /// # Errors
     ///
     /// [`CassetteError::Parse`] when the file does not serialize;
+    /// [`CassetteError::TooLarge`] when its text exceeds
+    /// [`CassetteFile::READ_LIMIT`];
     /// [`CassetteError::Secrets`] when the text still carries a secret.
     fn scanned_yaml(file: &CassetteFile) -> Result<String, CassetteError> {
         let yaml = file.to_yaml()?;
+        let size = u64::try_from(yaml.len()).unwrap_or(u64::MAX);
+        if size > CassetteFile::READ_LIMIT {
+            return Err(CassetteError::TooLarge {
+                size,
+                limit: CassetteFile::READ_LIMIT,
+            });
+        }
         let violations = scan_for_secrets(&yaml);
         if violations.is_empty() {
             Ok(yaml)
@@ -926,18 +997,93 @@ mod tests {
         );
     }
 
+    fn request() -> TransportRequest {
+        TransportRequest {
+            method: crate::transport::Method::Post,
+            url: "https://api.openai.com/v1/chat/completions".to_string(),
+            headers: vec![Header::new("content-type", "application/json")],
+            body: b"{}".to_vec(),
+            deadline: None,
+        }
+    }
+
+    #[test]
+    fn a_capture_past_the_readers_bound_is_refused_before_any_destination_is_touched() {
+        // Both readers of a cassette refuse a file past READ_LIMIT, so a
+        // publication past it would replace the earlier fixture with one
+        // nothing can replay. The writer refuses with the reader's own
+        // error before it stages anything: the earlier cassette stays
+        // under its name, and the checked handoff refuses the same capture.
+        let directory = tempfile::tempdir().expect("a scratch directory writes");
+        let path = directory.path().join("openai").join("huge.yaml");
+        std::fs::create_dir_all(path.parent().expect("the path has a directory"))
+            .expect("the provider directory creates");
+        let earlier = Recorder::new("openai");
+        earlier
+            .record(&request(), 200, &[], b"the earlier run")
+            .expect("a text exchange records");
+        earlier.write(&path).expect("the earlier cassette writes");
+        let original = std::fs::read(&path).expect("the earlier cassette reads");
+
+        let recorder = Recorder::new("openai");
+        let body = "x".repeat(usize::try_from(CassetteFile::READ_LIMIT).expect("fits a usize"));
+        recorder
+            .record(&request(), 200, &[], body.as_bytes())
+            .expect("the oversized exchange records");
+        let refused = recorder
+            .finish_checked()
+            .expect_err("a capture past the bound is refused");
+        assert!(
+            matches!(
+                &refused,
+                CassetteError::TooLarge { size, limit }
+                    if *size > CassetteFile::READ_LIMIT && *limit == CassetteFile::READ_LIMIT
+            ),
+            "with the reader's own error, naming the size and the bound: {refused:?}"
+        );
+        let written = recorder
+            .write(&path)
+            .expect_err("the write refuses the same capture");
+        assert!(
+            matches!(&written, CassetteError::TooLarge { .. }),
+            "and the explicit write too: {written:?}"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("the destination reads"),
+            original,
+            "the earlier fixture is byte for byte what it was"
+        );
+    }
+
     #[test]
     fn a_refused_capture_path_is_beside_the_destination_or_nothing() {
-        let beside = refused_capture_path(Path::new("/tmp/openai/run.yaml"))
-            .expect("a file path names a capture");
-        assert_eq!(beside, Path::new("/tmp/openai/run.refused.yaml"));
+        let attempt = Attempt::new(Some(
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        ));
         assert_eq!(
-            refused_capture_path(Path::new("/")),
+            attempt.as_str(),
+            "1700000000000",
+            "the stamp is the destination's mtime in millis"
+        );
+        assert_eq!(
+            Attempt::new(None).as_str(),
+            "none",
+            "nothing at the destination stamps the attempt as such"
+        );
+        let beside = refused_capture_path(Path::new("/tmp/openai/run.yaml"), &attempt)
+            .expect("a file path names a capture");
+        assert_eq!(
+            beside,
+            Path::new("/tmp/openai/run.refused.1700000000000.yaml"),
+            "beside the destination, with the attempt in the name"
+        );
+        assert_eq!(
+            refused_capture_path(Path::new("/"), &attempt),
             None,
             "the root has no stem to write beside"
         );
         assert_eq!(
-            refused_capture_path(Path::new("..")),
+            refused_capture_path(Path::new(".."), &attempt),
             None,
             "nor does a bare parent"
         );

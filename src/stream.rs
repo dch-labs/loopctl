@@ -597,6 +597,19 @@ pub enum StreamStopReason {
     /// any limits or invoking tools. Normal end-of-turn
     /// signal for non-tool responses.
     EndTurn,
+
+    /// The provider paused the turn mid-way and expects another request
+    /// carrying what it returned — Anthropic's `pause_turn` with server
+    /// tools.
+    ///
+    /// Not an ending and not a tool call: the provider stopped to let the
+    /// host continue, and the blocks it returned belong on the next request
+    /// beside the same tool definitions. This crate does not yet issue
+    /// that continuation, so a turn that ends this way fails with
+    /// a configuration error naming `pause_turn` rather than completing on
+    /// a partial answer that reads as whole; the host learns its run was
+    /// cut.
+    PauseTurn,
 }
 
 impl StreamStopReason {
@@ -624,6 +637,10 @@ impl StreamStopReason {
     ///
     /// assert_eq!(StreamStopReason::from_api_str("tool_call"), Some(StreamStopReason::ToolCall));
     /// assert_eq!(StreamStopReason::from_api_str("tool_use"), Some(StreamStopReason::ToolCall));
+    /// assert_eq!(
+    ///     StreamStopReason::from_api_str("pause_turn"),
+    ///     Some(StreamStopReason::PauseTurn)
+    /// );
     /// assert_eq!(StreamStopReason::from_api_str("unknown"), None);
     /// ```
     #[must_use]
@@ -633,6 +650,7 @@ impl StreamStopReason {
             "max_tokens" => Some(Self::MaxTokens),
             "stop_sequence" => Some(Self::StopSequence),
             "end_turn" => Some(Self::EndTurn),
+            "pause_turn" => Some(Self::PauseTurn),
             _ => None,
         }
     }
@@ -655,6 +673,7 @@ impl StreamStopReason {
     ///
     /// assert_eq!(StreamStopReason::ToolCall.to_api_str(), "tool_call");
     /// assert_eq!(StreamStopReason::EndTurn.to_api_str(), "end_turn");
+    /// assert_eq!(StreamStopReason::PauseTurn.to_api_str(), "pause_turn");
     /// ```
     #[must_use]
     pub fn to_api_str(self) -> &'static str {
@@ -663,6 +682,7 @@ impl StreamStopReason {
             Self::MaxTokens => "max_tokens",
             Self::StopSequence => "stop_sequence",
             Self::EndTurn => "end_turn",
+            Self::PauseTurn => "pause_turn",
         }
     }
 
@@ -2582,5 +2602,20 @@ mod tests {
             DeltaPart::ToolCall { .. } | DeltaPart::InputJson { .. } => "other".into(),
         };
         assert_eq!(result, "thinking:x");
+    }
+
+    #[test]
+    fn a_paused_turn_stop_reason_round_trips_through_serde() {
+        let json = serde_json::to_string(&StreamStopReason::PauseTurn).expect("serializes");
+        assert_eq!(
+            json, r#""PauseTurn""#,
+            "the variant's name is its wire form, like its siblings"
+        );
+        let back: StreamStopReason = serde_json::from_str(&json).expect("deserializes");
+        assert_eq!(back, StreamStopReason::PauseTurn);
+        assert!(
+            !back.should_continue_tool_loop(),
+            "a paused turn is not a tool call: nothing is dispatched for it"
+        );
     }
 }

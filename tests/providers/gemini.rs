@@ -179,11 +179,11 @@ async fn rate_limit_error_replays_from_cassette() {
     );
 }
 
-/// The server-tool exchange: the wire's own web search rides the request
-/// as the cassette recorded it, and the provider's server-tool blocks come
-/// back as provider events in the order the stream carried them — nothing
-/// for the loop to dispatch, and the events in the history for the next
-/// request to replay or the host to read.
+// The server-tool exchange: the wire's own web search rides the request
+// as the cassette recorded it, and the provider's server-tool blocks come
+// back as provider events in the order the stream carried them — nothing
+// for the loop to dispatch, and the events in the history for the next
+// request to replay or the host to read.
 #[tokio::test]
 async fn server_tool_round_trip_replays_from_cassette() {
     let scenario = cassette::scenarios()

@@ -33,7 +33,7 @@ use crate::transport::{BoxSendFuture, Chunk, HttpTransport, TransportRequest, Tr
 
 use super::MODE_ENV;
 use super::format::{CassetteError, CassetteFile, Pair, WhenSpec, directory_provider, read_within};
-use super::record::Recorder;
+use super::record::{Attempt, Recorder};
 use super::replay::{Miss, ReplayIndex, ReplayPolicy, method_name};
 use super::scrub::{
     keep_request_headers, keep_response_header_pairs, origin_of, path_of, query_pairs,
@@ -803,21 +803,32 @@ fn retire_earlier(path: &Path, error: &CassetteError) -> Earlier {
     if matches!(error, CassetteError::Secrets(_)) {
         return retire_earlier_as(path, Earlier::Removed, None);
     }
-    match stale_cassette_path(path) {
+    let attempt = Attempt::new(
+        std::fs::symlink_metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok(),
+    );
+    match stale_cassette_path(path, &attempt) {
         Some(target) => retire_earlier_as(path, Earlier::Stale, Some(&target)),
         None => retire_earlier_as(path, Earlier::Removed, None),
     }
 }
 
-/// The `<stem>.stale.yaml` name a non-secret refusal moves a cassette to.
+/// The `<stem>.stale.<attempt>.yaml` name a non-secret refusal moves a
+/// cassette to.
 ///
 /// Beside the destination, with the stem kept so an operator recognises
-/// it; a path with no file name to derive a stem from answers `None`, and
-/// the retirement falls back to removal so replay still misses.
-fn stale_cassette_path(path: &Path) -> Option<std::path::PathBuf> {
+/// it, and with the attempt stamp the refused account beside it carries —
+/// the cassette's own modification time — so the two name one attempt and
+/// a retry's move never replaces the earlier attempt's stale copy. A path
+/// with no file name to derive a stem from answers `None`, and the
+/// retirement falls back to removal so replay still misses.
+fn stale_cassette_path(path: &Path, attempt: &Attempt) -> Option<std::path::PathBuf> {
     let stem = path.file_stem()?;
     let mut name = stem.to_os_string();
-    name.push(".stale.yaml");
+    name.push(".stale.");
+    name.push(attempt.as_str());
+    name.push(".yaml");
     Some(path.with_file_name(name))
 }
 
@@ -858,6 +869,15 @@ fn retire_earlier_as(path: &Path, outcome: Earlier, target: Option<&Path>) -> Ea
             Err(error) => Earlier::Kept(error),
         };
     };
+    if target.exists() {
+        return Earlier::Kept(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "{}: an earlier attempt's copy is already there",
+                target.display()
+            ),
+        ));
+    }
     match std::fs::rename(path, target) {
         Ok(()) => outcome,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Earlier::Absent,
@@ -1662,19 +1682,34 @@ mod tests {
         }
     }
 
+    fn artifacts(directory: &Path, scenario: &str, kind: &str) -> Vec<std::path::PathBuf> {
+        let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(directory)
+            .expect("the directory lists")
+            .map(|entry| entry.expect("each entry reads").path())
+            .filter(|path| {
+                path.to_string_lossy()
+                    .contains(&format!("{scenario}.{kind}."))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
     #[test]
     fn a_non_secret_refusal_moves_the_earlier_cassette_aside_and_records_the_refused_capture() {
         let directory = tempfile::tempdir().expect("a scratch directory writes");
         let path = directory.path().join("openai").join("session.yaml");
-        std::fs::create_dir_all(path.parent().expect("the path has a directory"))
-            .expect("the provider directory creates");
+        let parent = path
+            .parent()
+            .expect("the path has a directory")
+            .to_path_buf();
+        std::fs::create_dir_all(&parent).expect("the provider directory creates");
         let earlier = Recorder::new("openai");
         earlier
             .record(&retirement_request(), 200, &[], b"yesterday's answer")
             .expect("the earlier exchange records");
         earlier.write(&path).expect("the earlier cassette writes");
-        let stale = path.with_file_name("session.stale.yaml");
-        let refused = path.with_file_name("session.refused.yaml");
+        let original = std::fs::read(&path).expect("the earlier cassette reads");
 
         let lost = CassetteError::IncompleteCapture { refused: 1 };
         assert!(
@@ -1682,19 +1717,33 @@ mod tests {
             "a lost exchange moves the cassette aside rather than deleting it"
         );
         assert!(!path.exists(), "and replay still misses under its own name");
+        let stale = artifacts(&parent, "session", "stale");
         assert_eq!(
-            std::fs::read_to_string(&stale).expect("the stale cassette reads"),
-            std::fs::read_to_string(path.with_file_name("session.stale.yaml"))
-                .expect("the same file"),
-            "yesterday's fixture survives a transient error"
+            stale.len(),
+            1,
+            "one stale copy, named for the attempt: {stale:?}"
         );
         assert!(
-            CassetteFile::read(&stale).is_ok(),
+            stale[0].to_string_lossy().contains(".stale.")
+                && stale[0].to_string_lossy().ends_with(".yaml"),
+            "under the stem, with the attempt stamp: {}",
+            stale[0].display()
+        );
+        assert_eq!(
+            std::fs::read(&stale[0]).expect("the stale cassette reads"),
+            original,
+            "yesterday's fixture survives a transient error, byte for byte"
+        );
+        assert!(
+            CassetteFile::read(&stale[0]).is_ok(),
             "under its stem, as the cassette it is"
         );
-        assert!(!refused.exists(), "the retirement alone writes no capture");
+        assert!(
+            artifacts(&parent, "session", "refused").is_empty(),
+            "the retirement alone writes no capture"
+        );
 
-        std::fs::rename(&stale, &path)
+        std::fs::rename(&stale[0], &path)
             .expect("the stale copy stands in as the earlier cassette again");
         let session = Recorder::new("openai");
         session
@@ -1710,15 +1759,68 @@ mod tests {
         assert!(result.is_err(), "the incomplete capture is still refused");
         let (outcome, refused_path) = retired.expect("the recorder retired the earlier cassette");
         assert!(matches!(outcome, Earlier::Stale));
-        assert_eq!(refused_path, refused);
-        let written = CassetteFile::read(&refused).expect("the refused capture is a cassette");
+        let written = CassetteFile::read(&refused_path).expect("the refused capture is a cassette");
         assert_eq!(
             written.interactions.len(),
             1,
             "the account of what the session saw, complete enough to read"
         );
-        std::fs::remove_file(&stale).expect("the stale copy goes");
-        std::fs::remove_file(&refused).expect("the refused capture goes");
+        let stamp = refused_path
+            .to_string_lossy()
+            .split(".refused.")
+            .nth(1)
+            .and_then(|rest| rest.strip_suffix(".yaml").map(str::to_string))
+            .expect("the account carries an attempt stamp");
+        let stale = artifacts(&parent, "session", "stale");
+        assert_eq!(stale.len(), 1);
+        assert!(
+            stale[0]
+                .to_string_lossy()
+                .contains(&format!(".stale.{stamp}.yaml")),
+            "the stale copy and the refused account name the same attempt: {} vs {}",
+            stale[0].display(),
+            refused_path.display()
+        );
+
+        // A retry against the same destination after a new fixture published:
+        // the first attempt's account and stale copy both survive, the second
+        // writes its own, and the names alone tell the attempts apart.
+        std::fs::remove_file(&stale[0]).expect("the first stale copy goes");
+        std::fs::write(&path, &original).expect("a new fixture publishes under the name");
+        let retry = Recorder::new("openai");
+        retry
+            .record(&retirement_request(), 200, &[], b"the retry's answer")
+            .expect("the retry's exchange records");
+        retry.refuse_exchange();
+        let (result, retired) = retry.write_or_retire(&path, |error, refused_path| {
+            (retire_earlier(&path, error), refused_path)
+        });
+        assert!(result.is_err());
+        let (_, retry_path) = retired.expect("the retry retired");
+        let retry_path = retry_path.expect("the retry wrote its account");
+        assert!(
+            retry_path.exists(),
+            "and the first attempt's account is untouched: {retry_path:?}"
+        );
+        assert!(
+            refused_path.exists(),
+            "the first account survived the retry: {refused_path:?}"
+        );
+        assert_ne!(
+            refused_path, retry_path,
+            "each attempt writes its own account, stamped for the fixture it acted on"
+        );
+        let accounts = artifacts(&parent, "session", "refused");
+        assert_eq!(
+            accounts.len(),
+            2,
+            "two attempts, two accounts: {accounts:?}"
+        );
+        let stale = artifacts(&parent, "session", "stale");
+        assert_eq!(stale.len(), 1, "the second stale copy: {stale:?}");
+        for artifact in accounts.iter().chain(stale.iter()) {
+            std::fs::remove_file(artifact).expect("the artifact goes");
+        }
 
         let flagged = Recorder::new("openai");
         flagged
@@ -1735,9 +1837,65 @@ mod tests {
             "a secrets refusal leaves no capture on disk, findings or no findings"
         );
         let _ = outcome;
+        assert_eq!(
+            artifacts(&parent, "session", "refused").len(),
+            0,
+            "and no file that recorded the secret is written beside the destination"
+        );
+    }
+
+    #[test]
+    fn a_refused_capture_that_carries_a_secret_writes_no_account() {
+        // The sidecar is the account of a refused session, and the scrub
+        // keeps body text — so a response that carries a credential would
+        // land in it when the real write never reached its scan: a lost
+        // exchange refuses the capture before `scanned_yaml` runs. The
+        // account is scanned the way a publication is, and one that trips
+        // the scan is not written at all.
+        let directory = tempfile::tempdir().expect("a scratch directory writes");
+        let path = directory.path().join("openai").join("secret.yaml");
+        std::fs::create_dir_all(path.parent().expect("the path has a directory"))
+            .expect("the provider directory creates");
+        let session = Recorder::new("openai");
+        session
+            .record(
+                &retirement_request(),
+                200,
+                &[],
+                b"the server echoed: sk-abcdefghijklmnopqrstuvwxyz0123",
+            )
+            .expect("the exchange with the credential records");
+        session.refuse_exchange();
+        let (result, retired) = session.write_or_retire(&path, |error, refused_path| {
+            (retire_earlier(&path, error), refused_path)
+        });
         assert!(
-            !refused.exists(),
-            "and the file that recorded the secret is not written beside the destination"
+            matches!(result, Err(CassetteError::IncompleteCapture { refused: 1 })),
+            "the capture is incomplete, so the write is refused before any scan would run"
+        );
+        let (_, refused_path) = retired.expect("the recorder ran the retirement");
+        assert!(
+            refused_path.is_none(),
+            "and no account is written for a capture whose text carries a secret"
+        );
+        let account = path.with_file_name("secret.refused.yaml");
+        assert!(
+            !account.exists(),
+            "nothing lands on disk for a secret-bearing capture, findings or no findings"
+        );
+        let clean = Recorder::new("openai");
+        clean
+            .record(&retirement_request(), 200, &[], b"a clean answer")
+            .expect("a clean exchange records");
+        clean.refuse_exchange();
+        let (result, retired) = clean.write_or_retire(&path, |error, refused_path| {
+            (retire_earlier(&path, error), refused_path)
+        });
+        assert!(result.is_err());
+        let (_, refused_path) = retired.expect("the recorder ran the retirement");
+        assert!(
+            refused_path.is_some_and(|written| written.exists()),
+            "the control: a clean incomplete capture still writes its account"
         );
     }
 

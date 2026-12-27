@@ -1667,6 +1667,26 @@ impl<C: ApiClient> BareLoop<C> {
                     StopReason::ToolCall
                 }
             }
+            StreamStopReason::PauseTurn => StopReason::EndTurn,
+        }
+    }
+
+    /// The error a turn ends with when the provider paused it mid-way.
+    ///
+    /// The provider returned its server-tool blocks and a `pause_turn`
+    /// stop reason, expecting another request carrying them; this crate
+    /// does not yet issue that continuation, so the run stops here with a
+    /// configuration error that names the stop reason and the tool it was
+    /// served under — the host learns its turn was cut and which tool
+    /// paused it, rather than reading a partial answer as the whole.
+    fn paused_turn_error() -> LoopError {
+        LoopError::PausedTurn {
+            message: "stop reason `pause_turn`: the message carries the server-tool \
+                 blocks the provider ran, and a continuation is a new request with the \
+                 same provider-tool definitions and those blocks in the history; this \
+                 engine does not issue it — disable provider tools for this run, or \
+                 continue the turn with a provider client that does"
+                .to_string(),
         }
     }
 
@@ -3332,6 +3352,19 @@ impl<C: ApiClient> BareLoop<C> {
     /// tokens, and the failed turn's record says which. Every other
     /// turn failure reports zeros, as it always did: the wire carried
     /// nothing to say.
+    /// The stop reason a failed turn reports to observers.
+    ///
+    /// [`StreamStopReason::EndTurn`] for every failure but a paused turn,
+    /// whose own stop reason the provider gave and the host should see on
+    /// the turn-end event — the one failure the provider, not the engine,
+    /// ended the turn with.
+    fn failed_attempt_stop_reason(error: &LoopError) -> StreamStopReason {
+        match error {
+            LoopError::PausedTurn { .. } => StreamStopReason::PauseTurn,
+            _ => StreamStopReason::EndTurn,
+        }
+    }
+
     fn failed_attempt_usage(error: &LoopError) -> TurnUsage {
         match error {
             LoopError::RepetitionDetected {
@@ -3460,13 +3493,8 @@ impl<C: ApiClient> BareLoop<C> {
                 }
                 let failed = e.to_string();
                 let failed_usage = Self::failed_attempt_usage(&e);
-                self.notify_failed_turn(
-                    turn,
-                    &failed,
-                    turn_start,
-                    &failed_usage,
-                    StreamStopReason::EndTurn,
-                );
+                let stop_reason = Self::failed_attempt_stop_reason(&e);
+                self.notify_failed_turn(turn, &failed, turn_start, &failed_usage, stop_reason);
                 return Err(e);
             }
         };

@@ -21385,6 +21385,67 @@ fn supporting_mock_with_one_turn() -> crate::testing::MockApiClient {
         }])
 }
 
+#[cfg(all(feature = "testing", feature = "streaming"))]
+#[tokio::test]
+async fn test_a_paused_turn_fails_by_name_instead_of_completing_on_a_partial_answer() {
+    // With provider tools on, Anthropic can stop a turn with `pause_turn`
+    // and server-tool blocks, expecting another request that carries them.
+    // Nothing here issues that continuation, so the turn must not end as
+    // though the model had finished: the run fails with a configuration
+    // error naming the stop reason, and the host learns its turn was cut.
+    use crate::testing::{MockApiClient, MockResponse, MockToolCall};
+    use crate::tool::provider::ProviderToolDefinition;
+
+    for mode in [TurnMode::Streaming, TurnMode::NonStreaming] {
+        let client = MockApiClient::new("test-model")
+            .with_provider_tool_support()
+            .with_responses(vec![
+                MockResponse {
+                    text: "the search found".to_string(),
+                    tool_call: Some(MockToolCall {
+                        id: "call-1".to_string(),
+                        name: "echo".to_string(),
+                        input: serde_json::json!({ "message": "ping" }),
+                    }),
+                    stop_reason: "tool_use".to_string(),
+                },
+                MockResponse {
+                    text: "a partial answer".to_string(),
+                    tool_call: None,
+                    stop_reason: "pause_turn".to_string(),
+                },
+                MockResponse {
+                    text: "never reached".to_string(),
+                    tool_call: None,
+                    stop_reason: "end_turn".to_string(),
+                },
+            ]);
+        let mut agent = BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config())
+            .with_provider_tools(vec![ProviderToolDefinition::new("web_search_20250305")]);
+        agent.tool_registry().register(EchoTool);
+        agent.set_turn_mode(mode);
+        let error = agent
+            .run("look it up, then answer", &RunConfig::default())
+            .await
+            .expect_err("a paused turn is not a completed one");
+        let crate::error::LoopError::PausedTurn { message } = &error else {
+            panic!("{mode:?}: the paused-turn error, matchable without parsing prose: {error:?}");
+        };
+        assert!(
+            message.contains("pause_turn"),
+            "{mode:?}: the error names the stop reason: {message}"
+        );
+        let sent = match mode {
+            TurnMode::Streaming => agent.client.captured_stream_requests().len(),
+            TurnMode::NonStreaming => agent.client.captured_requests().len(),
+        };
+        assert_eq!(
+            sent, 2,
+            "{mode:?}: the run stopped at the paused turn and never sent the third response"
+        );
+    }
+}
+
 #[cfg(feature = "testing")]
 async fn provider_tools_served_by_one_turn(
     mut agent: BareLoop<crate::testing::MockApiClient>,

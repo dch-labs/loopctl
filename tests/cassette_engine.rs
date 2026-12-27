@@ -740,6 +740,30 @@ fn test_scan_for_secrets_finds_the_shapes_the_harness_missed() {
             "no finding carries the credential itself: {findings:?}"
         );
     }
+    for (text, expected) in [
+        (
+            r#"{"content":"\nBearer abc.def.ghi"}"#,
+            "bearer token present",
+        ),
+        (
+            r#"{"content":"\tBearer abc.def.ghi"}"#,
+            "bearer token present",
+        ),
+        (
+            r#"{"content":"\r\nBearer abc.def.ghi"}"#,
+            "bearer token present",
+        ),
+        (
+            "Authorization: Basic\tdXNlcjpwYXNzd29yZA==",
+            "basic credential present",
+        ),
+    ] {
+        let findings = scan_for_secrets(text);
+        assert!(
+            findings.iter().any(|finding| finding.contains(expected)),
+            "{text:?} should yield {expected:?}: {findings:?}"
+        );
+    }
     for clean in [
         "bearertoken abc",
         "unbearable basic",
@@ -748,6 +772,9 @@ fn test_scan_for_secrets_finds_the_shapes_the_harness_missed() {
         "ghp_short",
         "xoxb-1234567",
         "the basics of it\n",
+        "Give a basic example of the flow",
+        "a basic auth header goes here: Basic short",
+        "this is quite basic really",
     ] {
         assert!(
             scan_for_secrets(clean).is_empty(),
@@ -755,6 +782,47 @@ fn test_scan_for_secrets_finds_the_shapes_the_harness_missed() {
             scan_for_secrets(clean)
         );
     }
+}
+
+#[test]
+fn test_an_escaped_bearer_in_a_json_body_is_refused_at_publication() {
+    // A recorded response body is JSON text, so a newline before a scheme
+    // reaches the file as the two bytes `\\n`. The scan reads the file, and
+    // the publication refuses on it exactly as it would a header: the
+    // credential never lands on disk, and the earlier cassette is removed
+    // rather than renamed, since this is a secrets refusal.
+    let directory = tempfile::tempdir().expect("a scratch directory writes");
+    let path = directory.path().join("openai").join("escaped.yaml");
+    std::fs::create_dir_all(path.parent().expect("the path has a directory"))
+        .expect("the provider directory creates");
+    let recorder = Recorder::new("openai");
+    recorder
+        .record(
+            &TransportRequest {
+                method: Method::Post,
+                url: "https://api.openai.com/v1/chat/completions".to_string(),
+                headers: vec![Header::new("content-type", "application/json")],
+                body: b"{}".to_vec(),
+                deadline: None,
+            },
+            200,
+            &[Header::new("content-type", "application/json")],
+            br#"{"choices":[{"message":{"content":"\nBearer abc.def.ghi"}}]}"#,
+        )
+        .expect("the exchange records");
+    let refused = recorder
+        .write(&path)
+        .expect_err("the escaped credential refuses the write");
+    assert!(
+        matches!(&refused, CassetteError::Secrets(findings) if findings.iter().any(|f| f == "bearer token present")),
+        "as a bearer finding, through the escaped separator: {refused:?}"
+    );
+    assert!(!path.exists(), "and nothing is published");
+    let checked = recorder.finish_checked();
+    assert!(
+        matches!(checked, Err(CassetteError::Secrets(_))),
+        "the checked handoff refuses the same capture"
+    );
 }
 
 #[test]

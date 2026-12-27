@@ -318,7 +318,13 @@ data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"a
 
 "#,
     r#"event: content_block_start
-data: {"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"rust programming language"}}}
+data: {"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"rust "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"programming language\"}"}}
 
 event: content_block_stop
 data: {"type":"content_block_stop","index":0}
@@ -347,10 +353,10 @@ data: {"type":"message_stop"}
 "#
 );
 
-/// A server-tool exchange through the seam becomes two provider events and
-/// the text, in order, and nothing for the loop to dispatch: the blocks are
-/// the provider's own work, carried whole into the history so the next
-/// request can replay them.
+// A server-tool exchange through the seam becomes two provider events and
+// the text, in order, and nothing for the loop to dispatch: the blocks are
+// the provider's own work, carried whole into the history so the next
+// request can replay them.
 #[cfg(feature = "anthropic")]
 #[tokio::test]
 async fn test_server_tool_blocks_become_provider_events_without_dispatch() {
@@ -394,7 +400,10 @@ async fn test_server_tool_blocks_become_provider_events_without_dispatch() {
         .as_provider_event()
         .expect("the first part is the server tool's use");
     assert_eq!(block["id"], "srvtoolu_1", "the block rides verbatim");
-    assert_eq!(block["input"]["query"], "rust programming language");
+    assert_eq!(
+        block["input"]["query"], "rust programming language",
+        "and its input, streamed as fragments after the start, is assembled into the block"
+    );
     assert!(
         message.tool_call_parts().is_empty(),
         "a server tool's blocks are nothing for the loop to dispatch"

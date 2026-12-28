@@ -296,19 +296,16 @@ impl SqliteMemoryStore {
     /// [`rusqlite`](rusqlite).
     fn configure(conn: &mut Connection) -> Result<(), SqliteMemoryError> {
         clear_lock_wait();
-        let _journal: String = conn
-            .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
-            .map_err(SqliteMemoryError::from)?;
-        conn.pragma_update(None, "synchronous", "NORMAL")
-            .map_err(SqliteMemoryError::from)?;
-        conn.execute_batch(CREATE_CORE_TABLE)
-            .map_err(SqliteMemoryError::from)?;
-        conn.execute_batch(CREATE_FTS_TABLE)
-            .map_err(SqliteMemoryError::from)?;
-        conn.execute_batch(CREATE_STAMPS_TABLE)
-            .map_err(SqliteMemoryError::from)?;
-        conn.execute_batch(CREATE_SEQUENCE_TABLE)
-            .map_err(SqliteMemoryError::from)?;
+        let _journal: String = Self::bootstrap(conn, |conn| {
+            conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+        })?;
+        Self::bootstrap(conn, |conn| {
+            conn.pragma_update(None, "synchronous", "NORMAL")
+        })?;
+        Self::bootstrap(conn, |conn| conn.execute_batch(CREATE_CORE_TABLE))?;
+        Self::bootstrap(conn, |conn| conn.execute_batch(CREATE_FTS_TABLE))?;
+        Self::bootstrap(conn, |conn| conn.execute_batch(CREATE_STAMPS_TABLE))?;
+        Self::bootstrap(conn, |conn| conn.execute_batch(CREATE_SEQUENCE_TABLE))?;
         let previous = arm_lock_wait(WRITE_BUSY_TIMEOUT);
         let migration = conn.transaction_with_behavior(TransactionBehavior::Immediate);
         restore_lock_wait(previous);
@@ -330,6 +327,30 @@ impl SqliteMemoryStore {
         Self::seed_generation_sequence(&migration)?;
         migration.commit().map_err(SqliteMemoryError::from)?;
         Ok(())
+    }
+
+    /// Run one bootstrap statement under its own lock-wait budget.
+    ///
+    /// The statements [`configure`](Self::configure) runs before the
+    /// migration arms anything are each given the full write budget and hand
+    /// the thread's deadline back afterwards, so no statement inherits the
+    /// one before it: an unarmed statement's first retry sets a fallback
+    /// deadline in the cell, and a statement that waited most of its budget
+    /// out would leave the next one giving up on its first busy callback —
+    /// a refusal nobody asked for, mid-bootstrap. Arming here is what makes
+    /// each `PRAGMA` and `CREATE` wait as long as the write it is.
+    ///
+    /// # Errors
+    ///
+    /// The statement's own failure, mapped from [`rusqlite`](rusqlite).
+    fn bootstrap<T>(
+        conn: &Connection,
+        statement: impl FnOnce(&Connection) -> Result<T, rusqlite::Error>,
+    ) -> Result<T, SqliteMemoryError> {
+        let previous = arm_lock_wait(WRITE_BUSY_TIMEOUT);
+        let result = statement(conn);
+        restore_lock_wait(previous);
+        result.map_err(SqliteMemoryError::from)
     }
 
     /// Start the generation sequence from the generations already on file,
@@ -3089,6 +3110,41 @@ mod tests {
         assert!(
             until <= Duration::from_millis(60),
             "the armed short budget stands; the fallback did not widen it to five seconds: {until:?}"
+        );
+        restore_lock_wait(None);
+    }
+
+    #[test]
+    fn each_bootstrap_statement_gets_its_own_lock_wait_budget() {
+        // `configure` runs its pragmas and DDL batches before the migration
+        // arms anything. Each one is armed with the full write budget and
+        // hands the thread's deadline back afterwards, so a statement that
+        // spent its wait cannot leave the next one an expired deadline to
+        // give up on at its first busy callback — which is what an unarmed
+        // statement inheriting the residue would do.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let expired = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("the clock reaches a second back");
+        restore_lock_wait(Some(expired));
+        let in_force = SqliteMemoryStore::bootstrap(&conn, |conn| {
+            let deadline = LOCK_DEADLINE.with(std::cell::Cell::get);
+            conn.execute_batch("CREATE TABLE probe (x INTEGER)")?;
+            Ok(deadline)
+        })
+        .expect("the statement runs");
+        let until = in_force
+            .expect("the statement runs under a budget of its own, not the expired residue")
+            .saturating_duration_since(std::time::Instant::now());
+        assert!(
+            until <= WRITE_BUSY_TIMEOUT
+                && until > WRITE_BUSY_TIMEOUT.saturating_sub(Duration::from_secs(1)),
+            "with the full write budget counted from now: {until:?}"
+        );
+        assert_eq!(
+            LOCK_DEADLINE.with(std::cell::Cell::get),
+            Some(expired),
+            "and the deadline the thread had is handed back once the statement answered"
         );
         restore_lock_wait(None);
     }

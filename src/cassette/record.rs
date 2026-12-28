@@ -183,7 +183,11 @@ impl Attempt {
     /// and its stale copy always carry the same stamp. A name is taken by
     /// anything standing at it, `symlink_metadata` rather than `exists`:
     /// a dangling link is nothing to `exists` and would pass the allocator
-    /// only for the write to follow it.
+    /// only for the write to follow it. An account's staging entry —
+    /// `<account>.partial`, which an interrupted write leaves behind —
+    /// counts as taken too, so the next attempt moves on to a stamp it can
+    /// publish under rather than being refused by the name a write that
+    /// never finished had reserved.
     pub(crate) fn unclaimed(path: &Path) -> Self {
         let base = Self::new(
             std::fs::symlink_metadata(path)
@@ -194,7 +198,10 @@ impl Attempt {
             [Artifact::Refused, Artifact::Stale]
                 .into_iter()
                 .filter_map(|artifact| artifact_path(path, artifact, attempt))
-                .any(|named| std::fs::symlink_metadata(&named).is_ok())
+                .any(|named| {
+                    std::fs::symlink_metadata(&named).is_ok()
+                        || std::fs::symlink_metadata(staging_name(&named)).is_ok()
+                })
         };
         let mut attempt = base.clone();
         let mut serial: u32 = 1;
@@ -217,20 +224,65 @@ impl Attempt {
     }
 }
 
-/// Fill the account at `target` with `yaml`, or leave nothing behind.
+/// The name an account is staged under while it is being written.
 ///
-/// The second half of creating an account: the name is taken first, by an
-/// exclusive create, and this is what follows it. A write that fails partway
-/// — the disk filling, the file past a limit — takes the entry with it
-/// before answering `false`, so a refusal never leaves a half-written
-/// account standing at its final name for the notice to disown and the next
-/// attempt to count as taken. Answers whether the account is whole.
-fn finish_account(mut account: std::fs::File, target: &Path, yaml: &[u8]) -> bool {
+/// Beside the account itself — `<account>.partial` — so the staging entry
+/// sits in the destination's own directory and the link that publishes the
+/// account stays on one filesystem. Nothing reads it: it is named here once,
+/// by the writer that creates it and by the allocator that counts it as a
+/// name taken.
+fn staging_name(target: &Path) -> PathBuf {
+    let mut name = target.as_os_str().to_os_string();
+    name.push(".partial");
+    PathBuf::from(name)
+}
+
+/// Publish the account at `target`, whole or not at all.
+///
+/// The account is staged under a name of its own beside the destination and
+/// linked into place once it is complete, so the name an operator reads
+/// never holds half a file: a write that fails, and a run that dies
+/// mid-write alike, leaves only the staging entry — `<account>.partial` —
+/// and never `target`. The link is what publishes it, and a hard link fails
+/// rather than replaces when the name is taken, which is the exclusivity the
+/// attempt allocator promised: a session that lost the name to another
+/// writes no account at all, and the one already there is untouched. The
+/// staging entry goes once the link is in place. Answers whether the account
+/// is published.
+fn publish_account(target: &Path, yaml: &[u8]) -> bool {
+    let staging = staging_name(target);
+    let Ok(account) = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staging)
+    else {
+        return false;
+    };
+    if !finish_account(account, &staging, yaml) {
+        return false;
+    }
+    if std::fs::hard_link(&staging, target).is_err() {
+        let _unused = std::fs::remove_file(&staging);
+        return false;
+    }
+    let _unused = std::fs::remove_file(&staging);
+    true
+}
+
+/// Fill the staged account at `staging` with `yaml`, or leave nothing behind.
+///
+/// The second half of publishing an account: the staging name is taken first,
+/// by an exclusive create, and this is what follows it. A write that fails
+/// partway — the disk filling, the file past a limit — takes the staging
+/// entry with it before answering `false`, so a refusal never leaves a
+/// half-written account for the notice to disown and the next attempt to
+/// count as taken. Answers whether the account is whole.
+fn finish_account(mut account: std::fs::File, staging: &Path, yaml: &[u8]) -> bool {
     if account.write_all(yaml).is_ok() {
         return true;
     }
     drop(account);
-    let _unused = std::fs::remove_file(target);
+    let _unused = std::fs::remove_file(staging);
     false
 }
 
@@ -401,14 +453,16 @@ impl Recorder {
     /// in-memory handoff to replay.
     ///
     /// One read: the refusal count and the exchanges are taken under the
-    /// capture's lock together, and the file is then checked the way
-    /// [`write`](Self::write) checks it before touching a filesystem — its
-    /// serialized text is scanned for secrets — so the file returned is
-    /// exactly the file `write` would have published, at the cost of one
-    /// serialization of the capture, and a host cannot obtain an unscanned
-    /// replay through the checked path: a response body carrying a key is
-    /// refused here with the findings `write` reports. The handoff is both
-    /// of `write`'s checks and nothing more: it does not wait for a send
+    /// capture's lock together, and the file is then scanned the way
+    /// [`write`](Self::write) scans it — its serialized text for secrets —
+    /// so a host cannot obtain an unscanned replay through the checked
+    /// path: a response body carrying a key is refused here with the
+    /// findings `write` reports. The bound a published file must stay under
+    /// is not checked: nothing is read or written, so a capture whose text
+    /// weighs more than a cassette file may is still a capture a replay can
+    /// be built from, and only [`write`](Self::write) — which would have to
+    /// leave that text on a disk — refuses it. The handoff is that scan and
+    /// nothing more: it does not wait for a send
     /// still in flight or a body still open, so a host must settle every
     /// send and drop every body first, or the file it hands over lacks that
     /// exchange and a replay built from it misses it.
@@ -468,6 +522,7 @@ impl Recorder {
             version: FORMAT_VERSION,
             provider: self.provider.clone(),
             interactions,
+            refusals: None,
         }
     }
 
@@ -583,14 +638,14 @@ impl Recorder {
         }
         let target = artifact_path(path, Artifact::Refused, attempt)?;
         let capture = recover_guard(self.capture.lock());
-        let file = self.scrubbed(capture.interactions.clone());
-        let yaml = Self::scanned_yaml(&file).ok()?;
-        let account = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)
-            .ok()?;
-        finish_account(account, &target, yaml.as_bytes()).then_some(target)
+        let mut file = self.scrubbed(capture.interactions.clone());
+        let refused = match error {
+            CassetteError::IncompleteCapture { refused } => *refused,
+            _ => 1,
+        };
+        file.refusals = Some(refused.max(1));
+        let yaml = Self::published_yaml(&file).ok()?;
+        publish_account(&target, yaml.as_bytes()).then_some(target)
     }
 
     /// Whether a write through this recorder has published to `path`.
@@ -616,7 +671,7 @@ impl Recorder {
         let file = self
             .complete_snapshot()
             .map_err(|refused| CassetteError::IncompleteCapture { refused })?;
-        let yaml = Self::scanned_yaml(&file)?;
+        let yaml = Self::published_yaml(&file)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -625,26 +680,53 @@ impl Recorder {
         Ok(())
     }
 
-    /// The scrubbed file as the text [`write`](Self::write) publishes, once
-    /// it has passed every check a published cassette passes.
+    /// The scrubbed file as text, serialized and scanned for secrets.
     ///
-    /// The serialized text is bounded by [`CassetteFile::READ_LIMIT`] first:
-    /// both readers of a cassette refuse a larger file, so a publication
-    /// past the bound would replace a fixture nothing can replay — the
-    /// refusal names the size and the bound, and leaves the destination as
-    /// it was. Then the secret scan reads the text, since a secret can sit
-    /// anywhere in it — inside a response body, which the scrub policy
-    /// keeps. The checked handoff runs both too, so a file handed to replay
-    /// in memory is one a reader would take, and no more.
+    /// What the checked handoff asks: a secret can sit anywhere in the
+    /// text — inside a response body, which the scrub policy keeps — so the
+    /// scan reads it. What it does not ask is how much text there is: the
+    /// bound belongs to the paths that write a file (see
+    /// [`published_yaml`](Self::published_yaml)), and a capture handed over
+    /// in memory is no file.
     ///
     /// # Errors
     ///
     /// [`CassetteError::Parse`] when the file does not serialize;
-    /// [`CassetteError::TooLarge`] when its text exceeds
-    /// [`CassetteFile::READ_LIMIT`];
     /// [`CassetteError::Secrets`] when the text still carries a secret.
     fn scanned_yaml(file: &CassetteFile) -> Result<String, CassetteError> {
-        let yaml = file.to_yaml()?;
+        Self::scanned_text(file.to_yaml()?)
+    }
+
+    /// `yaml` once the secret scan has read it, or the findings it made.
+    ///
+    /// The scan every publication and the checked handoff share: the text as
+    /// it would be written, refused with the violations the scanner names.
+    ///
+    /// # Errors
+    ///
+    /// [`CassetteError::Secrets`] carrying the findings, when there are any.
+    fn scanned_text(yaml: String) -> Result<String, CassetteError> {
+        let violations = scan_for_secrets(&yaml);
+        if violations.is_empty() {
+            Ok(yaml)
+        } else {
+            Err(CassetteError::Secrets(violations))
+        }
+    }
+
+    /// Whether `yaml` is a cassette a reader takes back.
+    ///
+    /// Both readers of a cassette refuse a file past
+    /// [`CassetteFile::READ_LIMIT`], so a publication past the bound would
+    /// replace a fixture nothing can replay. Only the paths that put text on
+    /// a disk ask: a capture handed over in memory is no file, and its
+    /// weight is no reason to refuse it.
+    ///
+    /// # Errors
+    ///
+    /// [`CassetteError::TooLarge`] naming the size and the bound, when the
+    /// text is past it.
+    fn within_the_bound(yaml: &str) -> Result<(), CassetteError> {
         let size = u64::try_from(yaml.len()).unwrap_or(u64::MAX);
         if size > CassetteFile::READ_LIMIT {
             return Err(CassetteError::TooLarge {
@@ -652,12 +734,28 @@ impl Recorder {
                 limit: CassetteFile::READ_LIMIT,
             });
         }
-        let violations = scan_for_secrets(&yaml);
-        if violations.is_empty() {
-            Ok(yaml)
-        } else {
-            Err(CassetteError::Secrets(violations))
-        }
+        Ok(())
+    }
+
+    /// The text a publication writes: the scrubbed file, serialized and
+    /// read the way a reader would take it back.
+    ///
+    /// Everything a cassette on a disk has to pass — it serializes, its text
+    /// stays within [`CassetteFile::READ_LIMIT`], and it carries no secret —
+    /// in the order the errors are cheapest to report: the serialization,
+    /// then the size, then the scan, since scanning text nobody may write is
+    /// work thrown away.
+    ///
+    /// # Errors
+    ///
+    /// [`CassetteError::Parse`] when the file does not serialize;
+    /// [`CassetteError::TooLarge`] when its text exceeds
+    /// [`CassetteFile::READ_LIMIT`];
+    /// [`CassetteError::Secrets`] when the text still carries a secret.
+    fn published_yaml(file: &CassetteFile) -> Result<String, CassetteError> {
+        let yaml = file.to_yaml()?;
+        Self::within_the_bound(&yaml)?;
+        Self::scanned_text(yaml)
     }
 }
 
@@ -1126,12 +1224,13 @@ mod tests {
     }
 
     #[test]
-    fn a_capture_past_the_readers_bound_is_refused_before_any_destination_is_touched() {
+    fn a_capture_past_the_readers_bound_is_refused_on_a_disk_and_taken_in_memory() {
         // Both readers of a cassette refuse a file past READ_LIMIT, so a
         // publication past it would replace the earlier fixture with one
-        // nothing can replay. The writer refuses with the reader's own
-        // error before it stages anything: the earlier cassette stays
-        // under its name, and the checked handoff refuses the same capture.
+        // nothing can replay — the writer refuses with the reader's own error
+        // before it stages anything. The in-memory handoff is no file: the
+        // same capture passes its scan and is handed over whole, and the
+        // bound is the disk's to keep.
         let directory = tempfile::tempdir().expect("a scratch directory writes");
         let path = directory.path().join("openai").join("huge.yaml");
         std::fs::create_dir_all(path.parent().expect("the path has a directory"))
@@ -1148,23 +1247,33 @@ mod tests {
         recorder
             .record(&request(), 200, &[], body.as_bytes())
             .expect("the oversized exchange records");
-        let refused = recorder
+        let handed_over = recorder
             .finish_checked()
-            .expect_err("a capture past the bound is refused");
-        assert!(
-            matches!(
-                &refused,
-                CassetteError::TooLarge { size, limit }
-                    if *size > CassetteFile::READ_LIMIT && *limit == CassetteFile::READ_LIMIT
-            ),
-            "with the reader's own error, naming the size and the bound: {refused:?}"
+            .expect("a capture whose text is past the bound is still a capture in memory");
+        assert_eq!(
+            handed_over.interactions.len(),
+            1,
+            "the handoff hands the whole capture over, scanned and complete"
+        );
+        assert_eq!(
+            handed_over.interactions[0]
+                .then
+                .body
+                .as_deref()
+                .map(str::len),
+            Some(body.len()),
+            "with the response body whole, however much text it is"
         );
         let written = recorder
             .write(&path)
             .expect_err("the write refuses the same capture");
         assert!(
-            matches!(&written, CassetteError::TooLarge { .. }),
-            "and the explicit write too: {written:?}"
+            matches!(
+                &written,
+                CassetteError::TooLarge { size, limit }
+                    if *size > CassetteFile::READ_LIMIT && *limit == CassetteFile::READ_LIMIT
+            ),
+            "with the reader's own error, naming the size and the bound: {written:?}"
         );
         assert_eq!(
             std::fs::read(&path).expect("the destination reads"),
@@ -1276,6 +1385,112 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_account_is_marked_so_no_reader_takes_it_for_a_cassette() {
+        // The account is a record of what a refused session saw, not a
+        // cassette: it lacks every exchange the session refused or lost. The
+        // marker inside the file says so, and the reader refuses it by name
+        // with the error a checked handoff gives an incomplete capture, so a
+        // host that points replay at an account is told what it holds.
+        let directory = tempfile::tempdir().expect("a scratch directory writes");
+        let parent = directory.path().join("openai");
+        std::fs::create_dir_all(&parent).expect("the provider directory creates");
+        let path = parent.join("run.yaml");
+        let recorder = Recorder::new("openai");
+        recorder
+            .record(&request(), 200, &[], b"today's answer")
+            .expect("the exchange records");
+        recorder.refuse_exchange();
+        let attempt = Attempt::unclaimed(&path);
+        let error = CassetteError::IncompleteCapture { refused: 1 };
+        let account = recorder
+            .write_refused_capture(&path, &error, &attempt)
+            .expect("the account is written");
+        let text = std::fs::read_to_string(&account).expect("the account reads");
+        let refused =
+            CassetteFile::parse(&text, "openai").expect_err("an account is no cassette to replay");
+        assert!(
+            matches!(&refused, CassetteError::IncompleteCapture { refused: 1 }),
+            "refused by name, with the count it was written for: {refused:?}"
+        );
+
+        let clean = Recorder::new("openai");
+        clean
+            .record(&request(), 200, &[], b"a clean answer")
+            .expect("the exchange records");
+        clean.write(&path).expect("the cassette publishes");
+        let text = std::fs::read_to_string(&path).expect("the cassette reads");
+        assert!(
+            !text.contains("refusals"),
+            "a cassette names no refusals: {text}"
+        );
+        assert!(
+            CassetteFile::read(&path).is_ok(),
+            "and reads back as the cassette it is"
+        );
+    }
+
+    #[test]
+    fn an_account_is_published_whole_or_not_at_all() {
+        // The account is staged under a name of its own beside the
+        // destination and linked into place once it is complete, so the name
+        // an operator reads never holds half a file — whatever became of the
+        // write — and a name already taken refuses the publication rather
+        // than being replaced.
+        let directory = tempfile::tempdir().expect("a scratch directory writes");
+        let target = directory.path().join("run.refused.1700000000000.yaml");
+        assert!(
+            publish_account(&target, b"the account"),
+            "the account publishes"
+        );
+        assert_eq!(
+            std::fs::read(&target).expect("the account reads"),
+            b"the account",
+            "whole, at the name the notice names"
+        );
+        let partial = directory
+            .path()
+            .join("run.refused.1700000000000.yaml.partial");
+        assert!(
+            std::fs::symlink_metadata(&partial).is_err(),
+            "and the staging entry goes once the account is in place: {}",
+            partial.display()
+        );
+
+        let taken = directory.path().join("taken.refused.1700000000000.yaml");
+        std::fs::write(&taken, b"another session's account").expect("the name is taken");
+        assert!(
+            !publish_account(&taken, b"this session's account"),
+            "a name already taken refuses the publication"
+        );
+        assert_eq!(
+            std::fs::read(&taken).expect("the account reads"),
+            b"another session's account",
+            "and the record that was there is untouched"
+        );
+        let partial = directory
+            .path()
+            .join("taken.refused.1700000000000.yaml.partial");
+        assert!(
+            std::fs::symlink_metadata(&partial).is_err(),
+            "with the staging entry cleaned up: {}",
+            partial.display()
+        );
+
+        let blocked = directory.path().join("blocked.refused.1700000000000.yaml");
+        std::fs::write(staging_name(&blocked), b"a write that never finished")
+            .expect("a staging entry stands where this attempt would stage");
+        assert!(
+            !publish_account(&blocked, b"this session's account"),
+            "a staging name already taken refuses the publication"
+        );
+        assert!(
+            std::fs::symlink_metadata(&blocked).is_err(),
+            "and nothing is put at the account's own name: {}",
+            blocked.display()
+        );
+    }
+
+    #[test]
     fn an_account_whose_write_fails_leaves_nothing_behind() {
         // Creating the account is half the job and the write is the other
         // half. A write that fails partway — the disk filling, the file past
@@ -1364,6 +1579,26 @@ mod tests {
                 named.display()
             );
         }
+
+        // A staging entry an interrupted write left behind is a name taken
+        // too: the next attempt moves on to a stamp it can publish under.
+        let blocked = directory.path().join("openai").join("blocked.yaml");
+        std::fs::write(&blocked, b"a fixture").expect("the destination writes");
+        let own = Attempt::new(
+            std::fs::symlink_metadata(&blocked)
+                .and_then(|metadata| metadata.modified())
+                .ok(),
+        );
+        let partial = artifact_path(&blocked, Artifact::Refused, &own)
+            .map(|named| staging_name(&named))
+            .expect("the destination has a stem");
+        std::fs::write(&partial, b"a write that never finished")
+            .expect("a staging entry stands at the stamp");
+        assert_ne!(
+            Attempt::unclaimed(&blocked),
+            own,
+            "a staging entry standing at the stamp moves the next attempt on"
+        );
 
         #[cfg(unix)]
         {

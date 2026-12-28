@@ -2025,11 +2025,19 @@ mod tests {
         assert!(result.is_err(), "the incomplete capture is still refused");
         let (outcome, refused_path) = retired.expect("the recorder retired the earlier cassette");
         assert!(matches!(outcome, Earlier::Stale));
-        let written = CassetteFile::read(&refused_path).expect("the refused capture is a cassette");
-        assert_eq!(
-            written.interactions.len(),
-            1,
-            "the account of what the session saw, complete enough to read"
+        let refused_read = CassetteFile::read(&refused_path)
+            .expect_err("the account is marked as one, and no reader takes it for a cassette");
+        assert!(
+            matches!(
+                &refused_read,
+                CassetteError::IncompleteCapture { refused: 1 }
+            ),
+            "refused by name, with the count the account was written for: {refused_read:?}"
+        );
+        let account = std::fs::read_to_string(&refused_path).expect("the account reads");
+        assert!(
+            account.contains("today's answer"),
+            "and the account of what the session saw is still in it: {account}"
         );
         let stamp = refused_path
             .to_string_lossy()

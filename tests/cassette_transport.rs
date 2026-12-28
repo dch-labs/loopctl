@@ -1953,17 +1953,23 @@ async fn test_a_session_whose_every_exchange_was_refused_retires_the_earlier_cas
         1,
         "yesterday's fixture is not lost to a transient, non-secret refusal"
     );
-    let refused = CassetteFile::read(
-        artifacts
-            .iter()
-            .find(|candidate| candidate.to_string_lossy().contains(".refused."))
-            .expect("the refused account sits beside it, stamped for the same attempt"),
-    )
-    .expect("the refused session's account is written beside it");
-    assert_eq!(
-        refused.interactions.len(),
-        0,
-        "every exchange was refused, so the account records nothing — but it exists"
+    let account_path = artifacts
+        .iter()
+        .find(|candidate| candidate.to_string_lossy().contains(".refused."))
+        .expect("the refused account sits beside it, stamped for the same attempt");
+    let refused = CassetteFile::read(account_path)
+        .expect_err("the account is marked as one, and no reader takes it for a cassette");
+    assert!(
+        matches!(
+            &refused,
+            loopctl::cassette::CassetteError::IncompleteCapture { refused: 1 }
+        ),
+        "refused by name, with the count it was written for: {refused:?}"
+    );
+    let text = std::fs::read_to_string(account_path).expect("the account reads");
+    assert!(
+        text.contains("interactions: []"),
+        "every exchange was refused, so the account records nothing — but it exists: {text}"
     );
 }
 

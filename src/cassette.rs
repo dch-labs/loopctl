@@ -43,6 +43,7 @@
 //!     version: FORMAT_VERSION,
 //!     provider: "openai".to_string(),
 //!     interactions: Vec::new(),
+//!     refusals: None,
 //! };
 //! let yaml = file.to_yaml().expect("a cassette serializes");
 //! assert_eq!(

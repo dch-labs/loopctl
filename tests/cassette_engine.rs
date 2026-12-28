@@ -160,6 +160,7 @@ fn test_cassette_read_refuses_a_file_past_the_bound_without_reading_it() {
         version: FORMAT_VERSION,
         provider: "gemini".to_string(),
         interactions: Vec::new(),
+        refusals: None,
     };
     std::fs::write(&path, cassette.to_yaml().expect("serializes")).expect("a cassette writes");
     let handle = std::fs::OpenOptions::new()
@@ -199,6 +200,7 @@ fn test_cassette_read_takes_a_file_at_the_bound_whole() {
         version: FORMAT_VERSION,
         provider: "gemini".to_string(),
         interactions: Vec::new(),
+        refusals: None,
     };
     let text = cassette.to_yaml().expect("serializes");
     let padding = CassetteFile::READ_LIMIT.saturating_sub(text.len() as u64) as usize;
@@ -251,6 +253,7 @@ fn test_cassette_round_trips_through_yaml() {
                 },
             },
         ],
+        refusals: None,
     };
     let yaml = file.to_yaml().expect("a cassette serializes");
     assert_eq!(
@@ -304,6 +307,7 @@ fn test_find_matches_body_bytes_and_query_order_insensitively() {
             None,
             "ok",
         )],
+        refusals: None,
     });
 
     let reordered = post(
@@ -414,6 +418,7 @@ fn test_a_recorded_wildcard_accept_is_satisfied_by_no_accept_header() {
             None,
             "ok",
         )],
+        refusals: None,
     });
     let mut without = post(
         "https://x/v1/chat/completions",
@@ -453,6 +458,7 @@ fn test_find_requires_recorded_contract_headers_by_presence() {
             None,
             "ok",
         )],
+        refusals: None,
     });
     let body = "{}";
     let present = post(
@@ -584,6 +590,7 @@ fn test_scrub_replaces_credentials_and_drops_other_headers() {
         version: FORMAT_VERSION,
         provider: "anthropic".to_string(),
         interactions,
+        refusals: None,
     };
     let when = &scrubbed.interactions[0].when;
     assert_eq!(
@@ -1132,6 +1139,7 @@ fn test_body_mismatch_counts_only_the_candidates_whose_headers_matched() {
                 "third",
             ),
         ],
+        refusals: None,
     });
     let request = post(
         "https://x/v1/messages",
@@ -1276,6 +1284,7 @@ fn test_a_binary_candidate_is_skipped_so_a_text_exchange_on_the_same_route_repla
         version: FORMAT_VERSION,
         provider: "anthropic".to_string(),
         interactions: vec![binary, text],
+        refusals: None,
     });
     let request = post(
         "https://x/v1/messages",
@@ -1297,6 +1306,7 @@ fn test_a_binary_candidate_is_skipped_so_a_text_exchange_on_the_same_route_repla
         version: FORMAT_VERSION,
         provider: "anthropic".to_string(),
         interactions: vec![only_binary],
+        refusals: None,
     });
     assert_eq!(
         index.find(&post(
@@ -1502,6 +1512,7 @@ fn test_a_recorded_empty_request_body_is_matched_byte_for_byte_while_an_omitted_
         version: FORMAT_VERSION,
         provider: "openai".to_string(),
         interactions: vec![handwritten],
+        refusals: None,
     });
     assert!(
         index

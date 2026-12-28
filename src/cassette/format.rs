@@ -224,11 +224,12 @@ pub struct Interaction {
 /// A cassette as the engine reads and writes it: the interactions plus the
 /// framing a written file names.
 ///
-/// Serialized as a mapping of `version`, `provider`, and `interactions`;
-/// a field outside those three fails to parse, since the format knows no
-/// other. A bare sequence — the committed fixtures' framing — parses too,
-/// with [`FORMAT_VERSION`] implied and the provider taken from the
-/// directory the file sits in.
+/// Serialized as a mapping of `version`, `provider`, and `interactions` —
+/// and `refusals` on the account of a refused session, and nothing else: a
+/// field outside those fails to parse, since the format knows no other. A
+/// bare sequence — the committed fixtures' framing — parses too, with
+/// [`FORMAT_VERSION`] implied and the provider taken from the directory the
+/// file sits in.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CassetteFile {
@@ -258,6 +259,26 @@ pub struct CassetteFile {
     /// The first matching interaction wins a replay, as the harness's first
     /// registered mock does.
     pub interactions: Vec<Interaction>,
+
+    /// How many exchanges the session that wrote this file refused or lost,
+    /// when the file is the account of a refused publication.
+    ///
+    /// The recorder writes the account of a session whose publication it
+    /// refused beside the destination — the scrubbed, scanned exchanges the
+    /// session held — as `<stem>.refused.<attempt>.yaml`, and that file is a
+    /// record of what the session saw, not a cassette: it lacks every
+    /// exchange the session refused or lost, and a replay built from it
+    /// would miss one only when a request went looking for it. This field is
+    /// the marker that says so in the file itself, and [`parse`](Self::parse)
+    /// refuses a file that carries it with
+    /// [`CassetteError::IncompleteCapture`] — the refusal a checked handoff
+    /// gives a capture with an exchange missing — so an account cannot be
+    /// loaded as a fixture by naming it.
+    ///
+    /// `None` in every cassette this engine writes and in every fixture,
+    /// those written before the field existed included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusals: Option<usize>,
 }
 
 /// Why a cassette could not be read, written, or replayed.
@@ -437,7 +458,9 @@ impl CassetteFile {
     /// [`READ_LIMIT`](Self::READ_LIMIT); [`CassetteError::Parse`] when the
     /// text is neither framing or names a field the format does not define;
     /// [`CassetteError::Version`] when the file names a version other than
-    /// [`FORMAT_VERSION`].
+    /// [`FORMAT_VERSION`]; [`CassetteError::IncompleteCapture`] when the
+    /// file is the account of a refused session — its `refusals` marker —
+    /// which is a record of what a session saw and not a cassette.
     pub fn read(path: impl AsRef<Path>) -> Result<Self, CassetteError> {
         let path = path.as_ref();
         let text = read_within(path, Self::READ_LIMIT)?;
@@ -457,7 +480,8 @@ impl CassetteFile {
     ///
     /// [`CassetteError::Parse`] for any shape or field outside the format;
     /// [`CassetteError::Version`] for a version other than
-    /// [`FORMAT_VERSION`].
+    /// [`FORMAT_VERSION`]; [`CassetteError::IncompleteCapture`] for the
+    /// account of a refused session, which is no cassette to replay.
     pub fn parse(text: &str, directory_provider: &str) -> Result<Self, CassetteError> {
         let document: serde_yaml_ng::Value = serde_yaml_ng::from_str(text)?;
         let file = if document.is_sequence() {
@@ -465,6 +489,7 @@ impl CassetteFile {
                 version: FORMAT_VERSION,
                 provider: directory_provider.to_string(),
                 interactions: serde_yaml_ng::from_value(document)?,
+                refusals: None,
             }
         } else {
             serde_yaml_ng::from_value(document)?
@@ -474,6 +499,9 @@ impl CassetteFile {
                 found: file.version,
                 supported: FORMAT_VERSION,
             });
+        }
+        if let Some(refused) = file.refusals {
+            return Err(CassetteError::IncompleteCapture { refused });
         }
         Ok(file)
     }

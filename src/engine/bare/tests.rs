@@ -20665,6 +20665,50 @@ async fn a_client_without_model_overrides_keeps_a_document_turn_unbound() {
     }
 }
 
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn a_turn_with_no_document_names_the_model_it_resolved_on_the_options() {
+    // The snapshot a paused turn hands a host records the model the call was
+    // served as. A request naming no model is built by the client under
+    // whatever default it holds at that moment, and another holder can change
+    // that default while the turn waits — so a client that honours a
+    // per-request model is handed the resolved name on every turn, document
+    // or not: what the provider is asked for is what the snapshot records. A
+    // client that cannot name one keeps the request as it came.
+    for mode in [TurnMode::Streaming, TurnMode::NonStreaming] {
+        let (client, _, _) = modality_client("unreported-model", None);
+        client.inner.add_text_response("answered");
+        let served_models = client.served_models();
+        let mut agent = BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config());
+        agent.set_turn_mode(mode);
+        agent
+            .run("no document here", &RunConfig::default())
+            .await
+            .expect("the turn is served");
+        assert_eq!(
+            served_models.lock().unwrap().as_slice(),
+            [Some("unreported-model".to_string())],
+            "{mode:?}: the request names the model the turn resolved, though it carried no document"
+        );
+
+        let (client, _, _) = modality_client("unreported-model", None);
+        client.inner.add_text_response("answered");
+        let served_models = client.served_models();
+        let client = client.without_model_override_support();
+        let mut agent = BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config());
+        agent.set_turn_mode(mode);
+        agent
+            .run("no document here", &RunConfig::default())
+            .await
+            .expect("the turn is served");
+        assert_eq!(
+            served_models.lock().unwrap().as_slice(),
+            [None],
+            "{mode:?}: a client that cannot name a model per request keeps the request as it came"
+        );
+    }
+}
+
 /// A tool that offers a document to the run's steering slot while its
 /// call is in flight, so the turn after it would carry the document.
 struct SteeringDocumentTool {

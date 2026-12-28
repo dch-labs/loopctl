@@ -21441,6 +21441,7 @@ async fn test_a_paused_turn_fails_by_name_instead_of_completing_on_a_partial_ans
             message,
             response,
             usage,
+            request,
         } = &error
         else {
             panic!("{mode:?}: the paused-turn error, matchable without parsing prose: {error:?}");
@@ -21463,6 +21464,31 @@ async fn test_a_paused_turn_fails_by_name_instead_of_completing_on_a_partial_ans
             *usage,
             Some(crate::stream::Usage::new(50, 25)),
             "{mode:?}: and the usage the provider billed for the paused turn"
+        );
+        let sent_request = match mode {
+            TurnMode::Streaming => agent.client.captured_stream_requests().pop(),
+            TurnMode::NonStreaming => agent.client.captured_requests().pop(),
+        }
+        .expect("the paused call was sent");
+        assert_eq!(
+            request.messages, sent_request.messages,
+            "{mode:?}: the error carries the very conversation the provider was sent, transient context and retrieved memory included"
+        );
+        assert_eq!(
+            request.tools, sent_request.tools,
+            "{mode:?}: with the tool surface the turn advertised"
+        );
+        assert_eq!(
+            request.system, sent_request.system,
+            "{mode:?}: and the system prompt that rode above it"
+        );
+        assert!(
+            request
+                .provider_tools
+                .iter()
+                .any(|tool| tool.kind == "web_search_20250305"),
+            "{mode:?}: the provider-native tools a continuation must repeat: {:?}",
+            request.provider_tools
         );
         let records = trajectory.records();
         let paused = records
@@ -21496,10 +21522,17 @@ fn a_paused_turn_s_failed_end_reports_the_provider_s_stop_reason_and_usage() {
     // reports zeros, as every failure without one does.
     use crate::testing::MockApiClient;
 
+    let request = || {
+        Box::new(crate::api::SentRequest::new(
+            crate::api::StreamRequest::new(vec![crate::message::Message::user("partial")]),
+            &crate::structured::RequestOptions::default(),
+        ))
+    };
     let reported = crate::error::LoopError::PausedTurn {
         message: "stop reason `pause_turn`".to_string(),
         response: Box::new(crate::message::Message::user("partial")),
         usage: Some(crate::stream::Usage::new(50, 25)),
+        request: request(),
     };
     assert_eq!(
         BareLoop::<MockApiClient>::failed_attempt_stop_reason(&reported),
@@ -21516,6 +21549,7 @@ fn a_paused_turn_s_failed_end_reports_the_provider_s_stop_reason_and_usage() {
         message: "stop reason `pause_turn`".to_string(),
         response: Box::new(crate::message::Message::user("partial")),
         usage: None,
+        request: request(),
     };
     let usage = BareLoop::<MockApiClient>::failed_attempt_usage(&unreported);
     assert_eq!(

@@ -343,6 +343,20 @@ pub struct BareLoop<C: ApiClient> {
     /// cleared; empty on every loop that was not resumed.
     deferred_tallies: Option<crate::budget::BudgetTallies>,
 
+    /// The failure an ask that expired unanswered owes the run.
+    ///
+    /// Filled where the expiry is resolved — behind `&self`, hence the
+    /// mutex — when [`AskTimeoutPolicy::Fail`] is the policy, and taken by
+    /// [`dispatch_and_record`](Self::dispatch_and_record) once the batch has
+    /// settled. Under `Fail` the expired call still answers with a result
+    /// naming the expiry, so the batch completes and every sibling result
+    /// reaches the conversation; the run then stops with the failure the
+    /// policy names, and what the sibling tools did stays in the history a
+    /// host retries from.
+    ///
+    /// [`AskTimeoutPolicy::Fail`]: crate::engine::AskTimeoutPolicy::Fail
+    ask_expiry_failure: std::sync::Mutex<Option<LoopError>>,
+
     /// Steering a checkpoint carried, for the first resumed turn.
     ///
     /// Held here rather than injected at once, so the first turn's
@@ -1486,6 +1500,7 @@ impl<C: ApiClient> BareLoop<C> {
             cancelled: Arc::new(CancelSignal::new()),
             pause: Arc::new(crate::cancel::PauseSignal::new()),
             deferred_tallies: None,
+            ask_expiry_failure: std::sync::Mutex::new(None),
             deferred_steering: Vec::new(),
             resumed_phase: ResumedPhase::No,
             constructing: false,
@@ -1687,12 +1702,14 @@ impl<C: ApiClient> BareLoop<C> {
             message: "stop reason `pause_turn`: the message carries the server-tool \
                  blocks the provider ran, and a continuation is a new request with the \
                  same provider-tool definitions and those blocks in the history; this \
-                 engine does not issue it — the response rides this error, so a host \
-                 that wants the turn continued sends that request itself, or disables \
-                 provider tools for the run"
-                .to_string(),
+                 engine does not issue it — the request and the response ride this \
+                 error, so a host that wants the turn continued repeats that request \
+                 with those blocks in the history, or disables provider tools for the \
+                 run"
+            .to_string(),
             response: Box::new(served.message),
             usage: served.usage,
+            request: Box::new(served.request),
         }
     }
 
@@ -2133,6 +2150,7 @@ impl<C: ApiClient> BareLoop<C> {
             cancelled: Arc::new(CancelSignal::new()),
             pause: Arc::new(crate::cancel::PauseSignal::new()),
             deferred_tallies: None,
+            ask_expiry_failure: std::sync::Mutex::new(None),
             deferred_steering: Vec::new(),
             resumed_phase: ResumedPhase::No,
             constructing: false,
@@ -2274,6 +2292,7 @@ impl<C: ApiClient> BareLoop<C> {
             cancelled: Arc::new(CancelSignal::new()),
             pause: Arc::new(crate::cancel::PauseSignal::new()),
             deferred_tallies: None,
+            ask_expiry_failure: std::sync::Mutex::new(None),
             deferred_steering: Vec::new(),
             resumed_phase: ResumedPhase::No,
             constructing: false,
@@ -3071,7 +3090,10 @@ impl<C: ApiClient> BareLoop<C> {
         let result = self.dispatch_tools(tool_calls, positions, turn).await;
         let turn_duration = self.managers.clock().elapsed_since(accounting.start);
         match result {
-            Ok(results) => Ok(results.len()),
+            Ok(results) => match self.take_ask_expiry_failure() {
+                Some(failure) => Err(failure),
+                None => Ok(results.len()),
+            },
             Err(e) => {
                 let err_str = e.to_string();
                 self.notify_turn_end(&TurnEnd {
@@ -3094,6 +3116,18 @@ impl<C: ApiClient> BareLoop<C> {
                 Err(e)
             }
         }
+    }
+
+    /// The failure a settled ask expiry owes the run, if one is owed.
+    ///
+    /// Reads and clears the slot [`park_hook_ask`](Self::park_hook_ask)
+    /// fills under [`AskTimeoutPolicy::Fail`]: the batch settles first, so
+    /// the results of the calls beside the expired one are committed, and
+    /// the run stops with the failure once they are.
+    ///
+    /// [`AskTimeoutPolicy::Fail`]: crate::engine::AskTimeoutPolicy::Fail
+    fn take_ask_expiry_failure(&mut self) -> Option<LoopError> {
+        crate::error::recover_guard(self.ask_expiry_failure.lock()).take()
     }
 
     /// Build the tool-result part for one dispatch result.
@@ -3494,6 +3528,7 @@ impl<C: ApiClient> BareLoop<C> {
             usage,
             stop_reason: stream_stop,
             transport_fallback,
+            request: _,
         } = match turn_outcome {
             Ok(serving) => serving,
             Err(e) => {

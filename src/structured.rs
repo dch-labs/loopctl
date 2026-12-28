@@ -426,7 +426,14 @@ pub struct RequestOptions {
 ///
 /// The enum is `#[non_exhaustive]`: a later level widens it in a minor
 /// release, so out-of-crate consumers match with a wildcard arm.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// A level serializes as its own name in snake case — `"none"`,
+/// `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` — which
+/// is how a [`SentRequest`](crate::api::SentRequest) records the one a
+/// paused turn asked for; a name a build does not know fails to
+/// deserialize rather than reading as another level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ThinkingEffort {
     /// Thinking off — the ladder's explicit bottom rung.
@@ -1320,6 +1327,33 @@ mod tests {
     use super::*;
     use std::future::Future;
     use std::pin::Pin;
+
+    #[test]
+    fn a_thinking_effort_serializes_as_its_own_name_and_reads_back() {
+        // A paused turn's request records the level it asked for, so the
+        // enum has a wire spelling of its own: the variant's name in snake
+        // case, the same word each provider's label is built from. A name no
+        // build knows fails to read rather than landing on another level.
+        for (effort, spelled) in [
+            (ThinkingEffort::None, "\"none\""),
+            (ThinkingEffort::Minimal, "\"minimal\""),
+            (ThinkingEffort::Low, "\"low\""),
+            (ThinkingEffort::Medium, "\"medium\""),
+            (ThinkingEffort::High, "\"high\""),
+            (ThinkingEffort::Xhigh, "\"xhigh\""),
+            (ThinkingEffort::Max, "\"max\""),
+        ] {
+            let json = serde_json::to_string(&effort).expect("a level serializes");
+            assert_eq!(json, spelled, "the level spells its own name");
+            let back: ThinkingEffort =
+                serde_json::from_str(&json).expect("and reads back as itself");
+            assert_eq!(back, effort);
+        }
+        assert!(
+            serde_json::from_str::<ThinkingEffort>("\"turbo\"").is_err(),
+            "a level a build does not know is refused, never read as another"
+        );
+    }
 
     #[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq)]
     struct Action {

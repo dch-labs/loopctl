@@ -648,30 +648,6 @@ pub fn scrub(interactions: &mut [Interaction]) {
     apply_id_renames(interactions, &renames);
 }
 
-/// Whether a scheme at `at` stands at the start of its own word.
-///
-/// True at the start of the text, after any byte that is not a word
-/// character, and after a two-byte escape — `\n`, `\t`, `\r` — whose
-/// letter is a word character to a naive check but is how a quoted JSON
-/// or YAML string writes the whitespace that ended the previous word.
-/// `unbearable` fails here; `\nbearer` passes.
-fn scheme_delimited_before(lowercase: &str, at: usize) -> bool {
-    let bytes = lowercase.as_bytes();
-    let Some(before) = at.checked_sub(1) else {
-        return true;
-    };
-    let Some(&b) = bytes.get(before) else {
-        return true;
-    };
-    if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
-        return matches!(
-            (before.checked_sub(1).and_then(|at| bytes.get(at)), b),
-            (Some(b'\\'), b'n' | b't' | b'r')
-        );
-    }
-    true
-}
-
 /// Where the credential after an authentication scheme starts, if one does.
 ///
 /// A scheme names a credential only when whitespace separates them: real
@@ -711,11 +687,13 @@ fn scheme_whitespace_then(lowercase: &str, at: usize) -> Option<usize> {
 /// standard base64 of a user name and a password with a colon between
 /// them, so the run is a credential only when it decodes to that shape: a
 /// whole number of four-character groups, padding at the end alone, and a
-/// decoded `:` with at least one byte ahead of it as the user name.
-/// `dTpw` — `u:p` — is a credential at four characters, while `example`
-/// and `authentication` are words a sentence's `basic` sits beside: one
-/// is no whole group and neither decodes to a colon. A run that is no
-/// base64 at all is the word in a sentence, and not a finding.
+/// decoded `:`. A user name may be empty — `OnNlY3JldA==` is `:secret`,
+/// the password-only form a host sends when it has only a token — so the
+/// colon counts at any offset. `dTpw` — `u:p` — is a credential at four
+/// characters, while `example` and `authentication` are words a
+/// sentence's `basic` sits beside: one is no whole group and neither
+/// decodes to a colon. A run that is no base64 at all is the word in a
+/// sentence, and not a finding.
 /// The run is measured on the folded text and read from `text`, as it
 /// came: the scheme is matched without case, but a base64 payload is not —
 /// `dTpw` and `dtpw` decode to different bytes.
@@ -734,10 +712,7 @@ fn basic_credential_at(lowercase: &str, text: &str, at: usize) -> bool {
     let Some(decoded) = base64_decoded(run) else {
         return false;
     };
-    decoded
-        .iter()
-        .position(|byte| *byte == b':')
-        .is_some_and(|colon| colon > 0)
+    decoded.contains(&b':')
 }
 
 /// `run` as the bytes standard base64 decodes it to, `None` when it is no
@@ -814,8 +789,11 @@ fn base64_sextet(byte: u8) -> Option<u8> {
 /// payload coincidence, not a credential. A key shape at the start of its
 /// token is a finding at any length, because a real credential always
 /// arrives delimited (a JSON value, a header, a query parameter), never as
-/// the tail of a longer word. A `bearer` or `basic` scheme counts with real
-/// whitespace after it or with the `\n`/`\t`/`\r` a quoted JSON or YAML
+/// the tail of a longer word. That boundary is the key shapes' alone: a
+/// `bearer` or `basic` word is a finding wherever it stands, since a
+/// credential after `x_bearer` is as real as one after a space, and the
+/// bare word is what the harness's scanner matched. A scheme counts with
+/// real whitespace after it or with the `\n`/`\t`/`\r` a quoted JSON or YAML
 /// string writes in its place — a header value may legally carry a tab,
 /// and a JSON body carries every newline escaped, so a needle that
 /// assumed a literal space missed both. The whole run of separators is
@@ -846,7 +824,6 @@ pub fn scan_for_secrets(text: &str) -> Vec<String> {
         let mut from = 0;
         while let Some(found) = lowercase.get(from..).and_then(|rest| rest.find(scheme)) {
             let after = from.saturating_add(found).saturating_add(scheme.len());
-            let delimited = scheme_delimited_before(&lowercase, after.saturating_sub(scheme.len()));
             let Some(token_start) = scheme_whitespace_then(&lowercase, after) else {
                 from = after;
                 continue;
@@ -856,7 +833,7 @@ pub fn scan_for_secrets(text: &str) -> Vec<String> {
             } else {
                 true
             };
-            if delimited && credential {
+            if credential {
                 violations.push(format!("{what} present"));
                 break;
             }

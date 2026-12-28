@@ -784,23 +784,24 @@ fn test_scan_for_secrets_finds_the_shapes_the_harness_missed() {
     }
 }
 
-/// The gate on the two authentication schemes as cases: every spelling of
-/// the separator and of the credential, and the prose a `basic` in a
-/// sentence must not trip over.
-///
-/// One table, so a fix for one spelling has to keep the others green — the
-/// gate has lost a spelling in each round it was reviewed: a word boundary,
-/// an escaped separator, a doubled space, and a credential shorter than the
-/// length floor once used to keep prose out.
 #[test]
 fn test_a_scheme_credential_is_found_however_the_separator_and_credential_are_spelled() {
+    // One table for the scheme gate: every spelling of the separator and of
+    // the credential, and the prose a `basic` in a sentence must not trip
+    // over. A fix for one spelling has to keep the others green.
     for (text, expected) in [
         ("Authorization: Bearer x", "bearer token present"),
         ("Authorization: Bearer\tx", "bearer token present"),
         (r#"{"content":"\nBearer x"}"#, "bearer token present"),
         ("Authorization: Bearer  x", "bearer token present"),
+        ("x_bearer abc.def.ghi", "bearer token present"),
+        ("2bearer abc.def.ghi", "bearer token present"),
         (
             "authorization: Basic dXNlcjpwYXNz",
+            "basic credential present",
+        ),
+        (
+            "authorization: Basic OnNlY3JldA==",
             "basic credential present",
         ),
         (

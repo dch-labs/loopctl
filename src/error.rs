@@ -695,15 +695,6 @@ pub enum LoopError {
         retry_after: Option<std::time::Duration>,
     },
 
-    /// A memory backend refused an operation because another writer
-    /// holds its lock, and the wait for it ran out.
-    ///
-    /// Contention, not damage: the store is intact and the same
-    /// operation succeeds once the other writer lets go. A host that
-    /// retries with backoff matches this variant where it would parse
-    /// [`Memory`](Self::Memory)'s text otherwise; the engine itself
-    /// treats it like any memory failure, since whether a retry is in
-    /// order depends on what the host was doing.
     /// The provider paused the turn and expects a continuation this
     /// engine does not issue.
     ///
@@ -712,12 +703,13 @@ pub enum LoopError {
     /// another request carrying them. The engine stops the run here
     /// rather than completing on a partial answer that reads as whole,
     /// and a host that wants the turn continued drives that request itself
-    /// from [`response`](Self::PausedTurn::response) — the message the
+    /// from [`request`](Self::PausedTurn::request) — what the paused call
+    /// sent, transient context, tool surface and provider tools included —
+    /// beside [`response`](Self::PausedTurn::response), the message the
     /// provider returned, server-tool blocks and all, exactly as the
-    /// observer-facing turn would have carried it — beside the same
-    /// provider-tool definitions. The provider was already billed for the
-    /// tokens it reported, so `usage` carries them and the failed turn's
-    /// end event counts them. Distinct from
+    /// observer-facing turn would have carried it. The provider was already
+    /// billed for the tokens it reported, so `usage` carries them and the
+    /// failed turn's end event counts them. Distinct from
     /// [`Config`](Self::Config) so a host can match it without parsing
     /// prose, and paired with
     /// [`StreamStopReason::PauseTurn`](crate::stream::StreamStopReason::PauseTurn)
@@ -751,6 +743,17 @@ pub enum LoopError {
         /// failed-turn event reports it, and a host that continues the
         /// turn itself can count it against the same budget.
         usage: Option<crate::stream::Usage>,
+
+        /// The request that produced the paused response, as it was sent.
+        ///
+        /// The conversation after the transient contributors and retrieved
+        /// memory were folded in, the system prompt, the tool surface the
+        /// turn advertised, the model, the thinking effort, and the
+        /// provider-native tools — carried because rebuilding any of them
+        /// from the current inputs can omit policy context or select a
+        /// different surface, and a continuation is only a continuation of
+        /// the request the provider actually paused on.
+        request: Box<crate::api::SentRequest>,
     },
 
     /// A memory backend refused an operation because another writer

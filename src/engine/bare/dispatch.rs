@@ -1394,13 +1394,25 @@ impl<C: ApiClient> BareLoop<C> {
                         skipped.is_error = false;
                         Ok(HookAskResolution::Denied(skipped))
                     }
-                    AskTimeoutPolicy::Fail => Err(LoopError::UserInputRequired {
-                        message: format!(
-                            "the ask for tool '{}' expired unanswered; the run stops rather than \
-                             guessing the answer",
-                            tc.tool
-                        ),
-                    }),
+                    AskTimeoutPolicy::Fail => {
+                        let failure = LoopError::UserInputRequired {
+                            message: format!(
+                                "the ask for tool '{}' expired unanswered; the run stops rather \
+                                 than guessing the answer",
+                                tc.tool
+                            ),
+                        };
+                        let denied = Self::ask_denied_result(
+                            tc,
+                            &format!(
+                                "Permission ask expired unanswered for tool '{}'; the run stops here",
+                                tc.tool
+                            ),
+                        );
+                        *crate::error::recover_guard(self.ask_expiry_failure.lock()) =
+                            Some(failure);
+                        Ok(HookAskResolution::Denied(denied))
+                    }
                 }
             }
             Parked::Cancelled => {

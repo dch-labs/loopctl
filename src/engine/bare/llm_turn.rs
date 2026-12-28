@@ -67,6 +67,16 @@ pub(super) struct TurnServing {
     /// `true` only on the handler's last-chance fallback path; counted by
     /// [`Run::transport_fallback_count`](crate::engine::core::Run::transport_fallback_count).
     pub(super) transport_fallback: bool,
+
+    /// The request this turn was sent as.
+    ///
+    /// The conversation after the transient contributors and retrieved
+    /// memory were folded in, the system prompt, the tool surface this turn
+    /// advertised, and the options that shaped the call — carried so a turn
+    /// the provider paused can hand a host the very request to continue
+    /// with, rather than one rebuilt from current inputs, which may omit
+    /// policy context or select another tool surface.
+    pub(super) request: crate::api::SentRequest,
 }
 
 impl<C: ApiClient> BareLoop<C> {
@@ -525,6 +535,7 @@ impl<C: ApiClient> BareLoop<C> {
         };
         let options = self.options_naming_the_checked_model(options, &served, lookup.is_some());
         let request = self.build_turn_request(messages, tools);
+        let carried = options.clone();
         let budget = RequestBudget::after_lookup(lookup, self.turn_timeout());
         if budget.exhausted() {
             let error = budget.expired_unless_cancelled(&self.cancelled);
@@ -562,6 +573,7 @@ impl<C: ApiClient> BareLoop<C> {
                     usage: response.usage,
                     stop_reason: response.stop_reason,
                     transport_fallback: false,
+                    request: crate::api::SentRequest::new(request, &carried),
                 })
             }
             Err(e) => Err(self.record_turn_failure(turn, e, &served)),
@@ -640,6 +652,7 @@ impl<C: ApiClient> BareLoop<C> {
             .await?;
         let options = self.options_naming_the_checked_model(options, &served, lookup.is_some());
         let request = self.build_turn_request(messages, tools);
+        let carried = options.clone();
         let mut stream = handler.stream_turn(&*self.client, &request, options, &self.cancelled);
         let budget = RequestBudget::after_lookup(lookup, self.turn_timeout());
         if budget.exhausted() {
@@ -714,17 +727,20 @@ impl<C: ApiClient> BareLoop<C> {
                         usage: fallback_usage,
                         stop_reason: fallback_stop_reason,
                         transport_fallback: true,
+                        request: crate::api::SentRequest::new(request.clone(), &carried),
                     });
                 }
             }
         }
 
         let usage = accumulator.usage().copied();
+        drop(stream);
         Ok(TurnServing {
             message: accumulator.build(),
             usage,
             stop_reason,
             transport_fallback: false,
+            request: crate::api::SentRequest::new(request, &carried),
         })
     }
 

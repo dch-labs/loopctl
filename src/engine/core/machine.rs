@@ -613,6 +613,26 @@ pub struct LoopMachine {
     turn_starts: Vec<Option<usize>>,
 }
 
+/// Remove every provider-event part from `messages`, answering how many.
+///
+/// The downgrade's own edit: a part a build that predates
+/// [`ProviderEvent`](crate::message::MessagePart::ProviderEvent) cannot
+/// read is dropped, and a message left with no parts is dropped with it —
+/// it held nothing but events. Every other part keeps its order and its
+/// content, so the conversation a worker does know reads as it did.
+pub(crate) fn drop_provider_events(messages: &mut Vec<Message>) -> usize {
+    let mut removed = 0usize;
+    messages.retain_mut(|message| {
+        let before = message.parts.len();
+        message
+            .parts
+            .retain(|part| !matches!(part, MessagePart::ProviderEvent { .. }));
+        removed = removed.saturating_add(before.saturating_sub(message.parts.len()));
+        !message.parts.is_empty()
+    });
+    removed
+}
+
 impl LoopMachine {
     /// Construct a machine seeded with an existing conversation history.
     ///
@@ -1773,6 +1793,26 @@ impl LoopMachine {
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled
+    }
+
+    /// Remove every provider-event part, for a checkpoint downgrade.
+    ///
+    /// The conversation a build that predates
+    /// [`ProviderEvent`](crate::message::MessagePart::ProviderEvent) can
+    /// read: every such part is dropped from the committed history and from
+    /// the pending buffer, and a message left with no parts goes with it —
+    /// it held nothing but events, and every wire writes a message from its
+    /// parts. The recorded turn starts go with them, since no length
+    /// recorded before the rewrite names a boundary of the conversation
+    /// after it. Answers how many parts were removed; nothing else on the
+    /// machine moves.
+    pub fn strip_provider_events(&mut self) -> usize {
+        let removed = drop_provider_events(&mut self.history)
+            .saturating_add(drop_provider_events(&mut self.pending));
+        if removed > 0 {
+            self.turn_starts.clear();
+        }
+        removed
     }
 
     /// The committed conversation history from previous runs.

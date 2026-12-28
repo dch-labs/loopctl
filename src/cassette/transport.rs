@@ -309,22 +309,51 @@ impl RecordingTransport {
     /// transient error would have cost survives beside the account of the
     /// refusal — the scrubbed capture, written as
     /// `<stem>.refused.<attempt>.yaml`, which a secrets refusal never writes.
-    /// The read that decides whether
-    /// the file is a
-    /// cassette is bounded, so a file past the bound is left in place and
-    /// named like one that is no cassette: a stale cassette that outgrew it
-    /// survives the refusal, the price of reading at most `64 MiB` of a
-    /// destination, whole and parsed, during a teardown. Nothing bounds what
-    /// this path publishes, so the cassette left behind may be one this very
-    /// path wrote on an earlier run; a host that needs freshness replays only
-    /// after a checked [`Recorder::write`]. The removal and the notice are
-    /// best effort: should the removal fail while stderr also refuses the
-    /// notice, the earlier cassette stays and nothing is said, so a host that
-    /// must know publication succeeded — or whose cassettes may outgrow the
-    /// bound — uses [`new`](Self::new) and [`Recorder::write`] and checks its
-    /// result. The move-aside and the refused capture are best effort the
-    /// same way: a destination whose directory will not take either keeps
-    /// whatever it could write, and the notice says only what it knows.
+    /// The account is written only when the capture passes both checks a
+    /// publication passes: the scan, so a session whose response carried a
+    /// credential leaves no account, and the size bound below, so a capture
+    /// past it leaves none either; the earlier cassette is moved aside
+    /// whatever becomes of the account.
+    ///
+    /// # What the account exposes
+    ///
+    /// The account is a copy of the session's traffic — every exchange's
+    /// request and response bodies as the scrub policy leaves them — written
+    /// beside the destination with the permissions the process gives a new
+    /// file, in a directory the destination itself is readable in. The scrub
+    /// policy keeps response bodies verbatim and the scan refuses only the
+    /// shapes it knows, so confidential text a response carried reaches that
+    /// file the way it would have reached the cassette: whoever can read the
+    /// destination's directory can read the account until the operator
+    /// removes it. A host that must not leave one writes nothing at all —
+    /// record in a directory only its account can read, or give each
+    /// recording session a destination whose directory is private, as the
+    /// publication's own staging directory already is.
+    ///
+    /// # The bounds
+    ///
+    /// What this path publishes is bounded the way every publication is: a
+    /// cassette whose serialized text passes `CassetteFile::READ_LIMIT`
+    /// (`64 MiB`) is refused with [`CassetteError::TooLarge`], so a session
+    /// whose exchanges add up past it publishes nothing and its destination
+    /// is retired as any refused write's is — raising
+    /// [`with_max_response_bytes`](Self::with_max_response_bytes) lets one
+    /// response be captured, never published past that bound. The read that
+    /// decides whether the file at the destination is a cassette is bounded
+    /// too, so a fixture past the bound is left in place and named like one
+    /// that is no cassette: a stale cassette that outgrew it survives the
+    /// refusal, the price of reading at most `64 MiB` of a destination,
+    /// whole and parsed, during a teardown. Either way the cassette left
+    /// behind may be one this very path wrote on an earlier run; a host that
+    /// needs freshness replays only after a checked [`Recorder::write`].
+    /// The removal and the notice are best effort: should the removal fail
+    /// while stderr also refuses the notice, the earlier cassette stays and
+    /// nothing is said, so a host that must know publication succeeded — or
+    /// whose cassettes may outgrow the bound — uses [`new`](Self::new) and
+    /// [`Recorder::write`] and checks its result. The move-aside and the
+    /// refused capture are best effort the same way: a destination whose
+    /// directory will not take either keeps whatever it could write, and the
+    /// notice says only what it knows.
     /// Nothing is written when nothing was recorded and nothing was refused,
     /// so a session that never reached the provider leaves no empty cassette
     /// — and whatever was at `path` stays.
@@ -867,6 +896,14 @@ fn remove_earlier(path: &Path, outcome: Earlier) -> Earlier {
 /// happened. The rename grants nothing new — the file was already there
 /// under its own name — which is why the scan decides only whether to keep
 /// it, never whether it may be touched.
+///
+/// A move that cannot happen is a removal: the one guarantee the retirement
+/// keeps is that the destination does not replay as this run's, and a name
+/// the filesystem will not represent — a stem already at the length limit,
+/// with the suffix and the attempt pushed past it — is the case a kept
+/// fixture would leave replayable where the merge base would have unlinked
+/// it. So a rename that fails for any reason but a vanished source falls
+/// back to the removal rule, and the notice spells the removal it made.
 fn retire_earlier_as(path: &Path, outcome: Earlier, target: Option<&Path>) -> Earlier {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_file() => metadata,
@@ -907,7 +944,7 @@ fn retire_earlier_as(path: &Path, outcome: Earlier, target: Option<&Path>) -> Ea
     match std::fs::rename(path, target) {
         Ok(()) => outcome,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Earlier::Absent,
-        Err(error) => Earlier::Kept(error),
+        Err(_) => remove_earlier(path, Earlier::Removed),
     }
 }
 
@@ -1877,6 +1914,47 @@ mod tests {
             artifacts(&parent, "secret", "stale").len(),
             1,
             "as a stale copy beside the destination"
+        );
+    }
+
+    #[test]
+    fn a_destination_whose_recovery_name_will_not_fit_is_removed_instead() {
+        // A stem already near the filesystem's name limit has no room for
+        // `.stale.<attempt>.yaml`: the rename cannot happen at all. Leaving
+        // the fixture where it is would be the one outcome the retirement
+        // exists to prevent — it would replay as this run's — so a move
+        // that fails falls back to the removal rule the secrets refusal
+        // uses, and the notice says the cassette was removed.
+        let directory = tempfile::tempdir().expect("a scratch directory writes");
+        let parent = directory.path().join("openai");
+        std::fs::create_dir_all(&parent).expect("the provider directory creates");
+        let stem = "s".repeat(240);
+        let path = parent.join(format!("{stem}.yaml"));
+        Recorder::new("openai")
+            .write(&path)
+            .expect("the long-named cassette writes");
+        let attempt = Attempt::unclaimed(&path);
+        let target =
+            artifact_path(&path, Artifact::Stale, &attempt).expect("the destination has a stem");
+        assert!(
+            std::fs::symlink_metadata(&target).is_err(),
+            "the filesystem cannot represent the recovery name: {}",
+            target.display()
+        );
+
+        let lost = CassetteError::IncompleteCapture { refused: 1 };
+        let outcome = retire_earlier(&path, &lost, &attempt);
+        assert!(
+            matches!(outcome, Earlier::Removed),
+            "a move that cannot happen removes the fixture: {outcome}"
+        );
+        assert!(
+            !path.exists(),
+            "so the destination does not replay as this run's"
+        );
+        assert!(
+            format!("{outcome}").contains("removed"),
+            "and the notice says it was removed, not kept: {outcome}"
         );
     }
 

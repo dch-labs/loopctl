@@ -120,6 +120,84 @@ impl StreamRequest {
     }
 }
 
+/// The request one turn was sent as, as the provider received it.
+///
+/// Built by the turn that sent it, from the request the engine assembled:
+/// the conversation after the transient contributors and retrieved memory
+/// were folded in, the system prompt above it, the tool surface the turn
+/// advertised, and the options that shaped the call. A host handed a
+/// paused turn reads it from
+/// [`LoopError::PausedTurn`](crate::error::LoopError::PausedTurn) and can
+/// repeat the very request the provider paused on, rather than rebuilding
+/// one from current inputs — which can omit policy context, or select a
+/// different tool surface, and so continue a conversation the provider
+/// never saw.
+///
+/// `#[non_exhaustive]` so fields can be added in minor releases: a host
+/// reads the fields, and the crate builds it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub struct SentRequest {
+    /// The conversation the turn sent, transient context included.
+    ///
+    /// The machine's full history with the turn's transient messages ahead
+    /// of it, coalesced the way the wire reads them — the same list the
+    /// provider was handed, in the same order.
+    pub messages: Vec<Message>,
+
+    /// The system prompt that rode above the conversation, when one was set.
+    ///
+    /// `None` when the turn sent none: a session without one, or one whose
+    /// contributors added nothing to it.
+    pub system: Option<String>,
+
+    /// The tool surface the turn advertised, when it advertised any.
+    ///
+    /// The schemas a selector resolved for this turn, so a host continuing
+    /// it advertises the same surface the paused call was served with.
+    pub tools: Option<Vec<ToolSchema>>,
+
+    /// The model the request named, when it named one.
+    ///
+    /// `None` when the request left the model to the client — a host
+    /// continuing the turn then keeps the client it used, or names the
+    /// model it resolved itself.
+    pub model: Option<String>,
+
+    /// The thinking effort the request asked for, when it asked for one.
+    ///
+    /// `None` when the request left the level to the serving client.
+    pub effort: Option<crate::structured::ThinkingEffort>,
+
+    /// The provider-native tools the request carried, in the order it
+    /// carried them.
+    ///
+    /// Empty when the turn carried none. A continuation of a provider-paused
+    /// turn repeats these beside the blocks the response holds.
+    pub provider_tools: Vec<crate::tool::provider::ProviderToolDefinition>,
+}
+
+impl SentRequest {
+    /// The request a turn sent: `request` as built, with the options that
+    /// shaped the call.
+    ///
+    /// Takes the request by value, so the turn that hands its own request
+    /// over copies nothing of the conversation, and reads the three option
+    /// fields a continuation depends on — the model, the thinking effort,
+    /// and the provider-native tools.
+    #[must_use]
+    pub fn new(request: StreamRequest, options: &crate::structured::RequestOptions) -> Self {
+        Self {
+            messages: request.messages,
+            system: request.system,
+            tools: request.tools,
+            model: options.model.clone(),
+            effort: options.effort,
+            provider_tools: options.provider_tools.clone(),
+        }
+    }
+}
+
 /// A completed, non-streaming LLM response.
 ///
 /// The typed counterpart to a streamed response: instead of a sequence of

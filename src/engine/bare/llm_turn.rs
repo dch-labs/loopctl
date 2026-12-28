@@ -408,7 +408,8 @@ impl<C: ApiClient> BareLoop<C> {
     /// # Errors
     ///
     /// Returns [`LoopError::Cancelled`] if the run is already cancelled,
-    /// and the paused-turn error — after notifying the host — when the
+    /// and [`LoopError::PausedTurn`] — carrying the response the turn
+    /// assembled and the usage the provider billed for it — when the
     /// provider ended the turn with [`StreamStopReason::PauseTurn`]
     /// (see [`paused_turn_error`](Self::paused_turn_error)); otherwise
     /// propagates the selected turn path's error.
@@ -432,7 +433,7 @@ impl<C: ApiClient> BareLoop<C> {
             }
         };
         if served.stop_reason == crate::stream::StreamStopReason::PauseTurn {
-            return Err(Self::paused_turn_error());
+            return Err(Self::paused_turn_error(served));
         }
         Ok(served)
     }

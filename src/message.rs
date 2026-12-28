@@ -88,7 +88,7 @@ use std::fmt;
 /// releases — construct through [`new`](Self::new) or the
 /// `Message::user`-style helpers; struct literals compile
 /// only inside the crate.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Message {
     /// Who sent this message.
@@ -477,7 +477,7 @@ impl fmt::Display for Role {
 /// [`ToolResult`](Self::ToolResult) variant is itself
 /// `#[non_exhaustive]`; patterns over its fields keep using
 /// `..`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 #[non_exhaustive]
 pub enum MessagePart {

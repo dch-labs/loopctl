@@ -21391,8 +21391,11 @@ async fn test_a_paused_turn_fails_by_name_instead_of_completing_on_a_partial_ans
     // With provider tools on, Anthropic can stop a turn with `pause_turn`
     // and server-tool blocks, expecting another request that carries them.
     // Nothing here issues that continuation, so the turn must not end as
-    // though the model had finished: the run fails with a configuration
-    // error naming the stop reason, and the host learns its turn was cut.
+    // though the model had finished: the run fails with an error that names
+    // the stop reason, and the error carries what a host continuing the
+    // turn needs — the response the turn assembled, and the usage the
+    // provider billed for a turn that never reaches the history.
+    use crate::memory::trajectory::TrajectoryObserver;
     use crate::testing::{MockApiClient, MockResponse, MockToolCall};
     use crate::tool::provider::ProviderToolDefinition;
 
@@ -21420,20 +21423,57 @@ async fn test_a_paused_turn_fails_by_name_instead_of_completing_on_a_partial_ans
                     stop_reason: "end_turn".to_string(),
                 },
             ]);
-        let mut agent = BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config())
-            .with_provider_tools(vec![ProviderToolDefinition::new("web_search_20250305")]);
+        let trajectory = Arc::new(TrajectoryObserver::in_memory());
+        let mut agent = BareLoop::new_with_managers(
+            Arc::new(client),
+            ToolRegistry::new(),
+            make_config(),
+            LoopManagers::new().with_observer(Arc::clone(&trajectory) as _),
+        )
+        .with_provider_tools(vec![ProviderToolDefinition::new("web_search_20250305")]);
         agent.tool_registry().register(EchoTool);
         agent.set_turn_mode(mode);
         let error = agent
             .run("look it up, then answer", &RunConfig::default())
             .await
             .expect_err("a paused turn is not a completed one");
-        let crate::error::LoopError::PausedTurn { message } = &error else {
+        let crate::error::LoopError::PausedTurn {
+            message,
+            response,
+            usage,
+        } = &error
+        else {
             panic!("{mode:?}: the paused-turn error, matchable without parsing prose: {error:?}");
         };
         assert!(
             message.contains("pause_turn"),
             "{mode:?}: the error names the stop reason: {message}"
+        );
+        assert_eq!(
+            response.text_content(),
+            "a partial answer",
+            "{mode:?}: the response the turn assembled rides the error, so a host continuing the turn has what it sends"
+        );
+        assert_eq!(
+            response.role,
+            crate::message::Role::Assistant,
+            "{mode:?}: as the assistant turn it was"
+        );
+        assert_eq!(
+            *usage,
+            Some(crate::stream::Usage::new(50, 25)),
+            "{mode:?}: and the usage the provider billed for the paused turn"
+        );
+        let records = trajectory.records();
+        let paused = records
+            .iter()
+            .flat_map(|record| record.turns.iter())
+            .find(|turn| turn.turn == 1)
+            .expect("the paused turn reaches the trajectory");
+        assert_eq!(
+            (paused.input_tokens, paused.output_tokens),
+            (50, 25),
+            "{mode:?}: the failed turn's end reports what the pause was billed, not zeros"
         );
         let sent = match mode {
             TurnMode::Streaming => agent.client.captured_stream_requests().len(),
@@ -21444,6 +21484,45 @@ async fn test_a_paused_turn_fails_by_name_instead_of_completing_on_a_partial_ans
             "{mode:?}: the run stopped at the paused turn and never sent the third response"
         );
     }
+}
+
+#[cfg(feature = "testing")]
+#[test]
+fn a_paused_turn_s_failed_end_reports_the_provider_s_stop_reason_and_usage() {
+    // The failed turn's end event is the one place a run reports the turn
+    // the provider cut, so it names the provider's own stop reason rather
+    // than an ordinary ending, and counts the tokens the pause was billed
+    // for. A pause with no usage report — a backend that omits the field —
+    // reports zeros, as every failure without one does.
+    use crate::testing::MockApiClient;
+
+    let reported = crate::error::LoopError::PausedTurn {
+        message: "stop reason `pause_turn`".to_string(),
+        response: Box::new(crate::message::Message::user("partial")),
+        usage: Some(crate::stream::Usage::new(50, 25)),
+    };
+    assert_eq!(
+        BareLoop::<MockApiClient>::failed_attempt_stop_reason(&reported),
+        crate::stream::StreamStopReason::PauseTurn,
+        "the provider ended this turn, and the host sees how"
+    );
+    let usage = BareLoop::<MockApiClient>::failed_attempt_usage(&reported);
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens),
+        (50, 25),
+        "and the tokens the paused turn spent are counted, not dropped with it"
+    );
+    let unreported = crate::error::LoopError::PausedTurn {
+        message: "stop reason `pause_turn`".to_string(),
+        response: Box::new(crate::message::Message::user("partial")),
+        usage: None,
+    };
+    let usage = BareLoop::<MockApiClient>::failed_attempt_usage(&unreported);
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens),
+        (0, 0),
+        "a provider that reported no usage leaves the figures at zero"
+    );
 }
 
 #[cfg(feature = "testing")]

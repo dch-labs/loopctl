@@ -75,30 +75,70 @@ pub struct Recorder {
     published: Mutex<Vec<PathBuf>>,
 }
 
-/// Where a refused capture is written beside its destination, if the
-/// destination names a file.
+/// Which of an attempt's two recovery artifacts a name is for.
 ///
-/// `<stem>.refused.<attempt>.yaml` in the destination's own directory:
-/// the same directory, so the record of a refusal sits beside the cassette
-/// it was meant to be and an operator looking at one sees the other. The
-/// attempt stamp is the destination's own modification time before the
-/// refusal touched it, so a retry against the same destination writes a
-/// second account instead of truncating the first, and the two sort by
-/// when the fixture they refused was published. A path with no file name
-/// to derive a stem from — the root, a bare `..` — answers `None`, and
-/// nothing is written.
-fn refused_capture_path(path: &Path, attempt: &Attempt) -> Option<PathBuf> {
+/// One attempt leaves at most one of each beside the destination: the
+/// account of the session whose publication was refused, and the earlier
+/// cassette moved aside rather than deleted. Both spell the same attempt
+/// stamp and differ only in this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Artifact {
+    /// The scrubbed account of the session whose publication was refused.
+    ///
+    /// Written before the earlier cassette is retired, so the account of
+    /// what the session saw survives whatever becomes of the destination.
+    Refused,
+
+    /// The earlier cassette, moved aside rather than deleted.
+    ///
+    /// Kept so a transient error costs neither yesterday's fixture nor the
+    /// record of the refusal, and named so replay still misses under the
+    /// destination's own name.
+    Stale,
+}
+
+impl Artifact {
+    /// How the artifact is spelled inside its name.
+    ///
+    /// The word between the stem and the attempt stamp:
+    /// `<stem>.<suffix>.<attempt>.yaml`, so an operator reads both the kind
+    /// and the attempt off the name alone.
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Refused => "refused",
+            Self::Stale => "stale",
+        }
+    }
+}
+
+/// Where one of an attempt's recovery artifacts goes beside its
+/// destination, if the destination names a file.
+///
+/// `<stem>.<artifact>.<attempt>.yaml` in the destination's own directory:
+/// the same directory, so the record of a refusal and the cassette moved
+/// aside sit beside the cassette they were meant to be, and an operator
+/// looking at one sees the others. The attempt stamp is the destination's
+/// own modification time before the refusal touched it — the first stamp
+/// nothing has taken, see [`Attempt::unclaimed`] — so a retry against the
+/// same destination writes a second account instead of truncating the
+/// first, and the two sort by when the fixture they acted on was
+/// published. A path with no file name to derive a stem from — the root, a
+/// bare `..` — answers `None`, and nothing is written or moved under it.
+pub(crate) fn artifact_path(path: &Path, artifact: Artifact, attempt: &Attempt) -> Option<PathBuf> {
     let stem = path.file_stem()?;
     let mut name = stem.to_os_string();
-    name.push(".refused.");
-    name.push(&attempt.0);
+    name.push(".");
+    name.push(artifact.suffix());
+    name.push(".");
+    name.push(attempt.as_str());
     name.push(".yaml");
     Some(path.with_file_name(name))
 }
 
 /// What names one attempt to publish to a destination: the destination's
 /// modification time as the filesystem reported it before the attempt
-/// cleared it, or `none` when nothing was there.
+/// acted, or `none` when nothing was there — with a serial when an earlier
+/// attempt already took that name.
 ///
 /// Both recovery names — the refused account and the stale cassette —
 /// carry it, so a second attempt against the same destination never
@@ -124,6 +164,45 @@ impl Attempt {
                     |since| format!("{}", since.as_millis()),
                 ),
         )
+    }
+
+    /// The first stamp at `path` that neither of an attempt's artifact
+    /// names has taken yet.
+    ///
+    /// [`new`](Self::new)'s stamp names the fixture the attempt acted on,
+    /// which is what an operator reads it for — but a fixture restored
+    /// over the destination can carry the very millisecond the copy that
+    /// was moved aside carries, and a name derived from the metadata alone
+    /// would then be spelling an artifact another attempt wrote: the
+    /// refused account truncated, and the move-aside refused because its
+    /// target exists, which leaves the destination where it replays. So
+    /// the name is allocated rather than derived: the modification time's
+    /// own stamp while both artifact names are free, and that stamp with
+    /// the first serial that is — `1700000000000-2` — when they are not.
+    /// Both artifact names are tested together, so one attempt's account
+    /// and its stale copy always carry the same stamp.
+    pub(crate) fn unclaimed(path: &Path) -> Self {
+        let base = Self::new(
+            std::fs::symlink_metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .ok(),
+        );
+        let taken = |attempt: &Self| {
+            [Artifact::Refused, Artifact::Stale]
+                .into_iter()
+                .filter_map(|artifact| artifact_path(path, artifact, attempt))
+                .any(|named| named.exists())
+        };
+        let mut attempt = base.clone();
+        let mut serial: u32 = 1;
+        while taken(&attempt) {
+            let Some(next) = serial.checked_add(1) else {
+                return base;
+            };
+            serial = next;
+            attempt = Self(format!("{}-{serial}", base.0));
+        }
+        attempt
     }
 
     /// The stamp as the recovery names spell it.
@@ -422,23 +501,26 @@ impl Recorder {
     /// while a write to some other path leaves the retirement in place. What
     /// it returned is handed back for the caller to spell into its notice, and
     /// `None` when it did not run.
+    ///
+    /// The attempt is allocated here, once, and handed to `retire`: both of
+    /// its artifacts — the refused account this writes and the stale copy
+    /// the retirement may move the destination to — carry that one stamp,
+    /// so an operator matches them by name and neither can land on another
+    /// attempt's. Allocating it per artifact instead would let the account
+    /// this write takes push the retirement onto a serial of its own.
     pub(crate) fn write_or_retire<R>(
         &self,
         path: &Path,
-        retire: impl FnOnce(&CassetteError, Option<PathBuf>) -> R,
+        retire: impl FnOnce(&CassetteError, Option<PathBuf>, &Attempt) -> R,
     ) -> (Result<(), CassetteError>, Option<R>) {
         let _turn = recover_guard(self.publishing.lock());
-        let attempt = Attempt::new(
-            std::fs::symlink_metadata(path)
-                .and_then(|m| m.modified())
-                .ok(),
-        );
+        let attempt = Attempt::unclaimed(path);
         let result = self.write_under_turn(path);
         if let Err(error) = &result
             && !self.published_to(path)
         {
             let refused = self.write_refused_capture(path, error, &attempt);
-            let outcome = retire(error, refused);
+            let outcome = retire(error, refused, &attempt);
             return (result, Some(outcome));
         }
         (result, None)
@@ -449,15 +531,15 @@ impl Recorder {
     ///
     /// A refusal leaves nothing under `path` — replay must miss — but the
     /// capture it refused is the only account of what the session saw, so
-    /// a scrubbed copy of it goes to `<stem>.refused.yaml` beside the
-    /// destination — scanned first, the way a publication is, since the
-    /// scrub keeps body text and a response may carry a credential the
-    /// real write would have refused: a capture whose text trips the scan
-    /// writes no account, whatever the refusal was. A refusal that is
-    /// itself a secrets finding writes nothing either. The write is best
-    /// effort: a destination whose directory will not take it, or a capture
-    /// that does not serialize, answers `None` and the refusal stands
-    /// alone, exactly as before.
+    /// a scrubbed copy of it goes to `<stem>.refused.<attempt>.yaml`
+    /// beside the destination — scanned first, the way a publication is,
+    /// since the scrub keeps body text and a response may carry a
+    /// credential the real write would have refused: a capture whose text
+    /// trips the scan writes no account, whatever the refusal was. A
+    /// refusal that is itself a secrets finding writes nothing either. The
+    /// write is best effort: a destination whose directory will not take
+    /// it, or a capture that does not serialize, answers `None` and the
+    /// refusal stands alone, exactly as before.
     fn write_refused_capture(
         &self,
         path: &Path,
@@ -467,7 +549,7 @@ impl Recorder {
         if matches!(error, CassetteError::Secrets(_)) {
             return None;
         }
-        let target = refused_capture_path(path, attempt)?;
+        let target = artifact_path(path, Artifact::Refused, attempt)?;
         let capture = recover_guard(self.capture.lock());
         let file = self.scrubbed(capture.interactions.clone());
         let yaml = Self::scanned_yaml(&file).ok()?;
@@ -1070,22 +1152,100 @@ mod tests {
             "none",
             "nothing at the destination stamps the attempt as such"
         );
-        let beside = refused_capture_path(Path::new("/tmp/openai/run.yaml"), &attempt)
-            .expect("a file path names a capture");
+        let refused = artifact_path(
+            Path::new("/tmp/openai/run.yaml"),
+            Artifact::Refused,
+            &attempt,
+        )
+        .expect("a file path names a capture");
         assert_eq!(
-            beside,
+            refused,
             Path::new("/tmp/openai/run.refused.1700000000000.yaml"),
             "beside the destination, with the attempt in the name"
         );
         assert_eq!(
-            refused_capture_path(Path::new("/"), &attempt),
-            None,
-            "the root has no stem to write beside"
+            artifact_path(Path::new("/tmp/openai/run.yaml"), Artifact::Stale, &attempt),
+            Some(Path::new("/tmp/openai/run.stale.1700000000000.yaml").to_path_buf()),
+            "and the stale copy of one attempt spells the same stamp under its own kind"
+        );
+        for artifact in [Artifact::Refused, Artifact::Stale] {
+            assert_eq!(
+                artifact_path(Path::new("/"), artifact, &attempt),
+                None,
+                "the root has no stem to write beside"
+            );
+            assert_eq!(
+                artifact_path(Path::new(".."), artifact, &attempt),
+                None,
+                "nor does a bare parent"
+            );
+        }
+    }
+
+    #[test]
+    fn an_attempt_whose_stamp_is_taken_takes_the_next_free_serial() {
+        // A fixture restored over the destination can carry the very
+        // millisecond its moved-aside copy carries. A stamp derived from
+        // the metadata alone would then name an artifact another attempt
+        // already wrote: the refused account would be truncated over it,
+        // and the move-aside would be refused because its target exists —
+        // leaving the restored fixture at the destination, replayable. So
+        // the name is allocated, over both artifact names at once.
+        let directory = tempfile::tempdir().expect("a scratch directory writes");
+        let path = directory.path().join("openai").join("run.yaml");
+        std::fs::create_dir_all(path.parent().expect("the path has a directory"))
+            .expect("the provider directory creates");
+        std::fs::write(&path, b"a fixture").expect("the destination writes");
+        let own = Attempt::new(
+            std::fs::symlink_metadata(&path)
+                .and_then(|metadata| metadata.modified())
+                .ok(),
         );
         assert_eq!(
-            refused_capture_path(Path::new(".."), &attempt),
-            None,
-            "nor does a bare parent"
+            Attempt::unclaimed(&path),
+            own,
+            "nothing is taken: the attempt keeps the destination's own stamp"
         );
+
+        let stale =
+            artifact_path(&path, Artifact::Stale, &own).expect("the destination has a stem");
+        std::fs::write(&stale, b"an earlier attempt's copy").expect("the stale copy writes");
+        let after_stale = Attempt::unclaimed(&path);
+        assert_ne!(
+            after_stale, own,
+            "a stale copy already carries the stamp, so the next attempt takes another"
+        );
+        assert_eq!(
+            after_stale.as_str(),
+            format!("{}-2", own.as_str()),
+            "the destination's stamp with the first serial free"
+        );
+
+        let refused =
+            artifact_path(&path, Artifact::Refused, &own).expect("the destination has a stem");
+        std::fs::write(&refused, b"an earlier attempt's account").expect("the account writes");
+        let after_both = Attempt::unclaimed(&path);
+        assert_eq!(
+            after_both.as_str(),
+            format!("{}-2", own.as_str()),
+            "an account alone takes the stamp too, and both kinds are tested together"
+        );
+        let taken = artifact_path(&path, Artifact::Refused, &after_both)
+            .expect("the destination has a stem");
+        std::fs::write(&taken, b"a second attempt's account").expect("the account writes");
+        let next = Attempt::unclaimed(&path);
+        assert_eq!(
+            next.as_str(),
+            format!("{}-3", own.as_str()),
+            "and a serial already taken is passed over"
+        );
+        for artifact in [Artifact::Refused, Artifact::Stale] {
+            let named = artifact_path(&path, artifact, &next).expect("the destination has a stem");
+            assert!(
+                !named.exists(),
+                "the allocated stamp names an artifact nothing has taken: {}",
+                named.display()
+            );
+        }
     }
 }

@@ -606,9 +606,11 @@ pub enum StreamStopReason {
     /// host continue, and the blocks it returned belong on the next request
     /// beside the same tool definitions. This crate does not yet issue
     /// that continuation, so a turn that ends this way fails with
-    /// a configuration error naming `pause_turn` rather than completing on
-    /// a partial answer that reads as whole; the host learns its run was
-    /// cut.
+    /// [`PausedTurn`](crate::error::LoopError::PausedTurn) rather than
+    /// completing on a partial answer that reads as whole: the error
+    /// carries the response the turn assembled and the usage it was billed
+    /// for, so the host that continues the turn itself has what it sends,
+    /// and the turn-end event reports this stop reason.
     PauseTurn,
 }
 

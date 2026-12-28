@@ -33,11 +33,11 @@ use crate::transport::{BoxSendFuture, Chunk, HttpTransport, TransportRequest, Tr
 
 use super::MODE_ENV;
 use super::format::{CassetteError, CassetteFile, Pair, WhenSpec, directory_provider, read_within};
-use super::record::{Attempt, Recorder};
+use super::record::{Artifact, Attempt, Recorder, artifact_path};
 use super::replay::{Miss, ReplayIndex, ReplayPolicy, method_name};
 use super::scrub::{
     keep_request_headers, keep_response_header_pairs, origin_of, path_of, query_pairs,
-    scrubbed_query,
+    scan_for_secrets, scrubbed_query,
 };
 
 /// A cassette in memory, answering requests as a transport.
@@ -305,10 +305,11 @@ impl RecordingTransport {
     /// nothing about what else the destination may hold; the
     /// notice says which. A secrets refusal removes it, since the one thing
     /// that must not stay on disk is text that carried a secret; any other
-    /// refusal moves it aside as `<stem>.stale.yaml`, so a fixture a
+    /// refusal moves it aside as `<stem>.stale.<attempt>.yaml`, so a fixture a
     /// transient error would have cost survives beside the account of the
-    /// refusal — the scrubbed capture, written as `<stem>.refused.yaml`,
-    /// which a secrets refusal never writes. The read that decides whether
+    /// refusal — the scrubbed capture, written as
+    /// `<stem>.refused.<attempt>.yaml`, which a secrets refusal never writes.
+    /// The read that decides whether
     /// the file is a
     /// cassette is bounded, so a file past the bound is left in place and
     /// named like one that is no cassette: a stale cassette that outgrew it
@@ -583,12 +584,13 @@ impl Flush {
     /// the one thing that must not stay on disk is the text that carried a
     /// secret; any other refusal — a carrier that failed, a response that
     /// outgrew the cap, an exchange the recorder lost — renames it aside
-    /// as `<stem>.stale.yaml`, so yesterday's fixture survives a transient
-    /// error and the next replay still misses, and the refused capture is
-    /// written beside it as `<stem>.refused.yaml`, the account of what went
-    /// wrong. The clearing runs under the recorder's turn, so a host
-    /// publishing through the handle cannot land between the failure and
-    /// it, and never when the session has published through the handle —
+    /// as `<stem>.stale.<attempt>.yaml`, so yesterday's fixture survives a
+    /// transient error and the next replay still misses, and the refused
+    /// capture is written beside it as `<stem>.refused.<attempt>.yaml`, the
+    /// account of what went wrong. The clearing runs under the recorder's
+    /// turn, so a host publishing through the handle cannot land between
+    /// the failure and it, and never when the session has published
+    /// through the handle —
     /// what is at the path is then its own. A capture the recorder refused
     /// or lost an exchange of fails the write the same way, so an
     /// incomplete cassette is never published in place of a complete one,
@@ -606,10 +608,12 @@ impl Flush {
         if self.recorder.is_empty() && self.recorder.refusals() == 0 {
             return;
         }
-        let (result, retired) = self.recorder.write_or_retire(path, |error, refused| {
-            let earlier = retire_earlier(path, error);
-            (earlier, refused)
-        });
+        let (result, retired) = self
+            .recorder
+            .write_or_retire(path, |error, refused, attempt| {
+                let earlier = retire_earlier(path, error, attempt);
+                (earlier, refused)
+            });
         drop(state);
         if let Err(error) = result {
             let (earlier, refused) = retired.unwrap_or((Earlier::Published, None));
@@ -673,17 +677,30 @@ enum Earlier {
     /// Nothing was at the path, so nothing can replay as this run's. The
     /// notice says there was nothing rather than staying silent about it.
     Absent,
+
     /// It was removed, so it cannot replay as this run's.
     ///
     /// The outcome the notice promises when it can. It is the common case:
     /// a re-recording over an earlier cassette of the same path.
     Removed,
+
+    /// It was removed rather than kept aside: the scanner found a secret
+    /// in it.
+    ///
+    /// A non-secret refusal keeps yesterday's fixture as
+    /// `<stem>.stale.<attempt>.yaml`, but text that carried a secret is the
+    /// one thing that must not stay readable on disk, whichever session's
+    /// text it was. So a fixture the scanner refuses is removed the way a
+    /// secrets refusal removes one: no stale copy, nothing to replay.
+    RemovedAsSecret,
+
     /// It is still there: the removal failed, and it may replay as this run's.
     ///
     /// The error rides into the notice, so a reader knows not to trust the
     /// path. The cassette there is stale by this run's account, and still
     /// readable.
     Kept(std::io::Error),
+
     /// Nothing was removed: the cassette there is this session's own.
     ///
     /// A host published to this very path through the handle before the
@@ -692,6 +709,7 @@ enum Earlier {
     /// in place; a cassette the host published to some other path says
     /// nothing about this one.
     Published,
+
     /// Nothing was removed: what sits at the path is no regular file that
     /// reads as a cassette.
     ///
@@ -702,8 +720,9 @@ enum Earlier {
     /// so the host knows the path still holds something it did not get from a
     /// recording.
     Unrecognized,
-    /// It was moved aside as `<stem>.stale.yaml`, so it cannot replay as
-    /// this run's — and it survives.
+
+    /// It was moved aside as `<stem>.stale.<attempt>.yaml`, so it cannot
+    /// replay as this run's — and it survives.
     ///
     /// The outcome of every refusal but a secrets one: a carrier that
     /// failed, a response that outgrew the cap, an exchange the recorder
@@ -713,6 +732,7 @@ enum Earlier {
     /// would have after a removal; an operator who wants it back renames
     /// it, and one who does not deletes it.
     Stale,
+
     /// Nothing was removed: what sits at the path is larger than the
     /// retirement reads.
     ///
@@ -732,6 +752,10 @@ impl fmt::Display for Earlier {
             Self::Removed => write!(
                 f,
                 "an earlier cassette there was removed so it is not replayed as this run's"
+            ),
+            Self::RemovedAsSecret => write!(
+                f,
+                "an earlier cassette there carried a secret and was removed, not kept aside, so it is not replayed as this run's"
             ),
             Self::Stale => write!(
                 f,
@@ -773,12 +797,15 @@ fn refused_capture_notice(path: &Path) -> String {
 /// How depends on the refusal. A secrets refusal removes the file: the one
 /// thing that must not stay on disk is text that carried a secret, and the
 /// earlier cassette is removed under the rule below. Any other refusal
-/// renames it aside as `<stem>.stale.yaml` — yesterday's fixture survives
-/// a carrier error or a lost exchange, replay still misses under its own
-/// name, and an operator who wants it back renames it — and only when
-/// that rename cannot happen is the removal rule below applied. In every
-/// case only a regular file that reads as a cassette is touched: the
-/// destination
+/// renames it aside as `<stem>.stale.<attempt>.yaml` — yesterday's fixture
+/// survives a carrier error or a lost exchange, replay still misses under
+/// its own name, and an operator who wants it back renames it — and only
+/// when that rename cannot happen is the removal rule below applied. The
+/// stamp is the attempt's, allocated once for the whole attempt, so the
+/// stale copy and the refused account written beside it name the same
+/// attempt and neither lands on an earlier attempt's artifacts.
+/// In every case only a regular file that reads as a cassette is touched:
+/// the destination
 /// may hold something the recording workflow never wrote, and a refusal
 /// decided from this session's own snapshot was decided before that file was
 /// read. The entry's type is checked before it is opened — a pipe or a socket
@@ -799,37 +826,28 @@ fn refused_capture_notice(path: &Path) -> String {
 /// before the removal could unlink a file nobody examined. Opening once
 /// would not close the second gap — comparing identity before unlinking
 /// still leaves a race — so the precondition is stated rather than chased.
-fn retire_earlier(path: &Path, error: &CassetteError) -> Earlier {
+fn retire_earlier(path: &Path, error: &CassetteError, attempt: &Attempt) -> Earlier {
     if matches!(error, CassetteError::Secrets(_)) {
         return retire_earlier_as(path, Earlier::Removed, None);
     }
-    let attempt = Attempt::new(
-        std::fs::symlink_metadata(path)
-            .and_then(|metadata| metadata.modified())
-            .ok(),
-    );
-    match stale_cassette_path(path, &attempt) {
+    match artifact_path(path, Artifact::Stale, attempt) {
         Some(target) => retire_earlier_as(path, Earlier::Stale, Some(&target)),
         None => retire_earlier_as(path, Earlier::Removed, None),
     }
 }
 
-/// The `<stem>.stale.<attempt>.yaml` name a non-secret refusal moves a
-/// cassette to.
+/// Remove the entry at `path`, answering `outcome` once it is gone.
 ///
-/// Beside the destination, with the stem kept so an operator recognises
-/// it, and with the attempt stamp the refused account beside it carries —
-/// the cassette's own modification time — so the two name one attempt and
-/// a retry's move never replaces the earlier attempt's stale copy. A path
-/// with no file name to derive a stem from answers `None`, and the
-/// retirement falls back to removal so replay still misses.
-fn stale_cassette_path(path: &Path, attempt: &Attempt) -> Option<std::path::PathBuf> {
-    let stem = path.file_stem()?;
-    let mut name = stem.to_os_string();
-    name.push(".stale.");
-    name.push(attempt.as_str());
-    name.push(".yaml");
-    Some(path.with_file_name(name))
+/// One removal for the two outcomes that remove: a secrets refusal, which
+/// keeps nothing, and a fixture the scanner refuses, which is kept aside
+/// under no name either. Either way the outcome is the notice's, and a
+/// removal that fails names the error rather than claiming the removal.
+fn remove_earlier(path: &Path, outcome: Earlier) -> Earlier {
+    match std::fs::remove_file(path) {
+        Ok(()) => outcome,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Earlier::Absent,
+        Err(error) => Earlier::Kept(error),
+    }
 }
 
 /// Clear the cassette at `path` for a non-secret refusal.
@@ -840,6 +858,15 @@ fn stale_cassette_path(path: &Path, attempt: &Attempt) -> Option<std::path::Path
 /// size before it is read, so a file past the bound is never read whole
 /// and parsed during a teardown, and a file that is no cassette is left
 /// alone and named.
+///
+/// The text the move would keep is scanned the way a publication is, since
+/// the fixture at the destination may be one the host supplied by other
+/// means and never passed the checked writer: what a secret carried is the
+/// one thing that must not stay readable on disk, so a fixture the scanner
+/// refuses is removed rather than renamed, and the notice says which
+/// happened. The rename grants nothing new — the file was already there
+/// under its own name — which is why the scan decides only whether to keep
+/// it, never whether it may be touched.
 fn retire_earlier_as(path: &Path, outcome: Earlier, target: Option<&Path>) -> Earlier {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_file() => metadata,
@@ -852,23 +879,22 @@ fn retire_earlier_as(path: &Path, outcome: Earlier, target: Option<&Path>) -> Ea
     if metadata.len() > RETIRE_READ_LIMIT {
         return Earlier::Oversized;
     }
-    match read_within(path, RETIRE_READ_LIMIT) {
-        Ok(text) => match CassetteFile::parse(&text, &directory_provider(path)) {
-            Ok(_) => {}
-            Err(_) => return Earlier::Unrecognized,
-        },
+    let text = match read_within(path, RETIRE_READ_LIMIT) {
+        Ok(text) => text,
         Err(CassetteError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             return Earlier::Absent;
         }
         Err(_) => return Earlier::Unrecognized,
+    };
+    if CassetteFile::parse(&text, &directory_provider(path)).is_err() {
+        return Earlier::Unrecognized;
     }
     let Some(target) = target else {
-        return match std::fs::remove_file(path) {
-            Ok(()) => outcome,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Earlier::Absent,
-            Err(error) => Earlier::Kept(error),
-        };
+        return remove_earlier(path, outcome);
     };
+    if !scan_for_secrets(&text).is_empty() {
+        return remove_earlier(path, Earlier::RemovedAsSecret);
+    }
     if target.exists() {
         return Earlier::Kept(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
@@ -1549,21 +1575,30 @@ mod tests {
         std::fs::create_dir_all(path.parent().expect("the path has a directory"))
             .expect("the provider directory creates");
         assert!(
-            matches!(retire_earlier(&path, &secrets), Earlier::Absent),
+            matches!(
+                retire_earlier(&path, &secrets, &Attempt::unclaimed(&path)),
+                Earlier::Absent
+            ),
             "nothing there: nothing to remove, and the notice says so"
         );
         Recorder::new("openai")
             .write(&path)
             .expect("the earlier cassette writes");
         assert!(
-            matches!(retire_earlier(&path, &secrets), Earlier::Removed),
+            matches!(
+                retire_earlier(&path, &secrets, &Attempt::unclaimed(&path)),
+                Earlier::Removed
+            ),
             "a secrets refusal removes a cassette there"
         );
         assert!(!path.exists());
         std::fs::write(&path, "not a cassette: a note the host keeps here")
             .expect("an unrelated file writes");
         assert!(
-            matches!(retire_earlier(&path, &secrets), Earlier::Unrecognized),
+            matches!(
+                retire_earlier(&path, &secrets, &Attempt::unclaimed(&path)),
+                Earlier::Unrecognized
+            ),
             "a file that is no cassette is not this run's to retire, whatever the refusal was"
         );
         assert_eq!(
@@ -1574,7 +1609,10 @@ mod tests {
         std::fs::remove_file(&path).expect("the note goes, for the next entry");
         std::fs::create_dir(&path).expect("a directory stands in for an entry that is no cassette");
         assert!(
-            matches!(retire_earlier(&path, &secrets), Earlier::Unrecognized),
+            matches!(
+                retire_earlier(&path, &secrets, &Attempt::unclaimed(&path)),
+                Earlier::Unrecognized
+            ),
             "an entry that does not read as a cassette is left alone, not unlinked"
         );
         std::fs::remove_dir(&path).expect("the directory goes");
@@ -1583,7 +1621,10 @@ mod tests {
             let socket = std::os::unix::net::UnixListener::bind(&path)
                 .expect("a socket stands in for an entry that is not a regular file");
             assert!(
-                matches!(retire_earlier(&path, &secrets), Earlier::Unrecognized),
+                matches!(
+                    retire_earlier(&path, &secrets, &Attempt::unclaimed(&path)),
+                    Earlier::Unrecognized
+                ),
                 "an entry that is not a regular file is left alone before it is ever opened, so nothing blocks the teardown"
             );
             drop(socket);
@@ -1598,7 +1639,7 @@ mod tests {
             let parent = path.parent().expect("the path has a directory");
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555))
                 .expect("the directory goes read-only");
-            let outcome = retire_earlier(&path, &secrets);
+            let outcome = retire_earlier(&path, &secrets, &Attempt::unclaimed(&path));
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755))
                 .expect("the directory is writable again");
             // A process with DAC override may unlink in a read-only directory,
@@ -1696,6 +1737,150 @@ mod tests {
     }
 
     #[test]
+    fn a_restored_fixture_stamped_like_a_stale_copy_is_still_retired() {
+        // A fixture put back over the destination by a
+        // metadata-preserving copy carries the very millisecond its
+        // moved-aside copy carries. The attempt's stamp cannot be derived
+        // from that alone: the retirement's target would exist, the
+        // move-aside would be refused, and the old cassette would sit at
+        // the active name, replayable. The stamp is allocated over both
+        // artifacts instead, so the destination is retired under the next
+        // free one and the earlier attempt's copy is untouched.
+        let directory = tempfile::tempdir().expect("a scratch directory writes");
+        let path = directory.path().join("openai").join("restored.yaml");
+        let parent = path
+            .parent()
+            .expect("the path has a directory")
+            .to_path_buf();
+        std::fs::create_dir_all(&parent).expect("the provider directory creates");
+        let restored = Recorder::new("openai");
+        restored
+            .record(&retirement_request(), 200, &[], b"yesterday's answer")
+            .expect("the restored fixture's exchange records");
+        restored.write(&path).expect("the restored fixture writes");
+        let original = std::fs::read(&path).expect("the fixture reads");
+        let stamp = Attempt::unclaimed(&path);
+        let earlier_copy = artifact_path(&path, Artifact::Stale, &stamp)
+            .expect("the destination names an artifact");
+        std::fs::write(&earlier_copy, b"an earlier attempt's stale copy")
+            .expect("the earlier attempt's copy writes");
+
+        let session = Recorder::new("openai");
+        session
+            .record(&retirement_request(), 200, &[], b"today's answer")
+            .expect("today's exchange records");
+        session.refuse_exchange();
+        let (result, retired) = session.write_or_retire(&path, |error, refused_path, attempt| {
+            (retire_earlier(&path, error, attempt), refused_path)
+        });
+        assert!(result.is_err(), "the incomplete capture is still refused");
+        let (outcome, refused_path) = retired.expect("the recorder ran the retirement");
+        assert!(
+            matches!(outcome, Earlier::Stale),
+            "the restored fixture is moved aside, not left where it replays: {outcome}"
+        );
+        assert!(
+            !path.exists(),
+            "replay misses under the destination's own name"
+        );
+        assert_eq!(
+            std::fs::read(&earlier_copy).expect("the first attempt's copy reads"),
+            b"an earlier attempt's stale copy",
+            "the earlier attempt's stale copy is not overwritten"
+        );
+        let moved = artifacts(&parent, "restored", "stale");
+        assert_eq!(
+            moved.len(),
+            2,
+            "the restored fixture sits beside the earlier copy: {moved:?}"
+        );
+        let fresh: Vec<_> = moved
+            .iter()
+            .filter(|candidate| **candidate != earlier_copy)
+            .collect();
+        assert_eq!(fresh.len(), 1, "one new stale copy: {moved:?}");
+        assert_eq!(
+            std::fs::read(fresh[0]).expect("the new stale copy reads"),
+            original,
+            "and it is the fixture that was at the destination, byte for byte"
+        );
+        let account = refused_path.expect("the refused account is written");
+        let account_stamp = account
+            .to_string_lossy()
+            .split(".refused.")
+            .nth(1)
+            .and_then(|rest| rest.strip_suffix(".yaml").map(str::to_string))
+            .expect("the account carries an attempt stamp");
+        assert!(
+            fresh[0]
+                .to_string_lossy()
+                .contains(&format!(".stale.{account_stamp}.yaml")),
+            "the stale copy and the refused account still name one attempt: {} vs {}",
+            fresh[0].display(),
+            account.display()
+        );
+    }
+
+    #[test]
+    fn a_fixture_that_carries_a_secret_is_removed_rather_than_kept_aside() {
+        // The fixture at the destination may be one the host supplied by
+        // other means and never passed the checked writer, so the move-aside
+        // scans the text it would keep: what a secret carried is the one
+        // thing that must not stay readable on disk. A fixture the scanner
+        // refuses is removed the way a secrets refusal removes one, and the
+        // notice says so rather than claiming a stale copy was kept.
+        let directory = tempfile::tempdir().expect("a scratch directory writes");
+        let path = directory.path().join("openai").join("secret.yaml");
+        let parent = path
+            .parent()
+            .expect("the path has a directory")
+            .to_path_buf();
+        std::fs::create_dir_all(&parent).expect("the provider directory creates");
+        let earlier = Recorder::new("openai");
+        earlier
+            .record(&retirement_request(), 200, &[], b"a clean answer")
+            .expect("the earlier exchange records");
+        earlier.write(&path).expect("the clean cassette writes");
+        let text = std::fs::read_to_string(&path).expect("the cassette reads");
+        let leaked = text.replace("a clean answer", "Bearer abc.def.ghi");
+        assert_ne!(text, leaked, "the fixture carries what the scanner hunts");
+        std::fs::write(&path, leaked).expect("the host's own fixture writes");
+
+        let lost = CassetteError::IncompleteCapture { refused: 1 };
+        let outcome = retire_earlier(&path, &lost, &Attempt::unclaimed(&path));
+        assert!(
+            matches!(outcome, Earlier::RemovedAsSecret),
+            "a secret-bearing fixture is removed, not kept: {outcome}"
+        );
+        assert!(!path.exists(), "and nothing of it stays at the destination");
+        assert!(
+            artifacts(&parent, "secret", "stale").is_empty(),
+            "no stale copy of it is kept aside: {:?}",
+            artifacts(&parent, "secret", "stale")
+        );
+        assert!(
+            format!("{outcome}").contains("secret"),
+            "the notice says why it was removed rather than kept: {outcome}"
+        );
+
+        let clean = Recorder::new("openai");
+        clean
+            .record(&retirement_request(), 200, &[], b"an ordinary fixture")
+            .expect("an ordinary exchange records");
+        clean.write(&path).expect("an ordinary fixture writes");
+        let moved = retire_earlier(&path, &lost, &Attempt::unclaimed(&path));
+        assert!(
+            matches!(moved, Earlier::Stale),
+            "the control: a fixture the scanner passes is still kept"
+        );
+        assert_eq!(
+            artifacts(&parent, "secret", "stale").len(),
+            1,
+            "as a stale copy beside the destination"
+        );
+    }
+
+    #[test]
     fn a_non_secret_refusal_moves_the_earlier_cassette_aside_and_records_the_refused_capture() {
         let directory = tempfile::tempdir().expect("a scratch directory writes");
         let path = directory.path().join("openai").join("session.yaml");
@@ -1713,7 +1898,10 @@ mod tests {
 
         let lost = CassetteError::IncompleteCapture { refused: 1 };
         assert!(
-            matches!(retire_earlier(&path, &lost), Earlier::Stale),
+            matches!(
+                retire_earlier(&path, &lost, &Attempt::unclaimed(&path)),
+                Earlier::Stale
+            ),
             "a lost exchange moves the cassette aside rather than deleting it"
         );
         assert!(!path.exists(), "and replay still misses under its own name");
@@ -1750,9 +1938,9 @@ mod tests {
             .record(&retirement_request(), 200, &[], b"today's answer")
             .expect("today's exchange records");
         session.refuse_exchange();
-        let (result, retired) = session.write_or_retire(&path, |error, refused_path| {
+        let (result, retired) = session.write_or_retire(&path, |error, refused_path, attempt| {
             (
-                retire_earlier(&path, error),
+                retire_earlier(&path, error, attempt),
                 refused_path.expect("the recorder wrote the refused capture"),
             )
         });
@@ -1792,8 +1980,8 @@ mod tests {
             .record(&retirement_request(), 200, &[], b"the retry's answer")
             .expect("the retry's exchange records");
         retry.refuse_exchange();
-        let (result, retired) = retry.write_or_retire(&path, |error, refused_path| {
-            (retire_earlier(&path, error), refused_path)
+        let (result, retired) = retry.write_or_retire(&path, |error, refused_path, attempt| {
+            (retire_earlier(&path, error, attempt), refused_path)
         });
         assert!(result.is_err());
         let (_, retry_path) = retired.expect("the retry retired");
@@ -1826,8 +2014,8 @@ mod tests {
         flagged
             .record(&retirement_request(), 200, &[], b"Bearer abc.def.ghi")
             .expect("the flagged exchange records");
-        let (result, retired) = flagged.write_or_retire(&path, |error, refused_path| {
-            (retire_earlier(&path, error), refused_path)
+        let (result, retired) = flagged.write_or_retire(&path, |error, refused_path, attempt| {
+            (retire_earlier(&path, error, attempt), refused_path)
         });
         let error = result.expect_err("a secrets refusal refuses the write");
         assert!(matches!(error, CassetteError::Secrets(_)), "{error:?}");
@@ -1866,8 +2054,8 @@ mod tests {
             )
             .expect("the exchange with the credential records");
         session.refuse_exchange();
-        let (result, retired) = session.write_or_retire(&path, |error, refused_path| {
-            (retire_earlier(&path, error), refused_path)
+        let (result, retired) = session.write_or_retire(&path, |error, refused_path, attempt| {
+            (retire_earlier(&path, error, attempt), refused_path)
         });
         assert!(
             matches!(result, Err(CassetteError::IncompleteCapture { refused: 1 })),
@@ -1888,8 +2076,8 @@ mod tests {
             .record(&retirement_request(), 200, &[], b"a clean answer")
             .expect("a clean exchange records");
         clean.refuse_exchange();
-        let (result, retired) = clean.write_or_retire(&path, |error, refused_path| {
-            (retire_earlier(&path, error), refused_path)
+        let (result, retired) = clean.write_or_retire(&path, |error, refused_path, attempt| {
+            (retire_earlier(&path, error, attempt), refused_path)
         });
         assert!(result.is_err());
         let (_, refused_path) = retired.expect("the recorder ran the retirement");
@@ -1918,7 +2106,10 @@ mod tests {
             .expect("the earlier cassette writes");
         pad_with_a_comment(&path, RETIRE_READ_LIMIT + 1);
         assert!(
-            matches!(retire_earlier(&path, &secrets), Earlier::Oversized),
+            matches!(
+                retire_earlier(&path, &secrets, &Attempt::unclaimed(&path)),
+                Earlier::Oversized
+            ),
             "a file past the bound is left alone, whatever it is"
         );
         assert_eq!(
@@ -1934,7 +2125,10 @@ mod tests {
             .set_len(RETIRE_READ_LIMIT)
             .expect("the file grows to the bound");
         assert!(
-            matches!(retire_earlier(&path, &secrets), Earlier::Unrecognized),
+            matches!(
+                retire_earlier(&path, &secrets, &Attempt::unclaimed(&path)),
+                Earlier::Unrecognized
+            ),
             "at the bound it is read, and what is no cassette is left as one, not as oversized"
         );
         assert!(path.exists());

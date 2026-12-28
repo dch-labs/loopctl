@@ -600,9 +600,11 @@ impl AnthropicClient {
 /// the non-streaming shape carries in the block.
 ///
 /// The accumulator's own rule for a client tool's arguments: no fragments
-/// is the empty object, anything else is parsed whole. A fragment stream
-/// that does not parse answers `None`, and the block keeps the `input` its
-/// start carried — an unparseable input is never invented, only the one
+/// is the empty object, anything else is parsed whole. Only a block that
+/// streamed fragments is parsed at all, so that empty object is never
+/// written into a block the wire sent without one. A fragment stream that
+/// does not parse answers `None`, and the block keeps the `input` its
+/// start carried: an unparseable input is never invented, only the one
 /// the provider actually sent is filled in.
 fn parse_json_fragments(fragments: &str) -> Option<Value> {
     if fragments.is_empty() {
@@ -2288,6 +2290,7 @@ fn build_request_body(
     let msgs: Vec<Value> = non_system
         .iter()
         .map(|m| convert_message(m, replay_reasoning, effort, ProviderEvents::Replay))
+        .filter(|converted| !content_is_empty(converted))
         .collect();
     let effective_system = effective_system.unwrap_or_default();
     let (tools_val, tool_choice) = if let Some(rf) = response_format {
@@ -2495,6 +2498,24 @@ fn native_thinking_block(text: &str, signature: Option<&str>, redacted: Option<&
             "thinking": text,
             "signature": signature.unwrap_or_default(),
         })
+    }
+}
+
+/// Whether a converted message's `content` says nothing, in either
+/// dialect's spelling: an empty block array, or the empty string the
+/// Anthropic shape writes for a message with no text.
+///
+/// Both APIs reject a message whose content is empty, and a message can
+/// come out empty after conversion even when it went in with parts: an
+/// assistant turn made only of provider events, which every Bedrock path
+/// drops and this wire drops unless the event came from it, has nothing
+/// left to send. Checked after conversion rather than on the parts before
+/// it, since only the conversion knows what survives.
+pub(super) fn content_is_empty(converted: &serde_json::Value) -> bool {
+    match converted.get("content") {
+        Some(serde_json::Value::Array(blocks)) => blocks.is_empty(),
+        Some(serde_json::Value::String(text)) => text.is_empty(),
+        _ => true,
     }
 }
 
@@ -3444,13 +3465,19 @@ impl StreamEmitter {
 
     /// Forward a closed server-tool block as one whole provider event.
     ///
-    /// The fragments the block streamed are parsed into its `input` first,
-    /// so the event carries what the provider sent and not the start's
-    /// empty object; a fragment stream that does not parse leaves the
-    /// input as the start carried it. The part opens and closes at the
-    /// block's own index, and nothing here touches a client-tool lane.
+    /// A block that streamed its input in fragments has them parsed into
+    /// its `input` first, so the event carries what the provider sent and
+    /// not the start's empty object; a fragment stream that does not parse
+    /// leaves the input as the start carried it. A block that streamed no
+    /// fragment is forwarded exactly as the wire sent it: a
+    /// `server_tool_use` whose start already carried its complete input has
+    /// nothing to fill it in from, and a `web_search_tool_result` arrives
+    /// whole — so neither gains nor loses an `input`. The part opens and
+    /// closes at the block's own index, and nothing here touches a
+    /// client-tool lane.
     fn forward_server_tool(&mut self, mut server_tool: OpenServerTool) {
-        if let Some(input) = parse_json_fragments(&server_tool.input_json)
+        if !server_tool.input_json.is_empty()
+            && let Some(input) = parse_json_fragments(&server_tool.input_json)
             && let Some(block) = server_tool.block.as_object_mut()
         {
             block.insert("input".to_string(), input);
@@ -4494,6 +4521,73 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0]["role"], "user");
         assert_eq!(messages[0]["content"], "hello");
+    }
+
+    #[test]
+    fn a_turn_of_foreign_provider_events_sends_no_message_with_empty_content() {
+        // The API rejects a message whose content is empty, and an assistant
+        // turn whose only parts were another wire's provider events converts
+        // to exactly that: the events this wire does not own are dropped and
+        // nothing is left to send. The conversion is filtered, so the request
+        // carries the turns that survive — and this wire's own event still
+        // rides back verbatim, as the API requires of server-tool blocks.
+        let foreign = crate::message::Message::new(
+            crate::message::Role::Assistant,
+            vec![crate::message::MessagePart::provider_event(
+                "openai",
+                "url_citation",
+                serde_json::json!({ "url": "https://example.test/", "start_index": 0 }),
+            )],
+        );
+        let own_block = serde_json::json!({
+            "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+            "input": { "query": "rust" }
+        });
+        let own = crate::message::Message::new(
+            crate::message::Role::Assistant,
+            vec![crate::message::MessagePart::provider_event(
+                "anthropic",
+                "server_tool_use",
+                own_block.clone(),
+            )],
+        );
+        let msgs = vec![
+            Message::user("look it up"),
+            foreign,
+            Message::user("and then what"),
+            own,
+            Message::user("thanks"),
+        ];
+        let body = build_request_body(
+            &RequestBodySpec {
+                model: "claude-3",
+                messages: &msgs,
+                system: None,
+                tools: None,
+                response_format: None,
+                tool_constraint: &ToolConstraint::None,
+            },
+            false,
+            DEFAULT_MAX_TOKENS,
+            None,
+            false,
+        );
+        let sent = body["messages"].as_array().unwrap();
+        assert_eq!(
+            sent.len(),
+            4,
+            "the turn of foreign events is left out, the rest stays: {sent:?}"
+        );
+        assert!(
+            sent.iter().all(|message| message["content"]
+                .as_array()
+                .is_none_or(|blocks| !blocks.is_empty())),
+            "no message goes out with empty content: {sent:?}"
+        );
+        assert_eq!(
+            sent[2]["content"][0], own_block,
+            "this wire's own provider event rides back verbatim: {sent:?}"
+        );
     }
 
     #[test]
@@ -9043,6 +9137,75 @@ mod tests {
             message.parts[1].is_text(),
             "and the text block follows it: {:?}",
             message.parts
+        );
+    }
+
+    #[test]
+    fn a_server_tool_block_that_streamed_no_input_is_forwarded_as_the_wire_sent_it() {
+        // Only a block that streamed its input in fragments has an `input`
+        // filled in. A `web_search_tool_result` arrives whole and streams no
+        // fragment at all, and a `server_tool_use` whose start already
+        // carried its complete input has nothing left to fill in: neither
+        // may gain or lose an `input`, since the block is what the provider
+        // returned and is replayed verbatim on the next request.
+        let mut em = StreamEmitter::default();
+        em.started = true;
+        em.on_block_start(Some(serde_json::json!({
+            "index": 0,
+            "content_block": {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": [{ "type": "web_search_result", "url": "https://example.test/",
+                              "title": "An example" }]
+            }
+        })));
+        em.on_block_stop(None);
+        em.on_block_start(Some(serde_json::json!({
+            "index": 1,
+            "content_block": {
+                "type": "server_tool_use", "id": "srvtoolu_2", "name": "web_search",
+                "input": { "query": "rust language" }
+            }
+        })));
+        em.on_block_stop(None);
+        em.on_message_stop();
+        let events = em.drain();
+        let forwarded: Vec<serde_json::Value> = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::PartStart(start) => start
+                    .part
+                    .as_ref()
+                    .and_then(MessagePart::as_provider_event)
+                    .map(|(_, _, data)| data.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            forwarded,
+            vec![
+                serde_json::json!({
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtoolu_1",
+                    "content": [{ "type": "web_search_result", "url": "https://example.test/",
+                                  "title": "An example" }]
+                }),
+                serde_json::json!({
+                    "type": "server_tool_use", "id": "srvtoolu_2", "name": "web_search",
+                    "input": { "query": "rust language" }
+                }),
+            ],
+            "each block reaches the history exactly as the wire sent it"
+        );
+        assert!(
+            forwarded[0].get("input").is_none(),
+            "a result block gains no input the provider never sent: {:?}",
+            forwarded[0]
+        );
+        assert_eq!(
+            forwarded[1]["input"],
+            serde_json::json!({ "query": "rust language" }),
+            "and a complete input at the start is not replaced by an empty one"
         );
     }
 }

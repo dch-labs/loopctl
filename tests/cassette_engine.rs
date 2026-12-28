@@ -784,6 +784,62 @@ fn test_scan_for_secrets_finds_the_shapes_the_harness_missed() {
     }
 }
 
+/// The gate on the two authentication schemes as cases: every spelling of
+/// the separator and of the credential, and the prose a `basic` in a
+/// sentence must not trip over.
+///
+/// One table, so a fix for one spelling has to keep the others green — the
+/// gate has lost a spelling in each round it was reviewed: a word boundary,
+/// an escaped separator, a doubled space, and a credential shorter than the
+/// length floor once used to keep prose out.
+#[test]
+fn test_a_scheme_credential_is_found_however_the_separator_and_credential_are_spelled() {
+    for (text, expected) in [
+        ("Authorization: Bearer x", "bearer token present"),
+        ("Authorization: Bearer\tx", "bearer token present"),
+        (r#"{"content":"\nBearer x"}"#, "bearer token present"),
+        ("Authorization: Bearer  x", "bearer token present"),
+        (
+            "authorization: Basic dXNlcjpwYXNz",
+            "basic credential present",
+        ),
+        (
+            "authorization: Basic  dXNlcjpwYXNz",
+            "basic credential present",
+        ),
+        (
+            "Authorization: Basic\tdXNlcjpwYXNzd29yZA==",
+            "basic credential present",
+        ),
+        (
+            r#"{"content":"Basic\n\ndXNlcjpwYXNz"}"#,
+            "basic credential present",
+        ),
+        ("authorization: Basic dTpw", "basic credential present"),
+        ("authorization: Basic dTo=", "basic credential present"),
+    ] {
+        let findings = scan_for_secrets(text);
+        assert!(
+            findings.iter().any(|finding| finding.contains(expected)),
+            "{text:?} should yield {expected:?}: {findings:?}"
+        );
+    }
+    for clean in [
+        "a basic example of the flow",
+        "the basic authentication scheme",
+        "the basic characterization of the flow",
+        "this is quite basic really",
+        "the basics of it",
+        "Basic short",
+    ] {
+        assert!(
+            scan_for_secrets(clean).is_empty(),
+            "{clean:?} is no credential: {:?}",
+            scan_for_secrets(clean)
+        );
+    }
+}
+
 #[test]
 fn test_an_escaped_bearer_in_a_json_body_is_refused_at_publication() {
     // A recorded response body is JSON text, so a newline before a scheme

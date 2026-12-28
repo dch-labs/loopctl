@@ -275,7 +275,10 @@ impl SqliteMemoryStore {
     ///
     /// Takes the connection as the constructors leave it, busy timeout
     /// included: nothing here replaces the busy handler, so a caller that
-    /// arms its own before calling keeps it.
+    /// arms its own before calling keeps it. What it does clear is the
+    /// thread's lock-wait deadline, since the bootstrap is a connection
+    /// entered: the fallback an earlier unarmed wait stored there belongs
+    /// to that wait and not to these statements.
     /// WAL on an in-memory database reports `memory` instead — the
     /// pragma statement still succeeds, and journaling is irrelevant
     /// without a file. Columns a database written before them lacks are
@@ -292,6 +295,7 @@ impl SqliteMemoryStore {
     /// Any pragma statement, DDL batch, or migration failure, mapped from
     /// [`rusqlite`](rusqlite).
     fn configure(conn: &mut Connection) -> Result<(), SqliteMemoryError> {
+        clear_lock_wait();
         let _journal: String = conn
             .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
             .map_err(SqliteMemoryError::from)?;
@@ -399,6 +403,7 @@ impl SqliteMemoryStore {
             tracing::dispatcher::with_default(&dispatch, move || {
                 let _in_the_callers_span = span.enter();
                 let mut guard = recover_guard(conn.lock());
+                clear_lock_wait();
                 if seen_by_worker.load(Ordering::Acquire) {
                     tracing::debug!(
                         target: "loopctl_sqlite",
@@ -1208,6 +1213,7 @@ impl LoopMemory for SqliteMemoryStore {
     /// write is in flight.
     fn len(&self) -> usize {
         let conn = recover_guard(self.conn.lock());
+        clear_lock_wait();
         match conn.query_row("SELECT COUNT(*) FROM memory_entries", [], |row| {
             row.get::<_, i64>(0)
         }) {
@@ -1251,7 +1257,10 @@ thread_local! {
     /// Set by [`arm_lock_wait`] before a statement that may wait for the
     /// lock and restored by [`restore_lock_wait`] once it has returned or
     /// failed, so a budget never leaks past the statement it was meant
-    /// for. The busy handler runs on the thread that is waiting, which is
+    /// for — and cleared by [`clear_lock_wait`] where a connection is
+    /// entered, so the fallback [`keep_waiting`] stores for an unarmed
+    /// statement never reaches the next one. The busy handler runs on the
+    /// thread that is waiting, which is
     /// what makes a thread-local the right home for it: two stores waiting
     /// on two threads never read each other's deadline.
     static LOCK_DEADLINE: std::cell::Cell<Option<std::time::Instant>> =
@@ -1299,6 +1308,25 @@ fn restore_lock_wait(previous: Option<std::time::Instant>) {
     LOCK_DEADLINE.with(|deadline| deadline.set(previous));
 }
 
+/// Start a fresh lock-wait episode on the thread entering a connection.
+///
+/// The fallback deadline [`keep_waiting`] writes for an unarmed statement
+/// is stored in the cell above, and no statement ends by clearing it: a
+/// thread that has waited once carries that deadline into whatever it runs
+/// next. Nothing would refuse earlier — until the deadline passes, which
+/// it does once the wait it was minted for is over — and then the next
+/// unarmed statement on the thread, another connection's bootstrap
+/// `CREATE` or a `PRAGMA` of its own, reads an expired deadline and
+/// answers `SQLITE_BUSY` on its first callback: a refusal under contention
+/// that nobody asked for. So the cell is cleared where a connection is
+/// entered — [`SqliteMemoryStore::configure`],
+/// [`SqliteMemoryStore::run_blocking`] and [`SqliteMemoryStore::len`], the
+/// three places this crate runs a statement — and the fallback bounds the
+/// operation that set it, never the one after.
+fn clear_lock_wait() {
+    LOCK_DEADLINE.with(|deadline| deadline.set(None));
+}
+
 /// The connection's busy handler: wait out a competing writer, within
 /// the thread's deadline.
 ///
@@ -1315,6 +1343,10 @@ fn restore_lock_wait(previous: Option<std::time::Instant>) {
 /// by [`WRITE_BUSY_TIMEOUT`] from the first retry and the statement that
 /// waits without a budget cannot wait forever. An explicitly armed budget
 /// is never replaced: the fallback fills an empty cell and nothing else.
+/// Write-back into the cell is what keeps the wait bounded, and the
+/// cell is cleared when a connection is entered
+/// ([`clear_lock_wait`]), so a fallback bounds one operation's unarmed
+/// wait and is never inherited by the statement after it.
 fn keep_waiting(_count: i32) -> bool {
     std::thread::sleep(Duration::from_millis(1));
     let deadline = LOCK_DEADLINE.with(|deadline| {
@@ -3059,5 +3091,84 @@ mod tests {
             "the armed short budget stands; the fallback did not widen it to five seconds: {until:?}"
         );
         restore_lock_wait(None);
+    }
+
+    #[test]
+    fn an_expired_fallback_never_reaches_the_next_operation() {
+        // The residue of an unarmed wait: keep_waiting writes its fallback
+        // into the cell, and no statement ends by clearing it. Left there it
+        // outlives the wait it was minted for, and the next unarmed
+        // statement on the thread — another connection's bootstrap CREATE, a
+        // PRAGMA, a count — reads an expired deadline and answers
+        // SQLITE_BUSY on its first callback. Entering a connection clears
+        // it, so the fallback bounds one operation and never the next.
+        let expired = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("the clock reaches a second back");
+        restore_lock_wait(Some(expired));
+        assert!(
+            !keep_waiting(0),
+            "premise: an expired deadline refuses the very first retry"
+        );
+
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        SqliteMemoryStore::configure(&mut conn).unwrap();
+        assert!(
+            LOCK_DEADLINE.with(std::cell::Cell::get).is_none(),
+            "a connection's bootstrap starts its own episode: another statement's expired deadline is not inherited"
+        );
+        drop(conn);
+
+        let store = SqliteMemoryStore::in_memory().unwrap();
+        restore_lock_wait(Some(expired));
+        assert_eq!(store.len(), 0, "the count runs a statement of its own");
+        assert!(
+            LOCK_DEADLINE.with(std::cell::Cell::get).is_none(),
+            "and clears the residue as it takes the connection"
+        );
+
+        // An operation on the blocking pool, on a pool of one worker thread:
+        // the residue one operation leaves there is the residue the next one
+        // finds, whichever thread that turns out to be.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let planted = runtime.block_on(SqliteMemoryStore::run_blocking(
+            Arc::clone(&store.conn),
+            move |_conn, _abandoned| {
+                restore_lock_wait(Some(expired));
+                Ok(())
+            },
+        ));
+        assert!(
+            planted.is_ok(),
+            "the residue is planted on the worker thread: {planted:?}"
+        );
+        let seen = runtime.block_on(SqliteMemoryStore::run_blocking(
+            Arc::clone(&store.conn),
+            |_conn, _abandoned| Ok(LOCK_DEADLINE.with(std::cell::Cell::get)),
+        ));
+        assert_eq!(
+            seen.expect("the second operation runs"),
+            None,
+            "an operation that takes the connection begins with no deadline of the last one's"
+        );
+
+        assert!(
+            keep_waiting(0),
+            "so a wait that starts afresh is given a fallback of its own rather than an expired one"
+        );
+        let fresh = LOCK_DEADLINE
+            .with(std::cell::Cell::get)
+            .expect("the handler stored its fallback");
+        let until = fresh.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            until <= WRITE_BUSY_TIMEOUT
+                && until > WRITE_BUSY_TIMEOUT.saturating_sub(Duration::from_secs(1)),
+            "bounded by the write timeout again, from this retry: {until:?}"
+        );
+        restore_lock_wait(None);
+        drop(runtime);
     }
 }

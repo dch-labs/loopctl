@@ -1362,7 +1362,7 @@ fn anthropic_body(request: &StreamRequest, max_tokens: u32) -> serde_json::Value
                 crate::provider::anthropic::ProviderEvents::Drop,
             )
         })
-        .filter(|converted| !content_is_empty(converted))
+        .filter(|converted| !crate::provider::anthropic::content_is_empty(converted))
         .collect();
     let mut body = serde_json::json!({
         "anthropic_version": "bedrock-2023-05-31",
@@ -1399,23 +1399,6 @@ fn anthropic_body(request: &StreamRequest, max_tokens: u32) -> serde_json::Value
 /// [`max_tokens`](BedrockClientBuilder::max_tokens) setting — models
 /// whose own cap is lower reject a budget above it, so configure it
 /// per client for those.
-/// Whether a converted message's `content` says nothing, in either
-/// dialect's spelling: an empty block array, or the empty string the
-/// Anthropic shape writes for a message with no text.
-///
-/// Both APIs reject a message whose content is empty, and a message can
-/// come out empty after conversion even when it went in with parts: an
-/// assistant turn made only of provider events, which every Bedrock path
-/// drops, has nothing left to send. Checked after conversion rather than
-/// on the parts before it, since only the conversion knows what survives.
-fn content_is_empty(converted: &serde_json::Value) -> bool {
-    match converted.get("content") {
-        Some(serde_json::Value::Array(blocks)) => blocks.is_empty(),
-        Some(serde_json::Value::String(text)) => text.is_empty(),
-        _ => true,
-    }
-}
-
 fn converse_body(request: &StreamRequest, max_tokens: u32) -> serde_json::Value {
     let (messages, system) =
         crate::provider::fold_system_messages(&request.messages, request.system.as_deref());
@@ -1423,7 +1406,7 @@ fn converse_body(request: &StreamRequest, max_tokens: u32) -> serde_json::Value 
         .iter()
         .filter(|m| !m.parts.is_empty())
         .map(|m| converse_message(m))
-        .filter(|converted| !content_is_empty(converted))
+        .filter(|converted| !crate::provider::anthropic::content_is_empty(converted))
         .collect();
     let mut body = serde_json::json!({
         "messages": converted,

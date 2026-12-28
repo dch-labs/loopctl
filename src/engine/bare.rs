@@ -1675,18 +1675,24 @@ impl<C: ApiClient> BareLoop<C> {
     ///
     /// The provider returned its server-tool blocks and a `pause_turn`
     /// stop reason, expecting another request carrying them; this crate
-    /// does not yet issue that continuation, so the run stops here with a
-    /// configuration error that names the stop reason and the tool it was
-    /// served under — the host learns its turn was cut and which tool
-    /// paused it, rather than reading a partial answer as the whole.
-    fn paused_turn_error() -> LoopError {
+    /// does not yet issue that continuation, so the run stops here with an
+    /// error that names the stop reason and carries the response the turn
+    /// assembled — the message a continuation is built from, server-tool
+    /// blocks included — together with the usage the provider billed for
+    /// it. The host learns its turn was cut, which tool paused it, and has
+    /// what it needs to continue the turn itself, rather than reading a
+    /// partial answer as the whole.
+    fn paused_turn_error(served: llm_turn::TurnServing) -> LoopError {
         LoopError::PausedTurn {
             message: "stop reason `pause_turn`: the message carries the server-tool \
                  blocks the provider ran, and a continuation is a new request with the \
                  same provider-tool definitions and those blocks in the history; this \
-                 engine does not issue it — disable provider tools for this run, or \
-                 continue the turn with a provider client that does"
+                 engine does not issue it — the response rides this error, so a host \
+                 that wants the turn continued sends that request itself, or disables \
+                 provider tools for the run"
                 .to_string(),
+            response: Box::new(served.message),
+            usage: served.usage,
         }
     }
 
@@ -3344,14 +3350,6 @@ impl<C: ApiClient> BareLoop<C> {
             .collect()
     }
 
-    /// The usage a failed attempt's error carries, for its failed
-    /// turn-end event.
-    ///
-    /// Only the repetition guard's rejection of a completed response
-    /// carries a usage report — the refused completion spent real
-    /// tokens, and the failed turn's record says which. Every other
-    /// turn failure reports zeros, as it always did: the wire carried
-    /// nothing to say.
     /// The stop reason a failed turn reports to observers.
     ///
     /// [`StreamStopReason::EndTurn`] for every failure but a paused turn,
@@ -3365,9 +3363,20 @@ impl<C: ApiClient> BareLoop<C> {
         }
     }
 
+    /// The usage a failed attempt's error carries, for its failed
+    /// turn-end event.
+    ///
+    /// Two failures carry a usage report: the repetition guard's rejection
+    /// of a completed response, and a turn the provider paused mid-way —
+    /// both spent real tokens, and the failed turn's record says how many.
+    /// Every other turn failure reports zeros, as it always did: the wire
+    /// carried nothing to say.
     fn failed_attempt_usage(error: &LoopError) -> TurnUsage {
         match error {
             LoopError::RepetitionDetected {
+                usage: Some(usage), ..
+            }
+            | LoopError::PausedTurn {
                 usage: Some(usage), ..
             } => TurnUsage::from_report(Some(usage)),
             _ => TurnUsage::zeros(),

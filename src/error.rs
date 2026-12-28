@@ -712,7 +712,12 @@ pub enum LoopError {
     /// another request carrying them. The engine stops the run here
     /// rather than completing on a partial answer that reads as whole,
     /// and a host that wants the turn continued drives that request itself
-    /// from the parts the message carries. Distinct from
+    /// from [`response`](Self::PausedTurn::response) — the message the
+    /// provider returned, server-tool blocks and all, exactly as the
+    /// observer-facing turn would have carried it — beside the same
+    /// provider-tool definitions. The provider was already billed for the
+    /// tokens it reported, so `usage` carries them and the failed turn's
+    /// end event counts them. Distinct from
     /// [`Config`](Self::Config) so a host can match it without parsing
     /// prose, and paired with
     /// [`StreamStopReason::PauseTurn`](crate::stream::StreamStopReason::PauseTurn)
@@ -721,12 +726,31 @@ pub enum LoopError {
         "the provider paused the turn and expects a continuation this engine does not issue: {message}"
     )]
     PausedTurn {
-        /// What the provider returned and what a continuation needs.
+        /// Why the run stopped, and what a continuation needs.
         ///
-        /// Names the stop reason and the server-tool blocks on the
-        /// message, so a host reading only the error knows what it would
-        /// have to send.
+        /// Names the stop reason and the request a host continuing the
+        /// turn would send, so a host reading only the error knows what
+        /// it would have to do.
         message: String,
+
+        /// The response the provider paused on, as it assembled it.
+        ///
+        /// The message the run would have committed as the turn's answer:
+        /// its text, and the server-tool blocks a continuation must carry
+        /// back in the history. Held here because the run ends before the
+        /// message reaches the machine's history, so this is the only place
+        /// a host reading the error finds what it is asked to continue
+        /// from — the engine still issues no continuation.
+        response: Box<crate::message::Message>,
+
+        /// The tokens the paused turn was billed for, when the provider
+        /// reported any.
+        ///
+        /// `None` on a provider that omits usage from the response shape.
+        /// Carried so the run's accounting is not lost with the turn: the
+        /// failed-turn event reports it, and a host that continues the
+        /// turn itself can count it against the same budget.
+        usage: Option<crate::stream::Usage>,
     },
 
     /// A memory backend refused an operation because another writer

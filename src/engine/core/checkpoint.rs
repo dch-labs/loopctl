@@ -24,13 +24,14 @@ use super::machine::LoopMachine;
 /// serialized whole, so a checkpoint can be written out and resumed in
 /// another process — except the run record's clock instants, which do not
 /// serialize: a restored run's duration reads zero and its end is unset.
-/// The format is the message format: a checkpoint whose history carries a
-/// [`ProviderEvent`](crate::message::MessagePart::ProviderEvent) part
+/// The format is the message format: a checkpoint any of whose messages
+/// carries a [`ProviderEvent`](crate::message::MessagePart::ProviderEvent)
+/// part — the machine's history or the steering leftovers it hands on —
 /// reads only with the crate version that knows that part, and an older
 /// binary refuses the whole checkpoint at the edge rather than resuming
 /// without it. A host that hands checkpoints between versions of this
-/// crate keeps them on one version, or resumes them before the history
-/// first holds one.
+/// crate keeps them on one version, or resumes them before the first of
+/// their messages holds one.
 /// The machine is parked
 /// ([`MachineState::Paused`](super::MachineState::Paused)) — `resume`
 /// refuses a checkpoint whose machine is not.

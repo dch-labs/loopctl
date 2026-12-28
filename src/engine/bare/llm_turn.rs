@@ -573,7 +573,7 @@ impl<C: ApiClient> BareLoop<C> {
                     usage: response.usage,
                     stop_reason: response.stop_reason,
                     transport_fallback: false,
-                    request: crate::api::SentRequest::new(request, &carried),
+                    request: crate::api::SentRequest::new(request, &carried, &served),
                 })
             }
             Err(e) => Err(self.record_turn_failure(turn, e, &served)),
@@ -727,7 +727,7 @@ impl<C: ApiClient> BareLoop<C> {
                         usage: fallback_usage,
                         stop_reason: fallback_stop_reason,
                         transport_fallback: true,
-                        request: crate::api::SentRequest::new(request.clone(), &carried),
+                        request: crate::api::SentRequest::new(request.clone(), &carried, &served),
                     });
                 }
             }
@@ -740,7 +740,7 @@ impl<C: ApiClient> BareLoop<C> {
             usage,
             stop_reason,
             transport_fallback: false,
-            request: crate::api::SentRequest::new(request, &carried),
+            request: crate::api::SentRequest::new(request, &carried, &served),
         })
     }
 

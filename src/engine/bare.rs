@@ -1712,7 +1712,7 @@ impl<C: ApiClient> BareLoop<C> {
                  with those blocks in the history, or disables provider tools for the \
                  run"
             .to_string(),
-            response: Box::new(served.message),
+            response: crate::error::PausedResponse::new(served.message),
             usage: served.usage,
             request: Box::new(served.request),
         }

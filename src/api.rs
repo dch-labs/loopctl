@@ -134,8 +134,13 @@ impl StreamRequest {
 /// never saw.
 ///
 /// `#[non_exhaustive]` so fields can be added in minor releases: a host
-/// reads the fields, and the crate builds it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// reads the fields, and the crate builds it. Its `Debug` prints the
+/// snapshot's shape and none of its content — the messages and the system
+/// prompt are the conversation, retrieved memory and transient policy
+/// context included — so a log line or a `{:?}` of the error that carries
+/// one keeps the text out of the log; serializing it carries the content
+/// whole, which is the deliberate way to hand it on.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct SentRequest {
     /// The conversation the turn sent, transient context included.
@@ -157,12 +162,16 @@ pub struct SentRequest {
     /// it advertises the same surface the paused call was served with.
     pub tools: Option<Vec<ToolSchema>>,
 
-    /// The model the request named, when it named one.
+    /// The model the call was served as.
     ///
-    /// `None` when the request left the model to the client — a host
-    /// continuing the turn then keeps the client it used, or names the
-    /// model it resolved itself.
-    pub model: Option<String>,
+    /// The request's own override when it named one, and the client's
+    /// default as the turn read it otherwise — the figure the provider was
+    /// actually asked for, not the override alone. It is recorded because a
+    /// client's default is mutable state: another owner can change it
+    /// between the pause and the continuation, and a host repeating this
+    /// snapshot then still names the model the paused turn spoke to rather
+    /// than whichever default stands when it continues.
+    pub model: String,
 
     /// The thinking effort the request asked for, when it asked for one.
     ///
@@ -195,23 +204,95 @@ pub struct SentRequest {
     pub response_format: Option<crate::structured::ResponseFormat>,
 }
 
+impl std::fmt::Debug for SentRequest {
+    /// Prints the snapshot's shape, never its content.
+    ///
+    /// Counts for what the turn said — the messages, the system prompt, the
+    /// tools, the provider-native tools — and the values that are not
+    /// conversation: the model the call was served as, the thinking effort,
+    /// and which constraint and format the request carried. A host that
+    /// needs the text reads the fields; a host that needs it in a log has
+    /// asked for the conversation to be in the log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let constraint = match &self.tool_constraint {
+            crate::structured::SentToolConstraint::None => "none",
+            crate::structured::SentToolConstraint::Strict => "strict",
+            #[cfg(feature = "grammar")]
+            crate::structured::SentToolConstraint::Grammar { .. } => "grammar",
+        };
+        f.debug_struct("SentRequest")
+            .field(
+                "messages",
+                &format_args!("<{} messages>", self.messages.len()),
+            )
+            .field(
+                "system",
+                &format_args!(
+                    "<{}>",
+                    if self.system.is_some() {
+                        "set"
+                    } else {
+                        "unset"
+                    }
+                ),
+            )
+            .field(
+                "tools",
+                &format_args!(
+                    "<{}>",
+                    self.tools.as_ref().map_or_else(
+                        || "unset".to_string(),
+                        |tools| format!("{} schemas", tools.len())
+                    )
+                ),
+            )
+            .field("model", &self.model)
+            .field("effort", &self.effort)
+            .field(
+                "provider_tools",
+                &format_args!("<{} tools>", self.provider_tools.len()),
+            )
+            .field("tool_constraint", &constraint)
+            .field(
+                "response_format",
+                &format_args!(
+                    "<{}>",
+                    if self.response_format.is_some() {
+                        "set"
+                    } else {
+                        "unset"
+                    }
+                ),
+            )
+            .finish()
+    }
+}
+
 impl SentRequest {
     /// The request a turn sent: `request` as built, with the options that
     /// shaped the call.
     ///
     /// Takes the request by value, so the turn that hands its own request
     /// over copies nothing of the conversation, and reads the option fields
-    /// a continuation depends on: the model, the thinking effort, the
-    /// provider-native tools, and the two knobs that reshape the advertised
-    /// tool surface — the constraint the provider applies to the schemas and
-    /// the response format that can replace them.
+    /// a continuation depends on: the thinking effort, the provider-native
+    /// tools, and the two knobs that reshape the advertised tool surface —
+    /// the constraint the provider applies to the schemas and the response
+    /// format that can replace them. `served` is the model the call was
+    /// served as, which the turn has already resolved: the request's own
+    /// override, or the client's default it read, so the snapshot names the
+    /// model the provider was asked for however the client's default moves
+    /// afterwards.
     #[must_use]
-    pub fn new(request: StreamRequest, options: &crate::structured::RequestOptions) -> Self {
+    pub fn new(
+        request: StreamRequest,
+        options: &crate::structured::RequestOptions,
+        served: &str,
+    ) -> Self {
         Self {
             messages: request.messages,
             system: request.system,
             tools: request.tools,
-            model: options.model.clone(),
+            model: served.to_string(),
             effort: options.effort,
             provider_tools: options.provider_tools.clone(),
             tool_constraint: crate::structured::SentToolConstraint::of(options),
@@ -875,6 +956,56 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[test]
+    fn a_sent_request_prints_its_shape_and_none_of_its_conversation() {
+        // The snapshot is handed out on an error a host may log, so its
+        // `Debug` shows what it holds — the counts, the model, the effort,
+        // which constraint and format ride — and never the text: the
+        // messages and the system prompt are the conversation, retrieved
+        // memory and transient policy context included.
+        let request = StreamRequest::new(vec![Message::user(
+            "the retrieved memory says the account is 4111",
+        )])
+        .with_system(Some(
+            "policy: never reveal the internal escalation path".to_string(),
+        ))
+        .with_tools(Some(vec![crate::tool::ToolSchema::new(
+            "echo".to_string(),
+            "Echo back".to_string(),
+            serde_json::json!({ "type": "object" }),
+        )]));
+        let snapshot = SentRequest::new(
+            request,
+            &crate::structured::RequestOptions::default(),
+            "served-model",
+        );
+        let printed = format!("{snapshot:?}");
+        assert!(
+            !printed.contains("4111"),
+            "the messages stay out of a log line: {printed}"
+        );
+        assert!(
+            !printed.contains("escalation path"),
+            "and so does the system prompt: {printed}"
+        );
+        assert!(
+            printed.contains("<1 messages>")
+                && printed.contains("<set>")
+                && printed.contains("<1 schemas>")
+                && printed.contains("served-model"),
+            "while the shape says what the snapshot holds: {printed}"
+        );
+        assert_eq!(
+            snapshot
+                .messages
+                .first()
+                .map(Message::text_content)
+                .as_deref(),
+            Some("the retrieved memory says the account is 4111"),
+            "and the content is still there for the host that reads it"
+        );
     }
 
     #[test]

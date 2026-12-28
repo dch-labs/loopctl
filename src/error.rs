@@ -714,6 +714,16 @@ pub enum LoopError {
     /// prose, and paired with
     /// [`StreamStopReason::PauseTurn`](crate::stream::StreamStopReason::PauseTurn)
     /// on the observers' turn-end event.
+    ///
+    /// This variant carries the conversation: the response's text and
+    /// blocks, and the request's messages and system prompt — retrieved
+    /// memory and transient policy context included. `Display` prints the
+    /// message alone and `Debug` prints both payloads by their shape
+    /// ([`PausedResponse`] and [`SentRequest`](crate::api::SentRequest) keep
+    /// their content out of a log line), while serializing the error writes
+    /// the payloads whole, so
+    /// a serialized paused turn belongs only in a sink as trusted as the
+    /// conversation it holds.
     #[error(
         "the provider paused the turn and expects a continuation this engine does not issue: {message}"
     )]
@@ -732,8 +742,11 @@ pub enum LoopError {
         /// back in the history. Held here because the run ends before the
         /// message reaches the machine's history, so this is the only place
         /// a host reading the error finds what it is asked to continue
-        /// from — the engine still issues no continuation.
-        response: Box<crate::message::Message>,
+        /// from — the engine still issues no continuation. Read through
+        /// [`Deref`](std::ops::Deref) like the message it is; its `Debug`
+        /// prints the shape alone, so a logged error does not carry the
+        /// text the turn was paused on.
+        response: PausedResponse,
 
         /// The tokens the paused turn was billed for, when the provider
         /// reported any.
@@ -748,11 +761,13 @@ pub enum LoopError {
         ///
         /// The conversation after the transient contributors and retrieved
         /// memory were folded in, the system prompt, the tool surface the
-        /// turn advertised, the model, the thinking effort, and the
-        /// provider-native tools — carried because rebuilding any of them
+        /// turn advertised, the model the call was served as, the thinking
+        /// effort, the provider-native tools, and the two options that
+        /// reshape that surface — carried because rebuilding any of them
         /// from the current inputs can omit policy context or select a
         /// different surface, and a continuation is only a continuation of
-        /// the request the provider actually paused on.
+        /// the request the provider actually paused on. Its `Debug` prints
+        /// the snapshot's shape and none of its content.
         request: Box<crate::api::SentRequest>,
     },
 
@@ -774,6 +789,62 @@ pub enum LoopError {
         /// address when more than one is in play.
         backend: String,
     },
+}
+
+/// The response a paused turn came back with: readable, never printed.
+///
+/// What [`LoopError::PausedTurn`] hands a host to continue from — the
+/// message the provider returned, server-tool blocks and all, exactly as the
+/// observer-facing turn would have carried it. It is a newtype around the
+/// message so that one thing can differ: its `Debug` prints the message's
+/// shape, where the message's own prints every part it holds. A paused
+/// turn's content is the conversation, and a `{:?}` of the error is what
+/// ends up in a log; a host reads the message through `Deref`, and hands it
+/// on by serializing the error, which writes it whole.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct PausedResponse(Box<crate::message::Message>);
+
+impl PausedResponse {
+    /// Wrap `message` as the response a paused turn came back with.
+    ///
+    /// The one way the crate builds it, beside the error that carries it: the
+    /// turn hands the message it assembled over as it stands, and a host
+    /// reads it back through `Deref`.
+    #[must_use]
+    pub fn new(message: crate::message::Message) -> Self {
+        Self(Box::new(message))
+    }
+}
+
+impl std::ops::Deref for PausedResponse {
+    type Target = crate::message::Message;
+
+    /// The message the provider paused on, as the turn assembled it.
+    ///
+    /// The whole of what a host continuing the turn sends back: the text,
+    /// and the server-tool blocks the next request carries.
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for PausedResponse {
+    /// Prints the response's shape, never its content.
+    ///
+    /// The role and how many parts the message holds — enough to tell an
+    /// empty answer from a turn of server-tool blocks in a log line, and
+    /// never the text those parts carry. A host that wants the message in a
+    /// log has asked for the conversation to be in the log, which is what
+    /// `Deref` and serialization are for.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "PausedResponse(<{:?} message: {} parts>)",
+            self.0.role,
+            self.0.parts.len()
+        )
+    }
 }
 
 impl LoopError {

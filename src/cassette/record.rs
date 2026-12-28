@@ -217,6 +217,23 @@ impl Attempt {
     }
 }
 
+/// Fill the account at `target` with `yaml`, or leave nothing behind.
+///
+/// The second half of creating an account: the name is taken first, by an
+/// exclusive create, and this is what follows it. A write that fails partway
+/// — the disk filling, the file past a limit — takes the entry with it
+/// before answering `false`, so a refusal never leaves a half-written
+/// account standing at its final name for the notice to disown and the next
+/// attempt to count as taken. Answers whether the account is whole.
+fn finish_account(mut account: std::fs::File, target: &Path, yaml: &[u8]) -> bool {
+    if account.write_all(yaml).is_ok() {
+        return true;
+    }
+    drop(account);
+    let _unused = std::fs::remove_file(target);
+    false
+}
+
 impl Recorder {
     /// A recorder for `provider`'s wire, with nothing recorded yet.
     ///
@@ -544,7 +561,11 @@ impl Recorder {
     /// that is already taken — another session's account, or a link standing
     /// where the name would be, dangling or not — so the write neither
     /// truncates a record already there nor follows a link to wherever it
-    /// points. That name is chosen free by
+    /// points. What it created it finishes: a write that fails partway —
+    /// the disk filling, the file past a limit — takes the entry with it
+    /// before answering `None`, so a refusal never leaves a half-written
+    /// account for the notice to disown and the next attempt to count as
+    /// taken. That name is chosen free by
     /// [`Attempt::unclaimed`], which counts anything standing at either
     /// artifact name as taken, so a session that loses the race writes
     /// nothing rather than the first session's account going. The
@@ -564,13 +585,12 @@ impl Recorder {
         let capture = recover_guard(self.capture.lock());
         let file = self.scrubbed(capture.interactions.clone());
         let yaml = Self::scanned_yaml(&file).ok()?;
-        let mut account = OpenOptions::new()
+        let account = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&target)
             .ok()?;
-        account.write_all(yaml.as_bytes()).ok()?;
-        Some(target)
+        finish_account(account, &target, yaml.as_bytes()).then_some(target)
     }
 
     /// Whether a write through this recorder has published to `path`.
@@ -1253,6 +1273,30 @@ mod tests {
                 "and nothing is written wherever the link pointed"
             );
         }
+    }
+
+    #[test]
+    fn an_account_whose_write_fails_leaves_nothing_behind() {
+        // Creating the account is half the job and the write is the other
+        // half. A write that fails partway — the disk filling, the file past
+        // a limit — takes the entry with it, so the refusal's notice never
+        // disowns an account standing at its final name, and the next attempt
+        // does not count a half-written one as a name already taken.
+        let directory = tempfile::tempdir().expect("a scratch directory writes");
+        let target = directory.path().join("run.refused.1700000000000.yaml");
+        std::fs::write(&target, b"").expect("the account's name is created");
+        let read_only = std::fs::OpenOptions::new()
+            .read(true)
+            .open(&target)
+            .expect("the account opens for reading alone");
+        assert!(
+            !finish_account(read_only, &target, b"an account that cannot be written"),
+            "a write that fails claims no account"
+        );
+        assert!(
+            std::fs::symlink_metadata(&target).is_err(),
+            "and the entry it had created is gone, not left half-written"
+        );
     }
 
     #[test]

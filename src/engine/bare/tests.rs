@@ -21490,6 +21490,33 @@ async fn test_a_paused_turn_fails_by_name_instead_of_completing_on_a_partial_ans
             "{mode:?}: the provider-native tools a continuation must repeat: {:?}",
             request.provider_tools
         );
+        assert_eq!(
+            request.model, "test-model",
+            "{mode:?}: the snapshot names the model the call was served as, though the request named none"
+        );
+        assert!(
+            agent.client.set_model("another-default"),
+            "{mode:?}: the fixture moves the client's default after the pause"
+        );
+        assert_eq!(
+            request.model, "test-model",
+            "{mode:?}: and a host repeating the snapshot still names the model the paused turn spoke to"
+        );
+        let logged = format!("{error:?}");
+        assert!(
+            !logged.contains("a partial answer") && !logged.contains("look it up"),
+            "{mode:?}: a logged error carries the shape and none of the conversation: {logged}"
+        );
+        assert!(
+            logged.contains("PausedResponse") && logged.contains("SentRequest"),
+            "{mode:?}: and still says what it is holding back: {logged}"
+        );
+        let serialized = serde_json::to_string(&error).expect("the paused error serializes");
+        assert!(
+            serialized.contains("a partial answer")
+                && serialized.contains("look it up, then answer"),
+            "{mode:?}: while serializing writes the payload whole, which is the deliberate way to hand it on"
+        );
         let records = trajectory.records();
         let paused = records
             .iter()
@@ -21526,11 +21553,12 @@ fn a_paused_turn_s_failed_end_reports_the_provider_s_stop_reason_and_usage() {
         Box::new(crate::api::SentRequest::new(
             crate::api::StreamRequest::new(vec![crate::message::Message::user("partial")]),
             &crate::structured::RequestOptions::default(),
+            "test-model",
         ))
     };
     let reported = crate::error::LoopError::PausedTurn {
         message: "stop reason `pause_turn`".to_string(),
-        response: Box::new(crate::message::Message::user("partial")),
+        response: crate::error::PausedResponse::new(crate::message::Message::user("partial")),
         usage: Some(crate::stream::Usage::new(50, 25)),
         request: request(),
     };
@@ -21547,7 +21575,7 @@ fn a_paused_turn_s_failed_end_reports_the_provider_s_stop_reason_and_usage() {
     );
     let unreported = crate::error::LoopError::PausedTurn {
         message: "stop reason `pause_turn`".to_string(),
-        response: Box::new(crate::message::Message::user("partial")),
+        response: crate::error::PausedResponse::new(crate::message::Message::user("partial")),
         usage: None,
         request: request(),
     };

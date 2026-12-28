@@ -127,12 +127,15 @@ impl Checkpoint {
     /// and an older binary refuses the whole file before it can resume
     /// anything. A host handing parked work to such a worker takes this
     /// downgrade: every provider-event part goes, a message left with no
-    /// parts goes with it, and the addresses that named the conversation
-    /// before the rewrite — the recorded turn starts and the run record's
-    /// `history_end` — are cleared, since no length recorded before the
-    /// rewrite names a boundary of the conversation after it. Everything
-    /// else rides as it stands: the parked step, the session, the run's
-    /// turns, the budget tallies, the ask, the anchor.
+    /// parts goes with it, and what measured the conversation before the
+    /// rewrite goes too — the recorded turn starts and the run record's
+    /// `history_end`, since no length recorded before the rewrite names a
+    /// boundary of the conversation after it, and the usage anchor, whose
+    /// input figure floors a resumed run's context estimate at a request
+    /// that no longer exists, so the run estimates from what is left.
+    /// Everything else rides as it stands: the parked step, the session, the
+    /// run's turns, the budget tallies, the ask, and the tool surface the
+    /// paused loop last advertised.
     ///
     /// What it costs is real — a server-tool turn's blocks are gone, so the
     /// provider a resumed run speaks to sees a conversation without them —

@@ -1411,10 +1411,15 @@ mod tests {
                 )]),
             )
         };
-        let plain = crate::api::SentRequest::new(request(), &RequestOptions::default());
+        let plain = crate::api::SentRequest::new(request(), &RequestOptions::default(), "served");
         let strict = crate::api::SentRequest::new(
             request(),
             &RequestOptions::default().with_tool_constraint(ToolConstraint::Strict),
+            "served",
+        );
+        assert_eq!(
+            plain.model, "served",
+            "the snapshot names the model the call was served as, not a field of the request that may be unset"
         );
         assert_eq!(
             plain.tools, strict.tools,
@@ -1439,6 +1444,7 @@ mod tests {
         let structured = crate::api::SentRequest::new(
             request(),
             &RequestOptions::default().with_response_format(format.clone()),
+            "served",
         );
         assert_eq!(
             structured.response_format,
@@ -1448,6 +1454,7 @@ mod tests {
 
         #[cfg(feature = "grammar")]
         {
+            use crate::provider::grammar::ToolGrammarProvider;
             let provider = std::sync::Arc::new(
                 crate::provider::grammar::JsonSchemaGrammar::from_schemas(&[
                     crate::tool::ToolSchema::new(
@@ -1458,15 +1465,15 @@ mod tests {
                 ])
                 .expect("the grammar compiles"),
             );
+            let expected = provider.grammar().to_string();
             let guided = crate::api::SentRequest::new(
                 request(),
                 &RequestOptions::default().with_tool_constraint(ToolConstraint::Grammar(provider)),
+                "served",
             );
             assert_eq!(
                 guided.tool_constraint,
-                SentToolConstraint::Grammar {
-                    grammar: guided_grammar(&guided).to_string()
-                },
+                SentToolConstraint::Grammar { grammar: expected },
                 "a grammar-guided surface carries the grammar the sampler was given"
             );
             assert_ne!(
@@ -1474,14 +1481,6 @@ mod tests {
                 SentToolConstraint::None,
                 "so it is told apart from a plain one"
             );
-        }
-    }
-
-    #[cfg(feature = "grammar")]
-    fn guided_grammar(request: &crate::api::SentRequest) -> &str {
-        match &request.tool_constraint {
-            SentToolConstraint::Grammar { grammar } => grammar,
-            other => panic!("a grammar-guided constraint carries its grammar: {other:?}"),
         }
     }
 

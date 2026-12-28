@@ -147,10 +147,11 @@ impl Checkpoint {
     pub fn without_provider_events(&self) -> (Self, usize) {
         let mut downgraded = self.clone();
         let removed = downgraded.machine.strip_provider_events().saturating_add(
-            super::machine::drop_provider_events(&mut downgraded.steering_leftovers),
+            super::machine::drop_provider_events(&mut downgraded.steering_leftovers).parts,
         );
         if removed > 0 {
             downgraded.run.history_end = None;
+            downgraded.anchor = None;
         }
         (downgraded, removed)
     }

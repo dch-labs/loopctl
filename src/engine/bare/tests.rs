@@ -22009,6 +22009,114 @@ async fn test_resume_rewires_the_default_profile() {
 }
 
 #[cfg(feature = "testing")]
+#[test]
+fn a_downgraded_checkpoint_drops_the_usage_anchor_its_rewritten_conversation_armed() {
+    // The anchor floors a context estimate at the input figure of the request
+    // it was armed on. A downgrade that removes messages rewrote that request,
+    // so the anchor goes with them and a resumed run estimates from what is
+    // left — while a checkpoint with nothing to downgrade keeps the anchor it
+    // carries.
+    use crate::engine::core::{Checkpoint, LoopMachine};
+    let parked = |history: Vec<Message>| {
+        let mut machine = LoopMachine::from_history(history);
+        assert!(machine.park(), "the fixture parks a machine between steps");
+        machine
+    };
+    let checkpoint_over = |machine: LoopMachine| Checkpoint {
+        machine,
+        session_id: uuid::Uuid::new_v4(),
+        run: Run::new("look it up", &RunConfig::default()),
+        budget_tallies: None,
+        pending_ask: None,
+        steering_leftovers: Vec::new(),
+        anchor: Some(crate::engine::bare::UsageAnchor {
+            input_tokens: 960,
+            raw_payload: 800,
+            anchored_at_turn: 1,
+            model: "test-model".to_string(),
+        }),
+        calibration: crate::engine::bare::EstimateCalibration::identity(),
+        last_advertised_surface: None,
+    };
+    let with_event = checkpoint_over(parked(vec![
+        Message::user("look it up"),
+        Message::new(
+            crate::message::Role::Assistant,
+            vec![MessagePart::provider_event(
+                "anthropic",
+                "server_tool_use",
+                json!({ "type": "server_tool_use", "id": "srvtoolu_1" }),
+            )],
+        ),
+    ]));
+    let (downgraded, removed) = with_event.without_provider_events();
+    assert_eq!(removed, 1, "the event part went");
+    assert!(
+        downgraded.anchor.is_none(),
+        "so the anchor that measured that request goes with it: a resumed run estimates from the rewritten conversation, not from a floor the removed text set"
+    );
+    assert!(
+        with_event.anchor.is_some(),
+        "the checkpoint it was taken from keeps its own anchor"
+    );
+
+    let clean = checkpoint_over(parked(vec![Message::user("look it up")]));
+    let (kept, removed) = clean.without_provider_events();
+    assert_eq!(removed, 0, "nothing to downgrade");
+    assert!(
+        kept.anchor.is_some(),
+        "and an anchor whose conversation was not rewritten stays"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn a_run_entry_clears_an_expiry_an_abandoned_batch_left_behind() {
+    // A dispatch future abandoned before its batch returned leaves the expiry
+    // it had recorded in the loop's slot, since the batch never reached the
+    // end that drains it. The next run starts with the slot empty, so the
+    // stale failure cannot stop a batch whose own asks were all answered.
+    use crate::testing::{MockApiClient, MockResponse, MockToolCall};
+    let client = MockApiClient::new("test-model").with_responses(vec![
+        MockResponse {
+            text: "calling".to_string(),
+            tool_call: Some(MockToolCall {
+                id: "call-1".to_string(),
+                name: "echo".to_string(),
+                input: json!({ "message": "ping" }),
+            }),
+            stop_reason: "tool_use".to_string(),
+        },
+        MockResponse {
+            text: "done".to_string(),
+            tool_call: None,
+            stop_reason: "end_turn".to_string(),
+        },
+    ]);
+    let mut agent = BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config());
+    agent.tool_registry().register(EchoTool);
+    *crate::error::recover_guard(agent.ask_expiry_failure.lock()) =
+        Some(LoopError::UserInputRequired {
+            message: "the ask for tool 'deploy' expired unanswered; the run stops rather \
+                      than guessing the answer"
+                .to_string(),
+        });
+    let run = agent
+        .run("say hello, then answer", &RunConfig::default())
+        .await
+        .expect("the expiry an abandoned batch left behind does not stop this run");
+    assert_eq!(
+        run.output.as_deref(),
+        Some("done"),
+        "the run's own batch settled and the model carried on"
+    );
+    assert!(
+        agent.take_ask_expiry_failure().is_none(),
+        "and the slot holds nothing afterwards"
+    );
+}
+
+#[cfg(feature = "testing")]
 #[tokio::test]
 async fn test_resume_refuses_a_checkpoint_that_is_not_parked() {
     use crate::engine::core::{Checkpoint, LoopMachine, MachineState};

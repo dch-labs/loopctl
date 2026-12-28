@@ -175,6 +175,24 @@ pub struct SentRequest {
     /// Empty when the turn carried none. A continuation of a provider-paused
     /// turn repeats these beside the blocks the response holds.
     pub provider_tools: Vec<crate::tool::provider::ProviderToolDefinition>,
+
+    /// How the request constrained the tool surface above.
+    ///
+    /// A constraint changes the schemas the provider is advertised —
+    /// `Strict` tightens every one of them, a grammar guides them — so two
+    /// requests whose `tools` lists are identical can still have put
+    /// different surfaces in front of the model. The snapshot is comparable
+    /// and serializable where the constraint itself holds a live grammar
+    /// provider, which is what lets a host tell the two apart.
+    pub tool_constraint: crate::structured::SentToolConstraint,
+
+    /// The structured-output shape the request carried, when it carried one.
+    ///
+    /// A response format can replace the advertised tool surface outright —
+    /// the Anthropic wire sends it as a forced tool and no other tool — so a
+    /// snapshot without it cannot say what surface the model was offered.
+    /// `None` when the request asked for free text.
+    pub response_format: Option<crate::structured::ResponseFormat>,
 }
 
 impl SentRequest {
@@ -182,9 +200,11 @@ impl SentRequest {
     /// shaped the call.
     ///
     /// Takes the request by value, so the turn that hands its own request
-    /// over copies nothing of the conversation, and reads the three option
-    /// fields a continuation depends on — the model, the thinking effort,
-    /// and the provider-native tools.
+    /// over copies nothing of the conversation, and reads the option fields
+    /// a continuation depends on: the model, the thinking effort, the
+    /// provider-native tools, and the two knobs that reshape the advertised
+    /// tool surface — the constraint the provider applies to the schemas and
+    /// the response format that can replace them.
     #[must_use]
     pub fn new(request: StreamRequest, options: &crate::structured::RequestOptions) -> Self {
         Self {
@@ -194,6 +214,8 @@ impl SentRequest {
             model: options.model.clone(),
             effort: options.effort,
             provider_tools: options.provider_tools.clone(),
+            tool_constraint: crate::structured::SentToolConstraint::of(options),
+            response_format: options.response_format.clone(),
         }
     }
 }

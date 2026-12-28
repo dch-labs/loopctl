@@ -180,7 +180,10 @@ impl Attempt {
     /// own stamp while both artifact names are free, and that stamp with
     /// the first serial that is — `1700000000000-2` — when they are not.
     /// Both artifact names are tested together, so one attempt's account
-    /// and its stale copy always carry the same stamp.
+    /// and its stale copy always carry the same stamp. A name is taken by
+    /// anything standing at it, `symlink_metadata` rather than `exists`:
+    /// a dangling link is nothing to `exists` and would pass the allocator
+    /// only for the write to follow it.
     pub(crate) fn unclaimed(path: &Path) -> Self {
         let base = Self::new(
             std::fs::symlink_metadata(path)
@@ -191,7 +194,7 @@ impl Attempt {
             [Artifact::Refused, Artifact::Stale]
                 .into_iter()
                 .filter_map(|artifact| artifact_path(path, artifact, attempt))
-                .any(|named| named.exists())
+                .any(|named| std::fs::symlink_metadata(&named).is_ok())
         };
         let mut attempt = base.clone();
         let mut serial: u32 = 1;
@@ -537,6 +540,14 @@ impl Recorder {
     /// credential the real write would have refused: a capture whose text
     /// trips the scan writes no account, whatever the refusal was. A
     /// refusal that is itself a secrets finding writes nothing either. The
+    /// account is created, never opened over: `create_new` refuses a name
+    /// that is already taken — another session's account, or a link standing
+    /// where the name would be, dangling or not — so the write neither
+    /// truncates a record already there nor follows a link to wherever it
+    /// points. That name is chosen free by
+    /// [`Attempt::unclaimed`], which counts anything standing at either
+    /// artifact name as taken, so a session that loses the race writes
+    /// nothing rather than the first session's account going. The
     /// write is best effort: a destination whose directory will not take
     /// it, or a capture that does not serialize, answers `None` and the
     /// refusal stands alone, exactly as before.
@@ -553,7 +564,12 @@ impl Recorder {
         let capture = recover_guard(self.capture.lock());
         let file = self.scrubbed(capture.interactions.clone());
         let yaml = Self::scanned_yaml(&file).ok()?;
-        std::fs::write(&target, yaml.as_bytes()).ok()?;
+        let mut account = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .ok()?;
+        account.write_all(yaml.as_bytes()).ok()?;
         Some(target)
     }
 
@@ -1183,6 +1199,63 @@ mod tests {
     }
 
     #[test]
+    fn an_account_is_created_and_never_written_over_or_through_a_link() {
+        // The account's name is chosen free, and the write still creates
+        // rather than opens: a name taken between the two — another session's
+        // account, or a link standing there — leaves the refusal with no
+        // account, never a truncated record nor a file written wherever the
+        // link pointed.
+        let directory = tempfile::tempdir().expect("a scratch directory writes");
+        let parent = directory.path().join("openai");
+        std::fs::create_dir_all(&parent).expect("the provider directory creates");
+        let path = parent.join("run.yaml");
+        let recorder = Recorder::new("openai");
+        recorder
+            .record(&request(), 200, &[], b"today's answer")
+            .expect("the exchange records");
+        recorder.refuse_exchange();
+        let error = CassetteError::IncompleteCapture { refused: 1 };
+        let attempt = Attempt::unclaimed(&path);
+        let target =
+            artifact_path(&path, Artifact::Refused, &attempt).expect("the destination has a stem");
+        std::fs::write(&target, b"another session's account").expect("the name is taken");
+        assert_eq!(
+            recorder.write_refused_capture(&path, &error, &attempt),
+            None,
+            "a name already taken leaves this refusal no account"
+        );
+        assert_eq!(
+            std::fs::read(&target).expect("the account reads"),
+            b"another session's account",
+            "and the record that was there is untouched, not truncated"
+        );
+
+        #[cfg(unix)]
+        {
+            let redirected = directory.path().join("redirected.yaml");
+            let linked_path = parent.join("linked.yaml");
+            let linked = Recorder::new("openai");
+            linked
+                .record(&request(), 200, &[], b"today's answer")
+                .expect("the exchange records");
+            linked.refuse_exchange();
+            let attempt = Attempt::unclaimed(&linked_path);
+            let name = artifact_path(&linked_path, Artifact::Refused, &attempt)
+                .expect("the destination has a stem");
+            std::os::unix::fs::symlink(&redirected, &name).expect("a dangling link is planted");
+            assert_eq!(
+                linked.write_refused_capture(&linked_path, &error, &attempt),
+                None,
+                "a link standing at the name leaves this refusal no account"
+            );
+            assert!(
+                !redirected.exists(),
+                "and nothing is written wherever the link pointed"
+            );
+        }
+    }
+
+    #[test]
     fn an_attempt_whose_stamp_is_taken_takes_the_next_free_serial() {
         // A fixture restored over the destination can carry the very
         // millisecond its moved-aside copy carries. A stamp derived from
@@ -1242,9 +1315,31 @@ mod tests {
         for artifact in [Artifact::Refused, Artifact::Stale] {
             let named = artifact_path(&path, artifact, &next).expect("the destination has a stem");
             assert!(
-                !named.exists(),
+                std::fs::symlink_metadata(&named).is_err(),
                 "the allocated stamp names an artifact nothing has taken: {}",
                 named.display()
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            // A dangling link is nothing to `exists`, so a stamp it stands at
+            // would read as free and the write would follow it.
+            let linked = directory.path().join("openai").join("linked.yaml");
+            std::fs::write(&linked, b"a fixture").expect("the destination writes");
+            let own = Attempt::new(
+                std::fs::symlink_metadata(&linked)
+                    .and_then(|metadata| metadata.modified())
+                    .ok(),
+            );
+            let name = artifact_path(&linked, Artifact::Refused, &own)
+                .expect("the destination has a stem");
+            std::os::unix::fs::symlink(directory.path().join("nowhere.yaml"), &name)
+                .expect("a dangling link is planted");
+            assert_ne!(
+                Attempt::unclaimed(&linked),
+                own,
+                "a name a dangling link stands at is taken, so the allocator passes it over"
             );
         }
     }

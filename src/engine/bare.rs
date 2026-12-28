@@ -347,8 +347,13 @@ pub struct BareLoop<C: ApiClient> {
     ///
     /// Filled where the expiry is resolved — behind `&self`, hence the
     /// mutex — when [`AskTimeoutPolicy::Fail`] is the policy, and taken by
-    /// [`dispatch_and_record`](Self::dispatch_and_record) once the batch has
-    /// settled. Under `Fail` the expired call still answers with a result
+    /// [`dispatch_and_record`](Self::dispatch_and_record) however the batch
+    /// ends: the settled case turns it into the run's failure, and a batch
+    /// that ends on a sibling's error or a cancellation drains it, so an
+    /// expiry is only ever the batch's own and no later run can be stopped
+    /// by an ask nobody answered in it. The slot is emptied at run entry as
+    /// well, which covers a dispatch future abandoned before its batch
+    /// returned. Under `Fail` the expired call still answers with a result
     /// naming the expiry, so the batch completes and every sibling result
     /// reaches the conversation; the run then stops with the failure the
     /// policy names, and what the sibling tools did stays in the history a
@@ -3064,10 +3069,15 @@ impl<C: ApiClient> BareLoop<C> {
     /// [`tool_result`](crate::engine::core::LoopMachine::tool_result) the
     /// moment it is produced, so the caller has nothing left to feed once
     /// this returns. On a dispatch failure it fires `on_turn_end` with
-    /// `success: false` before propagating the error; the success event is
-    /// the caller's to fire, after the results land in machine history so
-    /// the context-size figure observers receive already includes them (see
+    /// `success: false` before propagating the error, and a batch an expired
+    /// ask stops under [`AskTimeoutPolicy::Fail`] takes that same path — the
+    /// settled results are on the machine and the failure is reported like
+    /// any other turn failure, duration included; the success event is the
+    /// caller's to fire, after the results land in machine history so the
+    /// context-size figure observers receive already includes them (see
     /// [`handle_call_tools`](Self::handle_call_tools)).
+    ///
+    /// [`AskTimeoutPolicy::Fail`]: crate::engine::AskTimeoutPolicy::Fail
     ///
     /// `accounting` carries the turn's start instant and provider-reported
     /// token pair, forwarded into the failure notification; the caller
@@ -3089,11 +3099,18 @@ impl<C: ApiClient> BareLoop<C> {
     ) -> Result<usize, LoopError> {
         let result = self.dispatch_tools(tool_calls, positions, turn).await;
         let turn_duration = self.managers.clock().elapsed_since(accounting.start);
-        match result {
+        let settled = match result {
             Ok(results) => match self.take_ask_expiry_failure() {
                 Some(failure) => Err(failure),
                 None => Ok(results.len()),
             },
+            Err(e) => {
+                let _ = self.take_ask_expiry_failure();
+                Err(e)
+            }
+        };
+        match settled {
+            Ok(committed) => Ok(committed),
             Err(e) => {
                 let err_str = e.to_string();
                 self.notify_turn_end(&TurnEnd {
@@ -3123,7 +3140,9 @@ impl<C: ApiClient> BareLoop<C> {
     /// Reads and clears the slot [`park_hook_ask`](Self::park_hook_ask)
     /// fills under [`AskTimeoutPolicy::Fail`]: the batch settles first, so
     /// the results of the calls beside the expired one are committed, and
-    /// the run stops with the failure once they are.
+    /// the run stops with the failure once they are. Every exit from the
+    /// batch calls this, so the slot is empty once the batch is over
+    /// whatever became of it.
     ///
     /// [`AskTimeoutPolicy::Fail`]: crate::engine::AskTimeoutPolicy::Fail
     fn take_ask_expiry_failure(&mut self) -> Option<LoopError> {
@@ -4263,6 +4282,7 @@ impl<C: ApiClient> crate::engine::core::Loop for BareLoop<C> {
                 self.truncation_retry = None;
                 self.salvage_target = None;
                 self.turn_wall_start = None;
+                let _ = self.take_ask_expiry_failure();
                 let cancelled = Arc::clone(&self.cancelled);
                 let resolution = tokio::select! {
                     biased;

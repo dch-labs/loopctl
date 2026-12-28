@@ -155,8 +155,9 @@ pub trait StructuredOutput: Sized + Send + 'static {
 ///
 /// Construct with [`ResponseFormat::from_type`] from any [`StructuredOutput`]
 /// type, or manually from a raw schema + name via [`ResponseFormat::new`].
-/// Passed to the provider via [`RequestOptions`].
-#[derive(Debug, Clone)]
+/// Passed to the provider via [`RequestOptions`], and carried verbatim by a
+/// [`SentRequest`](crate::api::SentRequest), whose own derives it shares.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ResponseFormat {
     /// Logical name for the schema.
     ///
@@ -496,6 +497,71 @@ pub enum ThinkingEffort {
     /// Providers may also cap below a model's ceiling — the wire
     /// value is always the table's, never invented per model.
     Max,
+}
+
+/// How a request constrained the tool surface it advertised, as a snapshot.
+///
+/// What a [`SentRequest`](crate::api::SentRequest) carries for
+/// [`RequestOptions::tool_constraint`]: comparable and serializable where the
+/// constraint itself is not, since a grammar constraint holds a live
+/// [`ToolGrammarProvider`](crate::provider::grammar::ToolGrammarProvider)
+/// behind an `Arc`. It says what the provider was told to do with the
+/// schemas — advertise them as they came, tighten them, or guide them by a
+/// grammar — so two requests whose advertised surfaces differ are told apart
+/// by what a host is handed, which is the whole reason the snapshot rides
+/// the request.
+///
+/// `#[non_exhaustive]` like the constraint it mirrors: a later mode widens it
+/// in a minor release, so out-of-crate consumers match with a wildcard arm.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub enum SentToolConstraint {
+    /// Schemas advertised as they were.
+    ///
+    /// The unconstrained default: every schema reached the provider exactly
+    /// as the engine selected it, with nothing tightened and nothing guided.
+    None,
+
+    /// Schemas tightened by the provider's strict mode.
+    ///
+    /// `additionalProperties: false` and full `required` on every schema, as
+    /// [`ToolConstraint::Strict`] asks the provider for.
+    Strict,
+
+    /// Schemas guided by a compiled grammar, carried as its text.
+    ///
+    /// The grammar the sampler was given, verbatim, so a host can tell a
+    /// grammar-guided surface from a plain one and hand the same text to the
+    /// sampler beside the request it is continuing.
+    #[cfg(feature = "grammar")]
+    Grammar {
+        /// The compiled grammar the request carried.
+        ///
+        /// The text the sampler was handed for this request, as the
+        /// constraint's provider compiled it — the whole of what the
+        /// snapshot can say about a guide that lives in a live `Arc`.
+        grammar: String,
+    },
+}
+
+impl SentToolConstraint {
+    /// The snapshot of the constraint `options` carries.
+    ///
+    /// Reads the options the turn was sent with, so a host comparing two
+    /// snapshots learns whether the provider was told to change the schemas
+    /// it advertised — by tightening them, or by guiding them with a
+    /// grammar.
+    #[must_use]
+    pub fn of(options: &RequestOptions) -> Self {
+        match &options.tool_constraint {
+            ToolConstraint::None => Self::None,
+            ToolConstraint::Strict => Self::Strict,
+            #[cfg(feature = "grammar")]
+            ToolConstraint::Grammar(provider) => Self::Grammar {
+                grammar: provider.grammar().to_string(),
+            },
+        }
+    }
 }
 
 impl RequestOptions {
@@ -1327,6 +1393,97 @@ mod tests {
     use super::*;
     use std::future::Future;
     use std::pin::Pin;
+
+    #[test]
+    fn a_sent_request_snapshot_tells_two_advertised_surfaces_apart() {
+        // Two requests carrying the very same tool schemas can still have put
+        // different surfaces in front of the model: a strict constraint
+        // tightens every schema, and a response format replaces them outright
+        // with a forced tool. The snapshot a paused turn hands a host carries
+        // both knobs, so a host repeating the request advertises the surface
+        // the provider was actually given.
+        let request = || {
+            crate::api::StreamRequest::new(vec![crate::message::Message::user("go")]).with_tools(
+                Some(vec![crate::tool::ToolSchema::new(
+                    "echo".to_string(),
+                    "Echo back".to_string(),
+                    serde_json::json!({ "type": "object" }),
+                )]),
+            )
+        };
+        let plain = crate::api::SentRequest::new(request(), &RequestOptions::default());
+        let strict = crate::api::SentRequest::new(
+            request(),
+            &RequestOptions::default().with_tool_constraint(ToolConstraint::Strict),
+        );
+        assert_eq!(
+            plain.tools, strict.tools,
+            "the schemas the engine selected are the same list"
+        );
+        assert_eq!(
+            plain.tool_constraint,
+            SentToolConstraint::None,
+            "an unconstrained request says so"
+        );
+        assert_eq!(
+            strict.tool_constraint,
+            SentToolConstraint::Strict,
+            "and a tightened one says which tightening it asked for"
+        );
+        assert_ne!(
+            plain, strict,
+            "so two requests whose advertised surfaces differ are told apart"
+        );
+
+        let format = ResponseFormat::new("answer", serde_json::json!({ "type": "object" }));
+        let structured = crate::api::SentRequest::new(
+            request(),
+            &RequestOptions::default().with_response_format(format.clone()),
+        );
+        assert_eq!(
+            structured.response_format,
+            Some(format),
+            "a response format rides the snapshot as it was sent, name, schema and strictness"
+        );
+
+        #[cfg(feature = "grammar")]
+        {
+            let provider = std::sync::Arc::new(
+                crate::provider::grammar::JsonSchemaGrammar::from_schemas(&[
+                    crate::tool::ToolSchema::new(
+                        "echo".to_string(),
+                        "Echo back".to_string(),
+                        serde_json::json!({ "type": "object" }),
+                    ),
+                ])
+                .expect("the grammar compiles"),
+            );
+            let guided = crate::api::SentRequest::new(
+                request(),
+                &RequestOptions::default().with_tool_constraint(ToolConstraint::Grammar(provider)),
+            );
+            assert_eq!(
+                guided.tool_constraint,
+                SentToolConstraint::Grammar {
+                    grammar: guided_grammar(&guided).to_string()
+                },
+                "a grammar-guided surface carries the grammar the sampler was given"
+            );
+            assert_ne!(
+                guided.tool_constraint,
+                SentToolConstraint::None,
+                "so it is told apart from a plain one"
+            );
+        }
+    }
+
+    #[cfg(feature = "grammar")]
+    fn guided_grammar(request: &crate::api::SentRequest) -> &str {
+        match &request.tool_constraint {
+            SentToolConstraint::Grammar { grammar } => grammar,
+            other => panic!("a grammar-guided constraint carries its grammar: {other:?}"),
+        }
+    }
 
     #[test]
     fn a_thinking_effort_serializes_as_its_own_name_and_reads_back() {

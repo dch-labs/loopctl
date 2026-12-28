@@ -70,6 +70,7 @@ mod engine {
     struct GateCollector {
         decisions: std::sync::Mutex<Vec<(usize, String, GateDecision)>>,
         order: std::sync::Mutex<Vec<(&'static str, String, bool)>>,
+        turn_ends: std::sync::Mutex<Vec<(usize, bool, Option<String>)>>,
     }
 
     impl GateCollector {
@@ -77,7 +78,14 @@ mod engine {
             Self {
                 decisions: std::sync::Mutex::new(Vec::new()),
                 order: std::sync::Mutex::new(Vec::new()),
+                turn_ends: std::sync::Mutex::new(Vec::new()),
             }
+        }
+
+        /// Every turn end the observer saw: the turn, its success flag, and
+        /// the error it carried when it failed.
+        fn turn_ends(&self) -> Vec<(usize, bool, Option<String>)> {
+            self.turn_ends.lock().expect("turn-end lock").clone()
         }
 
         fn recorded(&self) -> Vec<(usize, String, GateDecision)> {
@@ -121,6 +129,14 @@ mod engine {
                 "tool_post",
                 ctx.tool_call_id.clone(),
                 ctx.is_error,
+            ));
+        }
+
+        fn on_turn_end(&self, ctx: &loopctl::observer::TurnEndContext) {
+            self.turn_ends.lock().expect("turn-end lock").push((
+                ctx.turn,
+                ctx.success,
+                ctx.error.as_deref().map(str::to_string),
             ));
         }
     }
@@ -1301,6 +1317,12 @@ mod engine {
                 .iter()
                 .any(|output| output.contains("expired unanswered")),
             "and the expired call is answered by name, not left without a result: {results:?}"
+        );
+        let turn_ends = collector.turn_ends();
+        assert!(
+            turn_ends.iter().any(|(_, success, error)| !success
+                && error.as_deref().is_some_and(|text| text.contains("deploy"))),
+            "the stop is reported as a failed turn end naming the tool, not left for observers to infer from a missing event: {turn_ends:?}"
         );
     }
 }

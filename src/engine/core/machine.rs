@@ -1833,9 +1833,13 @@ impl LoopMachine {
     /// The conversation a build that predates
     /// [`ProviderEvent`](crate::message::MessagePart::ProviderEvent) can
     /// read: every such part is dropped from the committed history, from the
-    /// pending buffer, and from the slots an open tool phase has already
+    /// pending buffer, from the slots an open tool phase has already
     /// answered — a host commits a result through those, and one carrying an
-    /// event would be refused by the older reader just the same. A message
+    /// event would be refused by the older reader just the same — and from
+    /// the preresolved result a pending call carries, which the machine
+    /// builds as a synthetic error part and a host's checkpoint may hold
+    /// anything in; a result the drop empties goes, leaving the call with
+    /// none and owed to its driver like any other call. A message
     /// emptied by the drop goes with it, and the recorded turn starts go
     /// with them, since no length recorded before the rewrite names a
     /// boundary of the conversation after it.
@@ -1871,6 +1875,21 @@ impl LoopMachine {
             slot.parts
                 .retain(|part| !matches!(part, MessagePart::ProviderEvent { .. }));
             removed = removed.saturating_add(before.saturating_sub(slot.parts.len()));
+        }
+        for pending_call in &mut self.pending_tools {
+            let Some(result) = pending_call.preresolved_result.as_mut() else {
+                continue;
+            };
+            let before = result.parts.len();
+            result
+                .parts
+                .retain(|part| !matches!(part, MessagePart::ProviderEvent { .. }));
+            let dropped = before.saturating_sub(result.parts.len());
+            let emptied = dropped > 0 && result.parts.is_empty();
+            removed = removed.saturating_add(dropped);
+            if emptied {
+                pending_call.preresolved_result = None;
+            }
         }
         if removed > 0 {
             self.turn_starts.clear();
@@ -6367,6 +6386,80 @@ mod tests {
                 .all(|part| !matches!(part, MessagePart::ProviderEvent { .. })),
             "and nothing an older build cannot read is left in it: {:?}",
             committed[0]
+        );
+    }
+
+    #[test]
+    fn a_strip_reaches_the_preresolved_result_a_pending_call_holds() {
+        // The machine's own preresolved result is a single synthetic error
+        // part, but the field is public and serialized in a checkpoint, so a
+        // host-authored one can carry an event there — and an older reader
+        // refuses the whole file over it. The strip reaches the result the
+        // way it reaches an answered slot, and a result it empties goes,
+        // leaving the call owed to its driver like any other.
+        let policy = test_policy(5);
+        let mut machine = LoopMachine::from_history(vec![Message::user("read it")]);
+        machine.accept_input("work");
+        let _ = machine.next_step(policy);
+        machine.model_response(
+            ModelResponse {
+                message: Message::new(
+                    Role::Assistant,
+                    vec![
+                        MessagePart::tool_call(
+                            "call-1",
+                            "echo",
+                            Value::Object(serde_json::Map::new()),
+                        ),
+                        MessagePart::tool_call(
+                            "call-2",
+                            "ghost",
+                            Value::Object(serde_json::Map::new()),
+                        ),
+                    ],
+                ),
+                input_tokens: 10,
+                output_tokens: 10,
+                stop_reason: StopReason::ToolCall,
+                available_tools: vec!["echo".to_string()],
+            },
+            0,
+        );
+        let suppressed = machine.pending_tools[1]
+            .preresolved_result
+            .as_mut()
+            .expect("the unknown call carries a synthetic error result");
+        suppressed.parts.push(provider_event_part());
+        assert_eq!(
+            machine.strip_provider_events(),
+            1,
+            "the event part in the pending call's own result goes"
+        );
+        let kept = machine.pending_tools[1]
+            .preresolved_result
+            .as_ref()
+            .expect("and the call keeps the result the machine built for it");
+        assert_eq!(
+            kept.parts.len(),
+            1,
+            "the synthetic error part stays: {kept:?}"
+        );
+
+        for pending in &mut machine.pending_tools {
+            pending.preresolved_result =
+                Some(Message::new(Role::User, vec![provider_event_part()]));
+        }
+        assert_eq!(
+            machine.strip_provider_events(),
+            2,
+            "an event part that is all a preresolved result holds goes too"
+        );
+        assert!(
+            machine
+                .pending_tools
+                .iter()
+                .all(|pending| pending.preresolved_result.is_none()),
+            "and a result the drop emptied goes, leaving the call owed to its driver"
         );
     }
 

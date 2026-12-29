@@ -251,7 +251,10 @@ fn staging_name(target: &Path) -> PathBuf {
 /// staging entry is removed once the link is in place, best effort: a
 /// filesystem that refuses the removal leaves a complete copy beside the
 /// account, which is a name the allocator counts as taken and nothing a
-/// reader mistakes for a cassette. Answers whether the account is published.
+/// reader mistakes for a cassette. A filesystem that cannot hard-link at
+/// all fails the link as a taken name does: the staging entry is removed,
+/// no account is published, and the refusal stands alone. Answers whether
+/// the account is published.
 fn publish_account(target: &Path, yaml: &[u8]) -> bool {
     let staging = staging_name(target);
     let Ok(account) = OpenOptions::new()

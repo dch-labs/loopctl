@@ -22143,6 +22143,147 @@ fn a_downgraded_checkpoint_drops_the_usage_anchor_its_rewritten_conversation_arm
 
 #[cfg(feature = "testing")]
 #[tokio::test]
+async fn a_downgraded_parked_phase_resumes_and_settles_its_owed_call() {
+    // A paused run's conversation can carry server-tool parts — a turn of
+    // them, and the assistant message that asked for a client tool beside
+    // one. The downgrade an older worker reads takes them out and moves the
+    // open phase's request up with the message that went, so the resumed
+    // run has to settle the owed call against the conversation it was left
+    // with rather than lose the phase to a place that moved.
+    use crate::engine::core::{Checkpoint, MachinePolicy, MachineState, ModelResponse, StopReason};
+    use crate::message::{MessagePart, Role};
+    use crate::testing::{MockApiClient, MockResponse};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let base = checkpoint_paused_before_the_tool_phase(Vec::new());
+    let mut machine = LoopMachine::from_history(vec![
+        Message::user("look it up"),
+        Message::new(
+            Role::Assistant,
+            vec![MessagePart::provider_event(
+                "anthropic",
+                "server_tool_use",
+                json!({ "type": "server_tool_use", "id": "srvtoolu_1" }),
+            )],
+        ),
+    ]);
+    machine.accept_input("work, then stop cleanly");
+    let _ = machine.next_step(MachinePolicy {
+        max_turns: 5,
+        context_window: 1_000,
+        compact_threshold: 200,
+        auto_compact: false,
+    });
+    machine.model_response(
+        ModelResponse {
+            message: Message::new(
+                Role::Assistant,
+                vec![
+                    MessagePart::provider_event(
+                        "anthropic",
+                        "web_search_tool_result",
+                        json!({ "type": "web_search_tool_result", "tool_use_id": "srvtoolu_1" }),
+                    ),
+                    MessagePart::tool_call("call-1", "echo", json!({})),
+                ],
+            ),
+            input_tokens: 5,
+            output_tokens: 5,
+            stop_reason: StopReason::ToolCall,
+            available_tools: vec!["echo".to_string()],
+        },
+        0,
+    );
+    assert!(
+        matches!(machine.state(), MachineState::AwaitingTools { .. }),
+        "the response asked for a tool whose phase has not run"
+    );
+    machine.commit_pending();
+    assert!(machine.park(), "a machine between steps parks");
+    let checkpoint = Checkpoint {
+        machine,
+        session_id: base.session_id,
+        run: base.run,
+        budget_tallies: None,
+        pending_ask: None,
+        steering_leftovers: Vec::new(),
+        anchor: None,
+        calibration: base.calibration,
+        last_advertised_surface: base.last_advertised_surface,
+    };
+
+    let (downgraded, removed) = checkpoint.without_provider_events();
+    assert_eq!(removed, 2, "both server-tool parts go");
+    assert!(
+        checkpoint
+            .machine
+            .full_history()
+            .iter()
+            .any(|message| message
+                .parts
+                .iter()
+                .any(|part| matches!(part, MessagePart::ProviderEvent { .. }))),
+        "and the checkpoint it was taken from keeps its own parts"
+    );
+
+    let client = MockApiClient::new("test-model").with_responses(vec![MockResponse {
+        text: "resumed answer".to_string(),
+        tool_call: None,
+        stop_reason: "end_turn".to_string(),
+    }]);
+    let tools = ToolRegistry::new();
+    tools.register(CountingEchoTool {
+        calls: Arc::clone(&calls),
+        steering: None,
+        words: "never offered",
+    });
+    let mut resumed = BareLoop::resume(
+        downgraded,
+        make_config(),
+        Arc::new(client),
+        tools,
+        LoopManagers::new(),
+    )
+    .expect("the downgraded checkpoint resumes");
+    resumed
+        .run("continue", &RunConfig::default())
+        .await
+        .expect("the resumed run completes");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the owed call was dispatched against the rewritten conversation, once"
+    );
+
+    let messages = first_request_of(&resumed);
+    assert!(
+        messages.iter().all(|message| message
+            .parts
+            .iter()
+            .all(|part| !matches!(part, MessagePart::ProviderEvent { .. }))),
+        "the request the resumed run built carries no server-tool part: {messages:?}"
+    );
+    assert!(
+        messages.iter().all(|message| !message.parts.is_empty()),
+        "nor a message the downgrade left with no parts: {messages:?}"
+    );
+    let call_at = messages
+        .iter()
+        .position(|message| {
+            message.role == Role::Assistant && !message.tool_call_parts().is_empty()
+        })
+        .expect("the model's tool call is in the request");
+    assert!(
+        matches!(
+            messages.get(call_at + 1).map(|message| message.parts.first()),
+            Some(Some(MessagePart::ToolResult { call_id, .. })) if call_id == "call-1"
+        ),
+        "and the owed call's result answers it directly: {messages:?}"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
 async fn a_run_entry_clears_an_expiry_an_abandoned_batch_left_behind() {
     // A dispatch future abandoned before its batch returned leaves the expiry
     // it had recorded in the loop's slot, since the batch never reached the

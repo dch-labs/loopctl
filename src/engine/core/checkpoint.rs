@@ -122,11 +122,12 @@ impl Checkpoint {
     ///
     /// A checkpoint is the message format, so one that carries a
     /// [`ProviderEvent`](crate::message::MessagePart::ProviderEvent) part —
-    /// in the machine's history, in its pending buffer, or in the steering
-    /// leftovers — reads only with the crate version that knows that part,
-    /// and an older binary refuses the whole file before it can resume
-    /// anything. A host handing parked work to such a worker takes this
-    /// downgrade: every provider-event part goes, a message left with no
+    /// in the machine's history, in its pending buffer, in a result slot an
+    /// open tool phase has answered, in a pending call's preresolved result,
+    /// or in the steering leftovers — reads only with the crate version that
+    /// knows that part, and an older binary refuses the whole file before it
+    /// can resume anything. A host handing parked work to such a worker takes
+    /// this downgrade: every provider-event part goes, a message left with no
     /// parts goes with it, and what measured the conversation before the
     /// rewrite goes too — the recorded turn starts and the run record's
     /// `history_end`, since no length recorded before the rewrite names a

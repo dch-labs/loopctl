@@ -477,8 +477,9 @@ impl SqliteMemoryStore {
     /// # Errors
     ///
     /// The `BEGIN IMMEDIATE` fails — as [`SqliteMemoryError::Busy`] when
-    /// the budget passes under a writer that still holds the lock, and as
-    /// [`SqliteMemoryError::Sqlite`] for any other failure.
+    /// SQLite answers `SQLITE_BUSY` or `SQLITE_LOCKED`, whether the budget
+    /// passed under a writer that still holds the lock or the code came back
+    /// at once, and as [`SqliteMemoryError::Sqlite`] for any other failure.
     fn write_lock_or_abandoned<'a>(
         conn: &'a mut Connection,
         abandoned: &AtomicBool,

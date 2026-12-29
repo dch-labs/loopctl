@@ -195,13 +195,14 @@ impl Attempt {
                 .ok(),
         );
         let taken = |attempt: &Self| {
-            [Artifact::Refused, Artifact::Stale]
-                .into_iter()
-                .filter_map(|artifact| artifact_path(path, artifact, attempt))
-                .any(|named| {
-                    std::fs::symlink_metadata(&named).is_ok()
-                        || std::fs::symlink_metadata(staging_name(&named)).is_ok()
-                })
+            let refused = artifact_path(path, Artifact::Refused, attempt);
+            let staged = refused.as_deref().map(staging_name);
+            let stale = artifact_path(path, Artifact::Stale, attempt);
+            refused
+                .iter()
+                .chain(staged.iter())
+                .chain(stale.iter())
+                .any(|named| std::fs::symlink_metadata(named).is_ok())
         };
         let mut attempt = base.clone();
         let mut serial: u32 = 1;
@@ -247,8 +248,10 @@ fn staging_name(target: &Path) -> PathBuf {
 /// rather than replaces when the name is taken, which is the exclusivity the
 /// attempt allocator promised: a session that lost the name to another
 /// writes no account at all, and the one already there is untouched. The
-/// staging entry goes once the link is in place. Answers whether the account
-/// is published.
+/// staging entry is removed once the link is in place, best effort: a
+/// filesystem that refuses the removal leaves a complete copy beside the
+/// account, which is a name the allocator counts as taken and nothing a
+/// reader mistakes for a cassette. Answers whether the account is published.
 fn publish_account(target: &Path, yaml: &[u8]) -> bool {
     let staging = staging_name(target);
     let Ok(account) = OpenOptions::new()
@@ -612,18 +615,23 @@ impl Recorder {
     /// credential the real write would have refused: a capture whose text
     /// trips the scan writes no account, whatever the refusal was. A
     /// refusal that is itself a secrets finding writes nothing either. The
-    /// account is created, never opened over: `create_new` refuses a name
-    /// that is already taken — another session's account, or a link standing
-    /// where the name would be, dangling or not — so the write neither
-    /// truncates a record already there nor follows a link to wherever it
-    /// points. What it created it finishes: a write that fails partway —
-    /// the disk filling, the file past a limit — takes the entry with it
-    /// before answering `None`, so a refusal never leaves a half-written
-    /// account for the notice to disown and the next attempt to count as
-    /// taken. That name is chosen free by
-    /// [`Attempt::unclaimed`], which counts anything standing at either
-    /// artifact name as taken, so a session that loses the race writes
-    /// nothing rather than the first session's account going. The
+    /// account's `refusals` count is the capture's own: the count the
+    /// incomplete-capture refusal names, or the count held when publication
+    /// failed for some other reason — zero included, so a whole capture
+    /// whose publication failed that way (the destination a directory, the
+    /// disk refusing the rename) is marked with the zero it actually lost,
+    /// and no reader takes it for a cassette.
+    ///
+    /// The account is staged, never opened at its own name: the name
+    /// [`Attempt::unclaimed`] chose free for it is taken by a hard link from
+    /// a staging entry — see [`publish_account`] — which fails rather than
+    /// replaces when something already stands at the name, another session's
+    /// account or a link standing where it would be, dangling or not. So the
+    /// write neither truncates a record already there nor follows a link to
+    /// wherever it points, and a session that loses the race writes nothing
+    /// rather than the first session's account going. The account's own name
+    /// therefore never holds a half-written file: a failed write leaves only
+    /// the staging entry, which the allocator counts as a name taken. The
     /// write is best effort: a destination whose directory will not take
     /// it, or a capture that does not serialize, answers `None` and the
     /// refusal stands alone, exactly as before.
@@ -641,9 +649,9 @@ impl Recorder {
         let mut file = self.scrubbed(capture.interactions.clone());
         let refused = match error {
             CassetteError::IncompleteCapture { refused } => *refused,
-            _ => 1,
+            _ => capture.refused,
         };
-        file.refusals = Some(refused.max(1));
+        file.refusals = Some(refused);
         let yaml = Self::published_yaml(&file).ok()?;
         publish_account(&target, yaml.as_bytes()).then_some(target)
     }
@@ -1426,6 +1434,41 @@ mod tests {
         assert!(
             CassetteFile::read(&path).is_ok(),
             "and reads back as the cassette it is"
+        );
+    }
+
+    #[test]
+    fn a_whole_capture_whose_publication_fails_is_marked_with_zero_refusals() {
+        // A capture that lost nothing can still fail publication: with a
+        // directory standing at the destination the rename cannot land,
+        // while the sibling refused account is still writable. The account
+        // then carries the zero it actually lost — the marker is there
+        // either way, so the reader refuses it by name rather than nothing
+        // said about a session whose publication failed; the clamp once
+        // here reported a lost exchange that never happened.
+        let directory = tempfile::tempdir().expect("a scratch directory writes");
+        let parent = directory.path().join("openai");
+        std::fs::create_dir_all(&parent).expect("the provider directory creates");
+        let path = parent.join("run.yaml");
+        std::fs::create_dir(&path).expect("a directory stands at the destination");
+        let recorder = Recorder::new("openai");
+        recorder
+            .record(&request(), 200, &[], b"today's answer")
+            .expect("the exchange records");
+        let (result, account) = recorder.write_or_retire(&path, |_, account, _| account);
+        assert!(
+            result.is_err(),
+            "publication fails over a directory: {result:?}"
+        );
+        let account = account
+            .expect("the retirement ran")
+            .expect("the refused account is written");
+        let text = std::fs::read_to_string(&account).expect("the account reads");
+        let refused =
+            CassetteFile::parse(&text, "openai").expect_err("an account is no cassette to replay");
+        assert!(
+            matches!(&refused, CassetteError::IncompleteCapture { refused: 0 }),
+            "refused by name, with the zero it actually lost: {refused:?}"
         );
     }
 

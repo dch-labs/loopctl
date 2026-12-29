@@ -51,7 +51,7 @@ pub enum SqliteMemoryError {
     /// Another writer holds the database's lock, and the wait ran out.
     ///
     /// `SQLITE_BUSY` and `SQLITE_LOCKED` after the operation's busy
-    /// budget — five seconds for a write, a tenth of that for a
+    /// budget — five seconds for a write, a tenth of a second for a
     /// retrieval's stamps. Contention rather than damage: the store is
     /// intact, and the same operation succeeds once the other writer
     /// lets go, so a host retries this with backoff where it would not

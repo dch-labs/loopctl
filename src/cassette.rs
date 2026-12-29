@@ -149,6 +149,10 @@ impl fmt::Display for CassetteError {
                 f,
                 "a binary body has no text form in this format version; the recording is refused rather than dropped"
             ),
+            Self::IncompleteCapture { refused: 0 } => write!(
+                f,
+                "the file is the account of a refused publication, not a cassette: its session's capture was never published"
+            ),
             Self::IncompleteCapture { refused } => write!(
                 f,
                 "cassette capture is incomplete: {refused} exchange(s) were refused by the recorder, so the rest is not the session"

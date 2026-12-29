@@ -215,7 +215,7 @@ impl SqliteMemoryStore {
     /// existing database is safe and leaves its rows untouched. Enables
     /// WAL journaling (concurrent readers with one writer), `NORMAL`
     /// sync, and a busy handler that waits out a competing writer — five
-    /// seconds for a write, a tenth of that for a retrieval's stamps —
+    /// seconds for a write, a tenth of a second for a retrieval's stamps —
     /// installed before the schema is touched so that every wait the
     /// bootstrap may need is covered: a contended writer waits rather than
     /// failing immediately.

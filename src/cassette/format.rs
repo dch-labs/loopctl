@@ -338,14 +338,20 @@ pub enum CassetteError {
     /// [`Miss::BinaryBody`](crate::cassette::Miss::BinaryBody).
     BinaryBody,
     /// Exchanges were refused or lost during the capture, so a cassette of
-    /// the rest would be missing them.
+    /// the rest would be missing them — or the file is the account of a
+    /// refused publication, which is no cassette at all.
     ///
     /// A recording transport refuses a binary body by name and lets the live
     /// exchange go on, so the session succeeds while the capture grows a
     /// hole; a carrier that fails mid-body loses its exchange the same way,
     /// the live reader getting the error. The recorder counts both, and a
     /// write refuses to publish what is left as though it were the whole
-    /// session.
+    /// session. The account a refused publication is recorded in carries the
+    /// count in its `refusals` field, and a reader that meets the field
+    /// refuses the file with this variant — the count it holds, zero
+    /// included — so a host pointing replay at an account is told what the
+    /// file is rather than missing an exchange only when a request goes
+    /// looking for it.
     IncompleteCapture {
         /// The exchanges the recorder refused or lost during this capture.
         ///

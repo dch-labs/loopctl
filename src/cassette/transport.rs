@@ -89,7 +89,10 @@ impl ReplayTransport {
     /// # Errors
     ///
     /// Whatever [`CassetteFile::read`] refuses: an unreadable file, a shape or
-    /// field the format does not define, or a version other than 1.
+    /// field the format does not define, a version other than 1, a file past
+    /// [`CassetteFile::READ_LIMIT`], or the account of a refused session —
+    /// its `refusals` marker — which is a record of what a session saw and
+    /// no cassette to replay.
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, CassetteError> {
         let path = path.as_ref();
         let file = CassetteFile::read(path)?;

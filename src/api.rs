@@ -492,10 +492,14 @@ pub trait ApiClient: Send + Sync {
     /// `*_with_options` entry points that read the override, Bedrock, which
     /// takes no per-request model, keeps the honest `false`, and the testing
     /// mock answers `true` as it serves whatever model a request names. The
-    /// loop reads it on a document turn, to name on the request the model
-    /// whose modalities it checked for the document — a client's default is
-    /// shared state another holder can switch — and leaves a client that
-    /// cannot honour the name alone.
+    /// loop reads it on every turn, to name on the request the model the
+    /// turn resolved — the host's override or the client's default as the
+    /// turn read it, which is the same name the turn span records and a
+    /// paused turn's snapshot reports — since a client's default is shared
+    /// state another holder can switch between that read and the send, and
+    /// a document whose modalities were checked would otherwise leave under
+    /// whatever default stood then. A client that cannot honour the name is
+    /// left alone: it keeps the request as it came.
     ///
     /// # Example
     ///

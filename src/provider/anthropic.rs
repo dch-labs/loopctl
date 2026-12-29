@@ -37,6 +37,7 @@ use crate::stream::{
 use crate::structured::ToolConstraint;
 use crate::structured::tighten_json_schema;
 use crate::tool::ToolSchema;
+use crate::tool::provider::ProviderToolDefinition;
 use crate::transport::{Header, HttpTransport, TransportRequest, TransportResponse};
 
 /// Default Messages API endpoint used when a builder sets none.
@@ -472,20 +473,24 @@ impl AnthropicClient {
     /// Build a request body under this client's full configuration.
     ///
     /// Wraps [`build_request_body`] with the client-level knobs
-    /// (`max_tokens`, `replay_reasoning`) and, when
+    /// (`max_tokens`, `replay_reasoning`), appends the provider-native
+    /// tools [`encode_provider_tools`] spelled for this wire, and, when
     /// [`prompt_caching`](Self::prompt_caching) is on, applies
     /// [`apply_prompt_cache_breakpoints`] to the result so every
     /// outgoing request carries the cache markers. Both wire paths —
     /// streaming and non-streaming — go through here, so the two can
-    /// never disagree about which requests ask to be cached.
+    /// never disagree about which requests ask to be cached or which
+    /// tools they carry.
     fn build_body(
         &self,
         spec: &RequestBodySpec<'_>,
         stream: bool,
         effort: Option<crate::structured::ThinkingEffort>,
+        provider_tools: &[Value],
     ) -> Value {
         let mut body =
             build_request_body(spec, stream, self.max_tokens, effort, self.replay_reasoning);
+        super::append_provider_tools(&mut body, provider_tools);
         if self.prompt_caching {
             apply_prompt_cache_breakpoints(&mut body);
         }
@@ -519,7 +524,12 @@ impl AnthropicClient {
     /// [`MessagePart::ToolCall`] parts, and `thinking` / `redacted_thinking`
     /// blocks become [`MessagePart::Thinking`] parts carrying their signature
     /// or opaque payload, preserving their original order — a continuation
-    /// under extended thinking must return those blocks verbatim.
+    /// under extended thinking must return those blocks verbatim. A
+    /// server-side tool's block — `server_tool_use`, or a
+    /// `web_search_tool_result` — becomes a
+    /// [`MessagePart::ProviderEvent`] carrying the block verbatim, in its
+    /// place among the parts, so the next request replays it as the API
+    /// requires.
     /// Maps `stop_reason` via [`StreamStopReason::from_api_str`] (Anthropic
     /// reports tool invocations as `"tool_use"`, aliased to `ToolCall`),
     /// defaulting to `EndTurn` on an unrecognized or missing value. Reads
@@ -561,6 +571,13 @@ impl AnthropicClient {
                         let input = block.get("input").cloned().unwrap_or(Value::Null);
                         parts.push(MessagePart::tool_call(id, name, input));
                     }
+                    Some(kind) if is_server_tool_block(kind) => {
+                        parts.push(MessagePart::provider_event(
+                            "anthropic",
+                            kind,
+                            block.clone(),
+                        ));
+                    }
                     _ => {}
                 }
             }
@@ -577,6 +594,63 @@ impl AnthropicClient {
             usage,
         }
     }
+}
+
+/// Parse a server tool's streamed `input` fragments into the JSON object
+/// the non-streaming shape carries in the block.
+///
+/// The accumulator's own rule for a client tool's arguments: no fragments
+/// is the empty object, anything else is parsed whole. Only a block that
+/// streamed fragments is parsed at all, so that empty object is never
+/// written into a block the wire sent without one. A fragment stream that
+/// does not parse answers `None`, and the block keeps the `input` its
+/// start carried: an unparseable input is never invented, only the one
+/// the provider actually sent is filled in.
+fn parse_json_fragments(fragments: &str) -> Option<Value> {
+    if fragments.is_empty() {
+        return Some(serde_json::json!({}));
+    }
+    serde_json::from_str(fragments).ok()
+}
+
+/// A server-tool block between its `content_block_start` and its stop.
+///
+/// Held by the emitter rather than forwarded at once, since its `input`
+/// streams in fragments after the start the way a client tool's arguments
+/// do; the stop (or `message_stop`) assembles it and forwards the block.
+#[derive(Debug, Clone)]
+struct OpenServerTool {
+    /// The block's index on the wire, for the event's own part slot.
+    ///
+    /// Emitted on the event's `PartStart` and `PartStop` so the accumulator
+    /// files the part where the stream placed it.
+    index: usize,
+    /// The block's `type`, which names the tool — `server_tool_use`.
+    ///
+    /// Carried as the provider event's `kind`, exactly as the wire spelled
+    /// it.
+    kind: String,
+    /// The block as sent, whose `input` is filled in from the fragments
+    /// once they parse.
+    ///
+    /// Forwarded verbatim otherwise: every other field is the provider's
+    /// own, and nothing here reshapes it.
+    block: Value,
+    /// The `input_json_delta` fragments so far, unparsed.
+    ///
+    /// Concatenated in arrival order and parsed whole at the stop, which is
+    /// the accumulator's rule for a client tool's arguments.
+    input_json: String,
+}
+
+/// Whether a content block type names a server-side tool's block.
+///
+/// `server_tool_use`, which every server tool's invocation carries, and the
+/// `*_tool_result` a server tool answers with — `web_search_tool_result`,
+/// `code_execution_tool_result` — but never the client's own `tool_result`,
+/// which is a block this crate writes, not one a response carries.
+fn is_server_tool_block(kind: &str) -> bool {
+    kind == "server_tool_use" || (kind.ends_with("_tool_result") && kind != "tool_result")
 }
 
 /// Extract token [`Usage`] from Anthropic's native `usage` field.
@@ -639,6 +713,10 @@ impl ApiClient for AnthropicClient {
     }
 
     fn supports_model_override(&self) -> bool {
+        true
+    }
+
+    fn supports_provider_tools(&self) -> bool {
         true
     }
 
@@ -733,15 +811,16 @@ impl ApiClient for AnthropicClient {
                 Err(effort_tool_choice_conflict_error())
             }));
         }
-        if let Err(error) = super::ensure_carried(
+        let provider_tools = match super::ensure_carried(
             &request.messages,
             "anthropic",
             super::CarriedMedia::ImagesAndDocuments,
         )
-        .and_then(|()| super::refuse_provider_tools(&options))
+        .and_then(|()| encode_provider_tools(&options.provider_tools))
         {
-            return Box::pin(futures::stream::once(async move { Err(error) }));
-        }
+            Ok(tools) => tools,
+            Err(error) => return Box::pin(futures::stream::once(async move { Err(error) })),
+        };
         let system = request.system.clone();
         let tools = request.tools.clone();
         let model = options
@@ -760,6 +839,7 @@ impl ApiClient for AnthropicClient {
             },
             true,
             effort,
+            &provider_tools,
         );
         let url = self.messages_url();
         let api_key = self.api_key.clone();
@@ -831,15 +911,16 @@ impl ApiClient for AnthropicClient {
         {
             return Box::pin(async move { Err(effort_tool_choice_conflict_error()) });
         }
-        if let Err(error) = super::ensure_carried(
+        let provider_tools = match super::ensure_carried(
             &request.messages,
             "anthropic",
             super::CarriedMedia::ImagesAndDocuments,
         )
-        .and_then(|()| super::refuse_provider_tools(&options))
+        .and_then(|()| encode_provider_tools(&options.provider_tools))
         {
-            return Box::pin(async move { Err(error) });
-        }
+            Ok(tools) => tools,
+            Err(error) => return Box::pin(async move { Err(error) }),
+        };
         let system = request.system.clone();
         let tools = request.tools.clone();
         let model = options
@@ -858,6 +939,7 @@ impl ApiClient for AnthropicClient {
             },
             false,
             effort,
+            &provider_tools,
         );
         let url = self.messages_url();
         let probe = effort.is_some().then(|| self.thinking_probe(&model));
@@ -2207,7 +2289,8 @@ fn build_request_body(
     );
     let msgs: Vec<Value> = non_system
         .iter()
-        .map(|m| convert_message(m, replay_reasoning, effort))
+        .map(|m| convert_message(m, replay_reasoning, effort, ProviderEvents::Replay))
+        .filter(|converted| !content_is_empty(converted))
         .collect();
     let effective_system = effective_system.unwrap_or_default();
     let (tools_val, tool_choice) = if let Some(rf) = response_format {
@@ -2418,6 +2501,24 @@ fn native_thinking_block(text: &str, signature: Option<&str>, redacted: Option<&
     }
 }
 
+/// Whether a converted message's `content` says nothing, in either
+/// dialect's spelling: an empty block array, or the empty string the
+/// Anthropic shape writes for a message with no text.
+///
+/// Both APIs reject a message whose content is empty, and a message can
+/// come out empty after conversion even when it went in with parts: an
+/// assistant turn made only of provider events, which every Bedrock path
+/// drops and this wire drops unless the event came from it, has nothing
+/// left to send. Checked after conversion rather than on the parts before
+/// it, since only the conversion knows what survives.
+pub(super) fn content_is_empty(converted: &serde_json::Value) -> bool {
+    match converted.get("content") {
+        Some(serde_json::Value::Array(blocks)) => blocks.is_empty(),
+        Some(serde_json::Value::String(text)) => text.is_empty(),
+        _ => true,
+    }
+}
+
 /// Convert a single framework [`Message`] into the Anthropic JSON shape.
 ///
 /// - Messages with only a single text part use a plain string for `content`
@@ -2434,10 +2535,16 @@ fn native_thinking_block(text: &str, signature: Option<&str>, redacted: Option<&
 ///   message as a base64 `image` block and a document as a base64
 ///   `document` block under its title, each in part order beside the text —
 ///   one anywhere else is refused before the body is built.
+///   A provider event from this wire rides back verbatim under
+///   [`ProviderEvents::Replay`], as the API requires of server-tool
+///   blocks, and a message carrying one is written in part order so the
+///   blocks keep their interleaving; an event from any other wire, and
+///   every event under [`ProviderEvents::Drop`], is dropped.
 pub(super) fn convert_message(
     m: &Message,
     replay_reasoning: bool,
     effort: Option<crate::structured::ThinkingEffort>,
+    events: ProviderEvents,
 ) -> Value {
     let thinking_on =
         effort.is_some_and(|effort| effort != crate::structured::ThinkingEffort::None);
@@ -2452,40 +2559,47 @@ pub(super) fn convert_message(
     let mut tool_calls: Vec<Value> = Vec::new();
     let mut tool_results: Vec<Value> = Vec::new();
     let mut thinking_blocks: Vec<Value> = Vec::new();
+    let mut in_order: Vec<Value> = Vec::new();
     let mut has_media = false;
+    let mut own_events = 0usize;
 
     for p in &m.parts {
         match p {
-            MessagePart::Text { text } => text_parts.push(text.as_str()),
+            MessagePart::Text { text } => {
+                text_parts.push(text.as_str());
+                in_order.push(serde_json::json!({ "type": "text", "text": text }));
+            }
             MessagePart::Thinking {
                 text,
                 signature,
                 redacted,
             } if thinking_on && (signature.is_some() || redacted.is_some()) => {
                 super::record_reasoning_block("native");
-                thinking_blocks.push(native_thinking_block(
-                    text,
-                    signature.as_deref(),
-                    redacted.as_deref(),
-                ));
+                let block = native_thinking_block(text, signature.as_deref(), redacted.as_deref());
+                thinking_blocks.push(block.clone());
+                in_order.push(block);
             }
             MessagePart::Thinking { text, .. } if reasoning_as_text && !text.is_empty() => {
                 super::record_reasoning_block("as_text");
                 let tail = super::replay_reasoning_tail(text);
-                thinking_blocks.push(serde_json::json!({
+                let block = serde_json::json!({
                     "type": "text",
                     "text": format!("<thinking>\n{tail}\n</thinking>"),
-                }));
+                });
+                thinking_blocks.push(block.clone());
+                in_order.push(block);
             }
             MessagePart::ToolCall {
                 id, name, input, ..
             } => {
-                tool_calls.push(serde_json::json!({
+                let block = serde_json::json!({
                     "type": "tool_use",
                     "id": id,
                     "name": name,
                     "input": input,
-                }));
+                });
+                tool_calls.push(block.clone());
+                in_order.push(block);
             }
             MessagePart::ToolResult {
                 call_id,
@@ -2503,13 +2617,24 @@ pub(super) fn convert_message(
                 {
                     obj.insert("is_error".to_string(), Value::Bool(true));
                 }
-                tool_results.push(block);
+                tool_results.push(block.clone());
+                in_order.push(block);
             }
+            MessagePart::ProviderEvent { provider, data, .. }
+                if events == ProviderEvents::Replay && provider == "anthropic" =>
+            {
+                own_events = own_events.saturating_add(1);
+                in_order.push(data.clone());
+            }
+            MessagePart::ProviderEvent { .. } => {}
             MessagePart::Thinking { .. } => {
                 super::record_reasoning_block("skipped");
                 super::record_reasoning_skip();
             }
-            MessagePart::Image { .. } | MessagePart::Document { .. } => has_media = true,
+            MessagePart::Image { .. } | MessagePart::Document { .. } => {
+                has_media = true;
+                in_order.extend(content_block(p));
+            }
         }
     }
 
@@ -2523,7 +2648,13 @@ pub(super) fn convert_message(
             .collect()
     };
 
-    if !has_tool_content && !has_media && text_parts.len() == 1 && !thinking_blocks.is_empty() {
+    if own_events > 0 {
+        serde_json::json!({ "role": role, "content": in_order })
+    } else if !has_tool_content
+        && !has_media
+        && text_parts.len() == 1
+        && !thinking_blocks.is_empty()
+    {
         let text = text_parts.first().copied().unwrap_or_default();
         let mut blocks = thinking_blocks;
         blocks.push(serde_json::json!({ "type": "text", "text": text }));
@@ -2548,6 +2679,83 @@ pub(super) fn convert_message(
 
         serde_json::json!({ "role": role, "content": blocks })
     }
+}
+
+/// Spell provider-native tools as Anthropic server-tool definitions.
+///
+/// Each [`ProviderToolDefinition`] becomes one `tools` entry whose `type`
+/// is the definition's `kind` — the provider's own spelling, such as
+/// `web_search_20250305` or `code_execution_20250522`, never translated —
+/// with `name` beside it when the host gave one, and an object `config`
+/// flattened into the entry as the provider's own fields: `max_uses`,
+/// `allowed_domains`, `user_location`. A null config adds nothing. A
+/// config that is not an object has no shape on this wire, and a config
+/// key that would overwrite `type` or `name` would change the tool, so
+/// both are refused by name before any request leaves.
+///
+/// # Errors
+///
+/// [`ApiError::config_validation`] naming the kind whose config is not an
+/// object or carries a colliding key.
+fn encode_provider_tools(tools: &[ProviderToolDefinition]) -> Result<Vec<Value>, ApiError> {
+    tools.iter().map(encode_provider_tool).collect()
+}
+
+/// One [`ProviderToolDefinition`] as an Anthropic server-tool entry.
+///
+/// The shape [`encode_provider_tools`] describes, for one definition.
+///
+/// # Errors
+///
+/// As [`encode_provider_tools`], for this definition.
+fn encode_provider_tool(tool: &ProviderToolDefinition) -> Result<Value, ApiError> {
+    let mut entry = serde_json::Map::new();
+    entry.insert("type".to_string(), Value::String(tool.kind.clone()));
+    if let Some(name) = &tool.name {
+        entry.insert("name".to_string(), Value::String(name.clone()));
+    }
+    if let Some(config) = tool.config.as_object() {
+        for (key, value) in config {
+            if key == "type" || key == "name" {
+                return Err(ApiError::config_validation(format!(
+                    "provider tool `{}` config sets `{key}`, which the Anthropic wire writes from the definition",
+                    tool.kind
+                )));
+            }
+            entry.insert(key.clone(), value.clone());
+        }
+    } else if !tool.config.is_null() {
+        return Err(ApiError::config_validation(format!(
+            "provider tool `{}` carries a config that is not an object; the Anthropic wire flattens a config into the tool entry",
+            tool.kind
+        )));
+    }
+    Ok(Value::Object(entry))
+}
+
+/// Whether a history's provider events ride back on the wire being built.
+///
+/// The Anthropic Messages API requires a server-tool block returned
+/// verbatim on the next request, so [`AnthropicClient`](super::AnthropicClient)
+/// replays them; the Bedrock Converse path shares this converter and has
+/// no such contract, so it drops them — the blocks reach it only from a
+/// history the Messages API wrote, and Converse would refuse the request
+/// that carried one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProviderEvents {
+    /// This wire's own events are written back, in their place.
+    ///
+    /// Only an event whose `provider` names the wire being built rides
+    /// back, and only in a message written in part order so the blocks keep
+    /// their interleaving with the text and tool calls around them.
+    Replay,
+    /// Every provider event is left out of the wire, whatever wire it
+    /// came from.
+    ///
+    /// The wire has no shape for a server-tool block, so one from the
+    /// history would only be refused; the part stays in the history for the
+    /// host, exactly as a foreign wire's event does under `Replay`.
+    Drop,
 }
 
 /// One text, image, or document part as an Anthropic content block.
@@ -2771,6 +2979,23 @@ pub(super) struct StreamEmitter {
     /// for the reasoning lane.
     thinking_index: Option<usize>,
 
+    /// The server-tool block currently open, if any: its index and the
+    /// block as the stream has assembled it so far.
+    ///
+    /// Anthropic opens a server-side tool's block — `server_tool_use`,
+    /// `web_search_tool_result` — with a `content_block_start` that carries
+    /// the block, and closes it with `content_block_stop`. A result block
+    /// arrives whole in its start; a `server_tool_use` block's `input`
+    /// arrives empty in the start and streams in `input_json_delta`
+    /// fragments, exactly as a client tool's arguments do — so the block is
+    /// held here and the fragments are parsed into its `input` before the
+    /// block is forwarded as one whole provider event at the stop. Nothing
+    /// is forwarded at the start: a block whose `input` is still `{}` is
+    /// not the block the provider sent. The index makes the matching stop
+    /// emit the event and its [`StreamEvent::PartStop`], and none of the
+    /// other lanes' open state is mistaken for the block that closed.
+    server_tool: Option<OpenServerTool>,
+
     /// Whether the terminal stop signal has been processed.
     ///
     /// Set by `message_stop` — the one and only writer — and read by
@@ -2967,6 +3192,15 @@ impl StreamEmitter {
                     }));
                 }
             }
+            Some(kind) if is_server_tool_block(kind) => {
+                let block = v.pointer("/content_block").cloned().unwrap_or(Value::Null);
+                self.server_tool = Some(OpenServerTool {
+                    index,
+                    kind: kind.to_string(),
+                    block,
+                    input_json: String::new(),
+                });
+            }
             _ => {}
         }
     }
@@ -3013,7 +3247,11 @@ impl StreamEmitter {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                if !json.is_empty() {
+                if !json.is_empty()
+                    && let Some(server_tool) = self.server_tool.as_mut()
+                {
+                    server_tool.input_json.push_str(&json);
+                } else if !json.is_empty() {
                     // Use the index from the corresponding content_block_start.
                     let tool_index = self.current_tool_index.unwrap_or(0);
                     self.push(StreamEvent::IndexedDelta(IndexedDelta {
@@ -3073,7 +3311,9 @@ impl StreamEmitter {
     /// does not carry useful information on this event beyond the
     /// implicit close).
     fn on_block_stop(&mut self, _data: Option<Value>) {
-        if let Some(index) = self.text_index.take() {
+        if let Some(server_tool) = self.server_tool.take() {
+            self.forward_server_tool(server_tool);
+        } else if let Some(index) = self.text_index.take() {
             self.push(StreamEvent::PartStop { index: Some(index) });
         } else if self.thinking_part_open {
             self.thinking_part_open = false;
@@ -3184,9 +3424,11 @@ impl StreamEmitter {
     /// Handle a `message_stop` event.
     ///
     /// Marks the stream finished, closes any content blocks still marked
-    /// open (one [`StreamEvent::PartStop`] for an open thinking block, one
-    /// for an open text block, then one per open tool block, with all
-    /// counters reset), and emits the terminal [`StreamEvent::MessageStop`]
+    /// open (a held server-tool block is forwarded whole and closed first,
+    /// with the input it had streamed by then; then one
+    /// [`StreamEvent::PartStop`] for an open thinking block, one for an
+    /// open text block, then one per open tool block, with all counters
+    /// reset), and emits the terminal [`StreamEvent::MessageStop`]
     /// that consumers rely on to know the stream is complete. The closing
     /// `PartStop`s are pushed first so the event order matches the
     /// documented protocol (`PartStop* → MessageStop`).
@@ -3198,6 +3440,9 @@ impl StreamEmitter {
     /// [`StreamEvent::MessageStop`].
     fn on_message_stop(&mut self) {
         self.finished = true;
+        if let Some(server_tool) = self.server_tool.take() {
+            self.forward_server_tool(server_tool);
+        }
         if self.thinking_part_open {
             self.push(StreamEvent::PartStop {
                 index: self.thinking_index,
@@ -3216,6 +3461,38 @@ impl StreamEmitter {
         self.tool_parts_open = 0;
         self.text_index = None;
         self.push(StreamEvent::MessageStop);
+    }
+
+    /// Forward a closed server-tool block as one whole provider event.
+    ///
+    /// A block that streamed its input in fragments has them parsed into
+    /// its `input` first, so the event carries what the provider sent and
+    /// not the start's empty object; a fragment stream that does not parse
+    /// leaves the input as the start carried it. A block that streamed no
+    /// fragment is forwarded exactly as the wire sent it: a
+    /// `server_tool_use` whose start already carried its complete input has
+    /// nothing to fill it in from, and a `web_search_tool_result` arrives
+    /// whole — so neither gains nor loses an `input`. The part opens and
+    /// closes at the block's own index, and nothing here touches a
+    /// client-tool lane.
+    fn forward_server_tool(&mut self, mut server_tool: OpenServerTool) {
+        if !server_tool.input_json.is_empty()
+            && let Some(input) = parse_json_fragments(&server_tool.input_json)
+            && let Some(block) = server_tool.block.as_object_mut()
+        {
+            block.insert("input".to_string(), input);
+        }
+        self.push(StreamEvent::PartStart(PartStart {
+            index: server_tool.index,
+            part: Some(MessagePart::provider_event(
+                "anthropic",
+                &server_tool.kind,
+                server_tool.block,
+            )),
+        }));
+        self.push(StreamEvent::PartStop {
+            index: Some(server_tool.index),
+        });
     }
 
     /// Handle a terminal `error` event.
@@ -3975,7 +4252,7 @@ mod tests {
                 redacted: None,
             }],
         );
-        let body = convert_message(&history, false, None);
+        let body = convert_message(&history, false, None, ProviderEvents::Replay);
         let blocks = body["content"].as_array().unwrap();
         assert!(
             blocks.is_empty(),
@@ -3994,7 +4271,7 @@ mod tests {
                 redacted: None,
             }],
         );
-        let body = convert_message(&history, true, None);
+        let body = convert_message(&history, true, None, ProviderEvents::Replay);
         let blocks = body["content"].as_array().unwrap();
         assert_eq!(blocks.len(), 1, "one text block: {blocks:?}");
         assert_eq!(blocks[0]["type"], "text");
@@ -4019,7 +4296,7 @@ mod tests {
                 Some("sig-fc".into()),
             )],
         );
-        let body = convert_message(&history, false, None);
+        let body = convert_message(&history, false, None, ProviderEvents::Replay);
         let rendered = body.to_string();
         assert!(
             !rendered.contains("sig-fc") && !rendered.contains("thoughtSignature"),
@@ -4247,6 +4524,73 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_of_foreign_provider_events_sends_no_message_with_empty_content() {
+        // The API rejects a message whose content is empty, and an assistant
+        // turn whose only parts were another wire's provider events converts
+        // to exactly that: the events this wire does not own are dropped and
+        // nothing is left to send. The conversion is filtered, so the request
+        // carries the turns that survive — and this wire's own event still
+        // rides back verbatim, as the API requires of server-tool blocks.
+        let foreign = crate::message::Message::new(
+            crate::message::Role::Assistant,
+            vec![crate::message::MessagePart::provider_event(
+                "openai",
+                "url_citation",
+                serde_json::json!({ "url": "https://example.test/", "start_index": 0 }),
+            )],
+        );
+        let own_block = serde_json::json!({
+            "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+            "input": { "query": "rust" }
+        });
+        let own = crate::message::Message::new(
+            crate::message::Role::Assistant,
+            vec![crate::message::MessagePart::provider_event(
+                "anthropic",
+                "server_tool_use",
+                own_block.clone(),
+            )],
+        );
+        let msgs = vec![
+            Message::user("look it up"),
+            foreign,
+            Message::user("and then what"),
+            own,
+            Message::user("thanks"),
+        ];
+        let body = build_request_body(
+            &RequestBodySpec {
+                model: "claude-3",
+                messages: &msgs,
+                system: None,
+                tools: None,
+                response_format: None,
+                tool_constraint: &ToolConstraint::None,
+            },
+            false,
+            DEFAULT_MAX_TOKENS,
+            None,
+            false,
+        );
+        let sent = body["messages"].as_array().unwrap();
+        assert_eq!(
+            sent.len(),
+            4,
+            "the turn of foreign events is left out, the rest stays: {sent:?}"
+        );
+        assert!(
+            sent.iter().all(|message| message["content"]
+                .as_array()
+                .is_none_or(|blocks| !blocks.is_empty())),
+            "no message goes out with empty content: {sent:?}"
+        );
+        assert_eq!(
+            sent[2]["content"][0], own_block,
+            "this wire's own provider event rides back verbatim: {sent:?}"
+        );
+    }
+
+    #[test]
     fn request_body_includes_system() {
         let msgs = vec![Message::user("hi")];
         let body = build_request_body(
@@ -4448,7 +4792,7 @@ mod tests {
                 ),
             ],
         );
-        let json = convert_message(&message, false, None);
+        let json = convert_message(&message, false, None, ProviderEvents::Replay);
         let blocks = json["content"].as_array().expect("an array of blocks");
         let types: Vec<&str> = blocks
             .iter()
@@ -4471,7 +4815,7 @@ mod tests {
                 source: crate::message::ImageSource::new_base64("image/png", "iVBORw0KGgo="),
             }],
         );
-        let json = convert_message(&message, false, None);
+        let json = convert_message(&message, false, None, ProviderEvents::Replay);
         let blocks = json["content"].as_array().expect("an array of blocks");
         assert_eq!(blocks.len(), 1, "the image alone, nothing dropped");
         assert_eq!(blocks[0]["type"], "image");
@@ -6264,7 +6608,7 @@ mod tests {
                 true,
             )],
         );
-        let json = convert_message(&msg, false, None);
+        let json = convert_message(&msg, false, None, ProviderEvents::Replay);
         assert_eq!(
             json.pointer("/content/0/is_error"),
             Some(&serde_json::json!(true)),
@@ -6279,7 +6623,7 @@ mod tests {
                 false,
             )],
         );
-        let ok_json = convert_message(&ok, false, None);
+        let ok_json = convert_message(&ok, false, None, ProviderEvents::Replay);
         assert!(
             ok_json.pointer("/content/0/is_error").is_none(),
             "successful results carry no is_error (the wire default is false): {ok_json}"
@@ -8382,5 +8726,486 @@ mod tests {
             "403 reads as the credential problem it is: {err}"
         );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn provider_tools_spell_as_server_tool_entries() {
+        use crate::tool::provider::ProviderToolDefinition;
+        let spelled = encode_provider_tools(&[
+            ProviderToolDefinition::new("web_search_20250305")
+                .with_name("web_search")
+                .with_config(serde_json::json!({
+                    "max_uses": 3,
+                    "allowed_domains": ["example.com"],
+                })),
+            ProviderToolDefinition::new("code_execution_20250522"),
+            ProviderToolDefinition::new("web_search_20250305").with_config(serde_json::Value::Null),
+        ])
+        .unwrap();
+        assert_eq!(
+            spelled,
+            vec![
+                serde_json::json!({
+                    "type": "web_search_20250305",
+                    "name": "web_search",
+                    "max_uses": 3,
+                    "allowed_domains": ["example.com"],
+                }),
+                serde_json::json!({ "type": "code_execution_20250522" }),
+                serde_json::json!({ "type": "web_search_20250305" }),
+            ],
+            "the kind is the type, a name rides when given, an object config flattens, a null one adds nothing"
+        );
+        assert!(encode_provider_tools(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn provider_tools_refuse_a_config_the_wire_cannot_spell() {
+        use crate::tool::provider::ProviderToolDefinition;
+        let unshapely =
+            encode_provider_tools(&[ProviderToolDefinition::new("web_search_20250305")
+                .with_config(serde_json::json!("three"))])
+            .expect_err("a config that is not an object has no place on this wire");
+        assert!(
+            matches!(&unshapely, ApiError::Config(message)
+                if message.contains("web_search_20250305") && message.contains("not an object")),
+            "{unshapely:?}"
+        );
+        let colliding =
+            encode_provider_tools(&[ProviderToolDefinition::new("web_search_20250305")
+                .with_config(serde_json::json!({ "name": "another" }))])
+            .expect_err("a config key cannot rewrite the definition's own fields");
+        assert!(
+            matches!(&colliding, ApiError::Config(message) if message.contains("`name`")),
+            "{colliding:?}"
+        );
+    }
+
+    #[test]
+    fn provider_tools_follow_the_client_tools_on_the_wire() {
+        use crate::tool::provider::ProviderToolDefinition;
+        let server_tool =
+            encode_provider_tools(&[
+                ProviderToolDefinition::new("web_search_20250305").with_name("web_search")
+            ])
+            .unwrap();
+        let msgs = vec![Message::user("search for it")];
+        let tools = vec![ToolSchema {
+            tool: "echo".into(),
+            description: "Echo".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+        }];
+        let mut body = build_request_body(
+            &RequestBodySpec {
+                model: "claude-3",
+                messages: &msgs,
+                system: None,
+                tools: Some(&tools),
+                response_format: None,
+                tool_constraint: &ToolConstraint::None,
+            },
+            false,
+            DEFAULT_MAX_TOKENS,
+            None,
+            false,
+        );
+        crate::provider::append_provider_tools(&mut body, &server_tool);
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(
+            tools[0]["name"], "echo",
+            "the client's tool keeps its place"
+        );
+        assert_eq!(
+            tools[1],
+            serde_json::json!({ "type": "web_search_20250305", "name": "web_search" }),
+            "and the server tool follows it"
+        );
+
+        let mut body = build_request_body(
+            &RequestBodySpec {
+                model: "claude-3",
+                messages: &msgs,
+                system: None,
+                tools: None,
+                response_format: None,
+                tool_constraint: &ToolConstraint::None,
+            },
+            false,
+            DEFAULT_MAX_TOKENS,
+            None,
+            false,
+        );
+        assert!(
+            body.get("tools").is_none(),
+            "no tools at all: the field stays absent"
+        );
+        crate::provider::append_provider_tools(&mut body, &server_tool);
+        assert_eq!(
+            body["tools"].as_array().map(Vec::len),
+            Some(1),
+            "a server tool alone creates the array"
+        );
+        let mut untouched = serde_json::json!({ "model": "claude-3" });
+        crate::provider::append_provider_tools(&mut untouched, &[]);
+        assert_eq!(untouched, serde_json::json!({ "model": "claude-3" }));
+    }
+
+    #[test]
+    fn a_provider_event_from_this_wire_replays_verbatim_in_part_order() {
+        let search = serde_json::json!({
+            "type": "server_tool_use",
+            "id": "srvtoolu_1",
+            "name": "web_search",
+            "input": { "query": "rust" },
+        });
+        let result = serde_json::json!({
+            "type": "web_search_tool_result",
+            "tool_use_id": "srvtoolu_1",
+            "content": [{ "type": "web_search_result", "title": "Rust", "url": "https://rust-lang.org" }],
+        });
+        let message = Message::new(
+            Role::Assistant,
+            vec![
+                MessagePart::provider_event("anthropic", "server_tool_use", search.clone()),
+                MessagePart::provider_event("anthropic", "web_search_tool_result", result.clone()),
+                MessagePart::text("Rust is a language."),
+                MessagePart::tool_call("toolu_1", "cite", serde_json::json!({ "n": 1 })),
+            ],
+        );
+        assert_eq!(
+            convert_message(&message, false, None, ProviderEvents::Replay),
+            serde_json::json!({
+                "role": "assistant",
+                "content": [
+                    search,
+                    result,
+                    { "type": "text", "text": "Rust is a language." },
+                    { "type": "tool_use", "id": "toolu_1", "name": "cite", "input": { "n": 1 } },
+                ],
+            }),
+            "every block in its place, the events byte-exact"
+        );
+    }
+
+    #[test]
+    fn another_wires_provider_event_never_reaches_the_anthropic_wire() {
+        let message = Message::new(
+            Role::Assistant,
+            vec![
+                MessagePart::provider_event(
+                    "openai",
+                    "url_citation",
+                    serde_json::json!({ "type": "url_citation", "url": "https://example.com" }),
+                ),
+                MessagePart::text("an answer"),
+            ],
+        );
+        assert_eq!(
+            convert_message(&message, false, None, ProviderEvents::Replay),
+            serde_json::json!({ "role": "assistant", "content": "an answer" }),
+            "the event is dropped and the message takes its ordinary shape"
+        );
+    }
+
+    #[test]
+    fn server_tool_blocks_become_provider_events_without_dispatch() {
+        let raw = serde_json::json!({
+            "content": [
+                { "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+                  "input": { "query": "rust" } },
+                { "type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [] },
+                { "type": "text", "text": "Rust is a language." },
+            ],
+            "stop_reason": "end_turn",
+        });
+        let response = AnthropicClient::build_response(&raw);
+        let parts = &response.message.parts;
+        assert_eq!(parts.len(), 3, "two events and the text, in order");
+        assert_eq!(
+            parts[0]
+                .as_provider_event()
+                .map(|(provider, kind, _)| (provider, kind)),
+            Some(("anthropic", "server_tool_use"))
+        );
+        assert_eq!(
+            parts[0].as_provider_event().unwrap().2,
+            &raw["content"][0],
+            "the block rides verbatim"
+        );
+        assert_eq!(
+            parts[1]
+                .as_provider_event()
+                .map(|(provider, kind, _)| (provider, kind)),
+            Some(("anthropic", "web_search_tool_result"))
+        );
+        assert!(parts[2].is_text());
+        assert!(
+            response.message.tool_call_parts().is_empty(),
+            "a server tool's block is nothing for the loop to dispatch"
+        );
+        assert!(
+            !is_server_tool_block("tool_result"),
+            "the client's own block is not one"
+        );
+        assert!(is_server_tool_block("code_execution_tool_result"));
+    }
+
+    #[test]
+    fn a_server_tool_block_left_open_at_message_stop_is_forwarded_with_what_it_had() {
+        // A stream that ends without the block's `content_block_stop` — a
+        // provider cut short after the fragments landed — still carries the
+        // block into the history: the accumulator drops a part whose stop
+        // never came, so `message_stop` forwards the held block, with the
+        // input it streamed by then, before it closes the stream.
+        let mut em = StreamEmitter::default();
+        em.started = true;
+        em.on_block_start(Some(serde_json::json!({
+            "index": 0,
+            "content_block": { "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {} }
+        })));
+        em.on_block_delta(Some(serde_json::json!({
+            "index": 0,
+            "delta": { "type": "input_json_delta", "partial_json": r#"{"query":"cut short"}"# }
+        })));
+        em.on_message_stop();
+        let events = em.drain();
+        let StreamEvent::PartStart(start) = &events[0] else {
+            panic!("the held block is forwarded before the stream closes: {events:?}");
+        };
+        assert_eq!(
+            start
+                .part
+                .as_ref()
+                .and_then(MessagePart::as_provider_event)
+                .map(|(_, _, data)| data["input"]["query"].clone()),
+            Some(serde_json::json!("cut short")),
+            "with the input it had streamed"
+        );
+        assert!(matches!(
+            &events[1],
+            StreamEvent::PartStop { index: Some(0) }
+        ));
+        assert!(
+            matches!(&events[2], StreamEvent::MessageStop),
+            "and the stop precedes the stream's end: {events:?}"
+        );
+        let mut accumulated = crate::stream::StreamAccumulator::new();
+        for event in &events {
+            accumulated.process(event).unwrap();
+        }
+        assert_eq!(
+            accumulated.build().parts.len(),
+            1,
+            "so the block is not dropped"
+        );
+    }
+
+    #[test]
+    fn a_paused_turn_is_named_on_both_stop_reason_paths() {
+        // With server tools the API can end a response with `pause_turn`
+        // rather than `end_turn`; the stop reason must say so on the
+        // non-streaming and the streaming path alike, since the engine
+        // refuses the turn on it instead of completing on the partial
+        // answer — an unmapped reason would read as an ordinary ending.
+        let raw = serde_json::json!({
+            "content": [{ "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {} }],
+            "stop_reason": "pause_turn",
+            "usage": { "input_tokens": 1, "output_tokens": 1 }
+        });
+        assert_eq!(
+            AnthropicClient::build_response(&raw).stop_reason,
+            StreamStopReason::PauseTurn,
+            "the non-streaming path"
+        );
+        let mut em = StreamEmitter::default();
+        em.on_message_start(Some(&serde_json::json!({
+            "message": { "id": "msg_1", "model": "claude-3", "usage": { "input_tokens": 1, "output_tokens": 1 } }
+        })));
+        em.drain();
+        em.on_message_delta(Some(serde_json::json!({
+            "delta": { "stop_reason": "pause_turn" },
+            "usage": { "output_tokens": 2 }
+        })));
+        let reason = em.drain().into_iter().find_map(|event| match event {
+            StreamEvent::MessageDelta(delta) => delta.delta.stop_reason,
+            _ => None,
+        });
+        assert_eq!(
+            reason.as_deref(),
+            Some("pause_turn"),
+            "the streaming path carries the provider's own spelling for the engine to map"
+        );
+        assert_eq!(
+            StreamStopReason::PauseTurn.to_api_str(),
+            "pause_turn",
+            "and the variant spells itself back the way the provider does"
+        );
+    }
+
+    #[test]
+    fn a_streamed_server_tool_input_is_assembled_before_the_event_is_forwarded() {
+        // On the wire a `server_tool_use` block opens with `input: {}` and
+        // its query streams in `input_json_delta` fragments, the way a
+        // client tool's arguments do. The event is held until the block
+        // closes, the fragments are parsed into its `input`, and only then
+        // is the block forwarded — whole, as the non-streaming path reads
+        // it — never through a client-tool slot, so nothing is left for the
+        // loop to dispatch.
+        let mut em = StreamEmitter::default();
+        em.on_message_start(Some(&serde_json::json!({
+            "message": { "id": "msg_1", "model": "claude-3", "usage": { "input_tokens": 1, "output_tokens": 1 } }
+        })));
+        em.drain();
+        em.on_block_start(Some(serde_json::json!({
+            "index": 0,
+            "content_block": {
+                "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}
+            }
+        })));
+        em.on_block_delta(Some(serde_json::json!({
+            "index": 0,
+            "delta": { "type": "input_json_delta", "partial_json": r#"{"query":"rust "# }
+        })));
+        assert!(
+            em.drain().is_empty(),
+            "nothing is forwarded while the input is still streaming: the start's `input` is not the block"
+        );
+        em.on_block_delta(Some(serde_json::json!({
+            "index": 0,
+            "delta": { "type": "input_json_delta", "partial_json": r#"language"}"# }
+        })));
+        em.on_block_stop(None);
+        em.on_block_start(Some(
+            serde_json::json!({ "index": 1, "content_block": { "type": "text" } }),
+        ));
+        em.on_block_delta(Some(
+            serde_json::json!({ "delta": { "type": "text_delta", "text": "Rust." } }),
+        ));
+        em.on_block_stop(None);
+        let events = em.drain();
+        let StreamEvent::PartStart(start) = &events[0] else {
+            panic!("the closed server-tool block opens its part whole: {events:?}");
+        };
+        assert_eq!(start.index, 0);
+        let assembled = serde_json::json!({
+            "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+            "input": { "query": "rust language" }
+        });
+        assert_eq!(
+            start
+                .part
+                .as_ref()
+                .and_then(MessagePart::as_provider_event)
+                .map(|(provider, kind, data)| (provider, kind, data.clone())),
+            Some(("anthropic", "server_tool_use", assembled.clone())),
+            "the fragments are parsed into the input the provider sent"
+        );
+        assert!(
+            matches!(&events[1], StreamEvent::PartStop { index: Some(0) }),
+            "and the stop closes that index alone: {events:?}"
+        );
+        assert!(
+            events.iter().all(|event| !matches!(
+                event,
+                StreamEvent::IndexedDelta(IndexedDelta {
+                    delta: DeltaPart::InputJson { .. },
+                    ..
+                })
+            )),
+            "no fragment ever reached a client-tool slot: {events:?}"
+        );
+
+        let mut accumulated = crate::stream::StreamAccumulator::new();
+        for event in &events {
+            accumulated.process(event).unwrap();
+        }
+        let message = accumulated.build();
+        assert_eq!(message.parts.len(), 2);
+        assert_eq!(
+            message.parts[0]
+                .as_provider_event()
+                .map(|(_, kind, data)| (kind, data.clone())),
+            Some(("server_tool_use", assembled)),
+            "the streamed block reaches the history as the non-streaming path would read it"
+        );
+        assert!(
+            message.tool_call_parts().is_empty(),
+            "and nothing is left to dispatch"
+        );
+        assert!(
+            message.parts[1].is_text(),
+            "and the text block follows it: {:?}",
+            message.parts
+        );
+    }
+
+    #[test]
+    fn a_server_tool_block_that_streamed_no_input_is_forwarded_as_the_wire_sent_it() {
+        // Only a block that streamed its input in fragments has an `input`
+        // filled in. A `web_search_tool_result` arrives whole and streams no
+        // fragment at all, and a `server_tool_use` whose start already
+        // carried its complete input has nothing left to fill in: neither
+        // may gain or lose an `input`, since the block is what the provider
+        // returned and is replayed verbatim on the next request.
+        let mut em = StreamEmitter::default();
+        em.started = true;
+        em.on_block_start(Some(serde_json::json!({
+            "index": 0,
+            "content_block": {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": [{ "type": "web_search_result", "url": "https://example.test/",
+                              "title": "An example" }]
+            }
+        })));
+        em.on_block_stop(None);
+        em.on_block_start(Some(serde_json::json!({
+            "index": 1,
+            "content_block": {
+                "type": "server_tool_use", "id": "srvtoolu_2", "name": "web_search",
+                "input": { "query": "rust language" }
+            }
+        })));
+        em.on_block_stop(None);
+        em.on_message_stop();
+        let events = em.drain();
+        let forwarded: Vec<serde_json::Value> = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::PartStart(start) => start
+                    .part
+                    .as_ref()
+                    .and_then(MessagePart::as_provider_event)
+                    .map(|(_, _, data)| data.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            forwarded,
+            vec![
+                serde_json::json!({
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtoolu_1",
+                    "content": [{ "type": "web_search_result", "url": "https://example.test/",
+                                  "title": "An example" }]
+                }),
+                serde_json::json!({
+                    "type": "server_tool_use", "id": "srvtoolu_2", "name": "web_search",
+                    "input": { "query": "rust language" }
+                }),
+            ],
+            "each block reaches the history exactly as the wire sent it"
+        );
+        assert!(
+            forwarded[0].get("input").is_none(),
+            "a result block gains no input the provider never sent: {:?}",
+            forwarded[0]
+        );
+        assert_eq!(
+            forwarded[1]["input"],
+            serde_json::json!({ "query": "rust language" }),
+            "and a complete input at the start is not replaced by an empty one"
+        );
     }
 }

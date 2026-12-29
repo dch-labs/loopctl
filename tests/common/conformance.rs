@@ -1207,12 +1207,11 @@ pub async fn run_scenario(
     let request = cassette::scenario_request(scenario);
     let interactions = cassette::load_interactions(profile.provider, scenario.name);
 
-    let stream = if scenario.name == "model_override" {
-        let options = loopctl::structured::RequestOptions::new().with_model(scenario.model);
-        client.stream_messages_with_options(&request, options)
-    } else {
-        client.stream_messages(&request)
-    };
+    let mut options = cassette::scenario_options(scenario);
+    if scenario.name == "model_override" {
+        options = options.with_model(scenario.model);
+    }
+    let stream = client.stream_messages_with_options(&request, options);
     let mut stream = std::pin::pin!(stream);
     let mut output = RunOutput {
         events: Vec::new(),

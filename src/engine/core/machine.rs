@@ -613,6 +613,59 @@ pub struct LoopMachine {
     turn_starts: Vec<Option<usize>>,
 }
 
+/// What one pass of [`drop_provider_events`] took from a message list.
+///
+/// The parts removed are what a downgrade reports; the indexes that went are
+/// what the machine rebases [`request_at`](LoopMachine::request_at) by, so a
+/// tool phase whose request message survives still knows where it stands.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Stripped {
+    /// Provider-event parts removed, over the messages that stayed and the
+    /// ones that went alike.
+    ///
+    /// What a downgrade reports and what tells it whether the conversation
+    /// changed at all: a pass that removes nothing leaves every address on
+    /// the machine standing.
+    pub(crate) parts: usize,
+
+    /// Indexes of the messages that went, in ascending order.
+    ///
+    /// The messages whose every part was a provider event, so the pass took
+    /// the message with the parts. The indexes are of the list as it was
+    /// before the pass, which is what lets a caller rebase an index it holds
+    /// — the place an open tool phase recorded for its request.
+    pub(crate) gone: Vec<usize>,
+}
+
+/// Remove every provider-event part from `messages`.
+///
+/// The downgrade's own edit: a part a build that predates
+/// [`ProviderEvent`](crate::message::MessagePart::ProviderEvent) cannot
+/// read is dropped, and a message emptied by that drop goes with it — it
+/// held nothing but events. A message that was already empty stays: it says
+/// what it always said, and the downgrade has no business removing what it
+/// never touched. Every other part keeps its order and its content, so the
+/// conversation a worker does know reads as it did.
+pub(crate) fn drop_provider_events(messages: &mut Vec<Message>) -> Stripped {
+    let mut stripped = Stripped::default();
+    let mut index = 0usize;
+    messages.retain_mut(|message| {
+        let before = message.parts.len();
+        message
+            .parts
+            .retain(|part| !matches!(part, MessagePart::ProviderEvent { .. }));
+        let dropped = before.saturating_sub(message.parts.len());
+        stripped.parts = stripped.parts.saturating_add(dropped);
+        let stays = dropped == 0 || !message.parts.is_empty();
+        if !stays {
+            stripped.gone.push(index);
+        }
+        index = index.saturating_add(1);
+        stays
+    });
+    stripped
+}
+
 impl LoopMachine {
     /// Construct a machine seeded with an existing conversation history.
     ///
@@ -1773,6 +1826,56 @@ impl LoopMachine {
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled
+    }
+
+    /// Remove every provider-event part, for a checkpoint downgrade.
+    ///
+    /// The conversation a build that predates
+    /// [`ProviderEvent`](crate::message::MessagePart::ProviderEvent) can
+    /// read: every such part is dropped from the committed history, from the
+    /// pending buffer, and from the slots an open tool phase has already
+    /// answered — a host commits a result through those, and one carrying an
+    /// event would be refused by the older reader just the same. A message
+    /// emptied by the drop goes with it, and the recorded turn starts go
+    /// with them, since no length recorded before the rewrite names a
+    /// boundary of the conversation after it.
+    ///
+    /// An open tool phase keeps its place: the message its request sits at
+    /// is rebased by the messages removed ahead of it, and the phase is
+    /// closed with no place at all when the request itself was one of them —
+    /// left pointing at a message that went, a salvage would read the
+    /// phase's answers as belonging to a request the conversation no longer
+    /// holds. Answers how many parts were removed.
+    pub fn strip_provider_events(&mut self) -> usize {
+        let history_len = self.history.len();
+        let history = drop_provider_events(&mut self.history);
+        let pending = drop_provider_events(&mut self.pending);
+        let mut gone = history.gone;
+        gone.extend(
+            pending
+                .gone
+                .into_iter()
+                .map(|at| at.saturating_add(history_len)),
+        );
+        if let Some(at) = self.request_at {
+            let before = gone.iter().filter(|index| **index < at).count();
+            self.request_at = if gone.contains(&at) {
+                None
+            } else {
+                Some(at.saturating_sub(before))
+            };
+        }
+        let mut removed = history.parts.saturating_add(pending.parts);
+        for slot in self.committed_results.iter_mut().flatten() {
+            let before = slot.parts.len();
+            slot.parts
+                .retain(|part| !matches!(part, MessagePart::ProviderEvent { .. }));
+            removed = removed.saturating_add(before.saturating_sub(slot.parts.len()));
+        }
+        if removed > 0 {
+            self.turn_starts.clear();
+        }
+        removed
     }
 
     /// The committed conversation history from previous runs.
@@ -6188,6 +6291,162 @@ mod tests {
                 MachineStep::Done(MachineOutcome::Cancelled)
             ),
             "un-parked, the cancellation it was carrying lands"
+        );
+    }
+
+    fn provider_event_part() -> MessagePart {
+        MessagePart::provider_event(
+            "anthropic",
+            "server_tool_use",
+            serde_json::json!({ "type": "server_tool_use", "id": "srvtoolu_1" }),
+        )
+    }
+
+    fn open_phase_over(machine: &mut LoopMachine, ids: &[&str]) {
+        machine.accept_input("go on");
+        let _ = machine.next_step(MachinePolicy {
+            max_turns: 5,
+            context_window: 0,
+            compact_threshold: 0,
+            auto_compact: false,
+        });
+        machine.model_response(calls_response(ids), 0);
+    }
+
+    #[test]
+    fn a_strip_keeps_a_message_that_was_always_empty() {
+        // An empty part list is a message that says nothing, and valid as it
+        // stands. The downgrade removes the messages it emptied; one it never
+        // touched stays as it was, and is not counted as removed.
+        let mut machine = LoopMachine::from_history(vec![
+            Message::user("look it up"),
+            Message::new(Role::Assistant, Vec::new()),
+        ]);
+        assert_eq!(
+            machine.strip_provider_events(),
+            0,
+            "nothing was stripped, so nothing was counted"
+        );
+        assert_eq!(
+            machine.history().len(),
+            2,
+            "the message that was already empty stays: {:?}",
+            machine.history()
+        );
+        assert!(machine.history()[1].parts.is_empty());
+    }
+
+    #[test]
+    fn a_strip_clears_the_event_parts_a_committed_result_carries() {
+        // A host commits a result message through the machine and the parts
+        // it carries are kept as they came. One carrying a provider event is
+        // refused by a build that predates the part just as one in the
+        // history is, so the strip reaches the slots of an open phase too —
+        // and each slot keeps its result.
+        let mut machine = LoopMachine::from_history(vec![Message::user("read it")]);
+        open_phase_over(&mut machine, &["call-1", "call-2"]);
+        let mut first = result_message("call-1", "first");
+        first.parts.push(provider_event_part());
+        machine.tool_result(first);
+        assert_eq!(
+            machine.committed_tool_results().count(),
+            1,
+            "the slot answers its call"
+        );
+        assert_eq!(
+            machine.strip_provider_events(),
+            1,
+            "the one event part, out of the committed slot"
+        );
+        let committed: Vec<&Message> = machine.committed_tool_results().collect();
+        assert_eq!(committed.len(), 1, "the slot is still answered");
+        assert!(
+            committed[0]
+                .parts
+                .iter()
+                .all(|part| !matches!(part, MessagePart::ProviderEvent { .. })),
+            "and nothing an older build cannot read is left in it: {:?}",
+            committed[0]
+        );
+    }
+
+    #[test]
+    fn a_strip_rebases_an_open_phases_request_so_a_completed_result_stays() {
+        // The place a tool phase's request sits at is an index into the
+        // conversation. Removing a message ahead of it moves the request, and
+        // an index left where it was points past the request: a salvage then
+        // reads the phase as belonging to one the conversation no longer
+        // holds, clears the result already committed, and lists the answered
+        // call as owed again.
+        let mut machine = LoopMachine::from_history(vec![
+            Message::user("read both files"),
+            Message::new(Role::Assistant, vec![provider_event_part()]),
+        ]);
+        open_phase_over(&mut machine, &["call-1", "call-2"]);
+        let at = machine
+            .request_at
+            .expect("the phase records where its request sits");
+        assert_eq!(at, 3, "the request is the last message of the conversation");
+        machine.tool_result(result_message("call-1", "first"));
+        machine.commit_pending();
+        assert_eq!(
+            machine.committed_tool_results().count(),
+            1,
+            "one call is answered"
+        );
+
+        assert_eq!(
+            machine.strip_provider_events(),
+            1,
+            "the event-only message ahead of the request goes"
+        );
+        assert_eq!(
+            machine.request_at,
+            Some(at.saturating_sub(1)),
+            "and the request's place moves up with it"
+        );
+
+        let dropped = machine.salvage_pending();
+        assert!(
+            dropped.is_empty(),
+            "everything committed is coherent, so nothing is dropped: {dropped:?}"
+        );
+        assert_eq!(
+            machine.committed_tool_results().count(),
+            1,
+            "the completed result stays committed"
+        );
+        assert!(
+            machine.call_is_owed(1),
+            "and only the call nobody answered is still owed"
+        );
+        assert!(
+            !machine.call_is_owed(0),
+            "the answered call is not owed again"
+        );
+    }
+
+    #[test]
+    fn a_strip_that_takes_the_requests_own_message_closes_the_phase() {
+        // A request message is a tool-call message and never event-only, so a
+        // real strip never removes one. The place a phase recorded is rebased
+        // against what went all the same, and the defensive arm is pinned
+        // here: an index whose message went goes with it, rather than sliding
+        // onto whatever took that place — a salvage would read the phase as
+        // belonging to that other message.
+        let mut machine = LoopMachine::from_history(vec![
+            Message::user("read it"),
+            Message::new(Role::Assistant, vec![provider_event_part()]),
+        ]);
+        machine.request_at = Some(1);
+        assert_eq!(
+            machine.strip_provider_events(),
+            1,
+            "the event-only message goes"
+        );
+        assert_eq!(
+            machine.request_at, None,
+            "and a phase whose request message went has no place at all"
         );
     }
 }

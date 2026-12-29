@@ -597,6 +597,21 @@ pub enum StreamStopReason {
     /// any limits or invoking tools. Normal end-of-turn
     /// signal for non-tool responses.
     EndTurn,
+
+    /// The provider paused the turn mid-way and expects another request
+    /// carrying what it returned — Anthropic's `pause_turn` with server
+    /// tools.
+    ///
+    /// Not an ending and not a tool call: the provider stopped to let the
+    /// host continue, and the blocks it returned belong on the next request
+    /// beside the same tool definitions. This crate does not yet issue
+    /// that continuation, so a turn that ends this way fails with
+    /// [`PausedTurn`](crate::error::LoopError::PausedTurn) rather than
+    /// completing on a partial answer that reads as whole: the error
+    /// carries the response the turn assembled and the usage it was billed
+    /// for, so the host that continues the turn itself has what it sends,
+    /// and the turn-end event reports this stop reason.
+    PauseTurn,
 }
 
 impl StreamStopReason {
@@ -624,6 +639,10 @@ impl StreamStopReason {
     ///
     /// assert_eq!(StreamStopReason::from_api_str("tool_call"), Some(StreamStopReason::ToolCall));
     /// assert_eq!(StreamStopReason::from_api_str("tool_use"), Some(StreamStopReason::ToolCall));
+    /// assert_eq!(
+    ///     StreamStopReason::from_api_str("pause_turn"),
+    ///     Some(StreamStopReason::PauseTurn)
+    /// );
     /// assert_eq!(StreamStopReason::from_api_str("unknown"), None);
     /// ```
     #[must_use]
@@ -633,6 +652,7 @@ impl StreamStopReason {
             "max_tokens" => Some(Self::MaxTokens),
             "stop_sequence" => Some(Self::StopSequence),
             "end_turn" => Some(Self::EndTurn),
+            "pause_turn" => Some(Self::PauseTurn),
             _ => None,
         }
     }
@@ -655,6 +675,7 @@ impl StreamStopReason {
     ///
     /// assert_eq!(StreamStopReason::ToolCall.to_api_str(), "tool_call");
     /// assert_eq!(StreamStopReason::EndTurn.to_api_str(), "end_turn");
+    /// assert_eq!(StreamStopReason::PauseTurn.to_api_str(), "pause_turn");
     /// ```
     #[must_use]
     pub fn to_api_str(self) -> &'static str {
@@ -663,6 +684,7 @@ impl StreamStopReason {
             Self::MaxTokens => "max_tokens",
             Self::StopSequence => "stop_sequence",
             Self::EndTurn => "end_turn",
+            Self::PauseTurn => "pause_turn",
         }
     }
 
@@ -1164,6 +1186,16 @@ enum OpenPartKind {
     ///
     /// [`Thinking`]: crate::stream::DeltaPart::Thinking
     Thinking,
+
+    /// A server-side tool's block, carried whole by the
+    /// [`PartStart`](StreamEvent::PartStart) that opens it.
+    ///
+    /// Nothing accumulates: the slot holds the
+    /// [`MessagePart::ProviderEvent`] as it arrived and flushes it
+    /// unchanged on close, so a block a provider reports in one piece —
+    /// Anthropic's `server_tool_use`, a Gemini grounding object — reaches
+    /// the history exactly as the non-streaming path would read it.
+    Event,
 }
 
 /// A single in-progress part being accumulated between open and close.
@@ -1257,6 +1289,13 @@ struct OpenPart {
     /// [`MessagePart::ToolCall`] input when the slot closes. Empty for
     /// text slots.
     tool_input: String,
+
+    /// The whole part an [`Event`](OpenPartKind::Event) slot carries.
+    ///
+    /// Set at open time from the
+    /// [`PartStart::part`](crate::stream::PartStart::part) and moved out
+    /// on close; `None` on every other lane.
+    whole: Option<MessagePart>,
 }
 
 /// Count a thinking lane that closed with nothing to keep.
@@ -1372,6 +1411,7 @@ impl StreamAccumulator {
             StreamEvent::PartStart(part_start) => {
                 let kind = match &part_start.part {
                     Some(MessagePart::ToolCall { .. }) => OpenPartKind::Tool,
+                    Some(MessagePart::ProviderEvent { .. }) => OpenPartKind::Event,
                     Some(_) => OpenPartKind::Text,
                     None => OpenPartKind::Thinking,
                 };
@@ -1380,6 +1420,9 @@ impl StreamAccumulator {
                     kind,
                     ..Default::default()
                 };
+                if let Some(MessagePart::ProviderEvent { .. }) = &part_start.part {
+                    slot.whole.clone_from(&part_start.part);
+                }
                 if let Some(MessagePart::ToolCall {
                     id,
                     name,
@@ -1445,6 +1488,7 @@ impl StreamAccumulator {
                 };
                 let slot = self.open.remove(pos);
                 let flushed = match slot.kind {
+                    OpenPartKind::Event => slot.whole,
                     OpenPartKind::Text if !slot.text.is_empty() => {
                         Some(MessagePart::text(slot.text))
                     }
@@ -2560,5 +2604,20 @@ mod tests {
             DeltaPart::ToolCall { .. } | DeltaPart::InputJson { .. } => "other".into(),
         };
         assert_eq!(result, "thinking:x");
+    }
+
+    #[test]
+    fn a_paused_turn_stop_reason_round_trips_through_serde() {
+        let json = serde_json::to_string(&StreamStopReason::PauseTurn).expect("serializes");
+        assert_eq!(
+            json, r#""PauseTurn""#,
+            "the variant's name is its wire form, like its siblings"
+        );
+        let back: StreamStopReason = serde_json::from_str(&json).expect("deserializes");
+        assert_eq!(back, StreamStopReason::PauseTurn);
+        assert!(
+            !back.should_continue_tool_loop(),
+            "a paused turn is not a tool call: nothing is dispatched for it"
+        );
     }
 }

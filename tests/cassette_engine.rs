@@ -151,6 +151,77 @@ fn test_every_committed_cassette_parses() {
 }
 
 #[test]
+fn test_cassette_read_refuses_a_file_past_the_bound_without_reading_it() {
+    let directory = tempfile::tempdir().expect("a scratch directory writes");
+    let path = directory.path().join("gemini").join("huge.yaml");
+    std::fs::create_dir_all(path.parent().expect("the path has a directory"))
+        .expect("the provider directory creates");
+    let cassette = CassetteFile {
+        version: FORMAT_VERSION,
+        provider: "gemini".to_string(),
+        interactions: Vec::new(),
+        refusals: None,
+    };
+    std::fs::write(&path, cassette.to_yaml().expect("serializes")).expect("a cassette writes");
+    let handle = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("the cassette opens");
+    handle
+        .set_len(CassetteFile::READ_LIMIT + 1)
+        .expect("it grows one byte past the bound, sparsely");
+    drop(handle);
+    let refused = CassetteFile::read(&path).expect_err("one byte past the bound is refused");
+    assert!(
+        matches!(
+            &refused,
+            CassetteError::TooLarge { size, limit }
+                if *size == CassetteFile::READ_LIMIT + 1 && *limit == CassetteFile::READ_LIMIT
+        ),
+        "by name, with both figures: {refused:?}"
+    );
+    assert!(
+        refused.to_string().contains("bytes, more than the"),
+        "and the message says so in words an operator can read: {refused}"
+    );
+    assert!(
+        std::error::Error::source(&refused).is_none(),
+        "no underlying error: the file was measured, never read"
+    );
+}
+
+#[test]
+fn test_cassette_read_takes_a_file_at_the_bound_whole() {
+    let directory = tempfile::tempdir().expect("a scratch directory writes");
+    let path = directory.path().join("gemini").join("bound.yaml");
+    std::fs::create_dir_all(path.parent().expect("the path has a directory"))
+        .expect("the provider directory creates");
+    let cassette = CassetteFile {
+        version: FORMAT_VERSION,
+        provider: "gemini".to_string(),
+        interactions: Vec::new(),
+        refusals: None,
+    };
+    let text = cassette.to_yaml().expect("serializes");
+    let padding = CassetteFile::READ_LIMIT.saturating_sub(text.len() as u64) as usize;
+    let line = "#\n".repeat(padding / 2);
+    let mut padded = String::with_capacity(text.len() + padding);
+    padded.push_str(&text);
+    padded.push_str(&line);
+    while (padded.len() as u64) < CassetteFile::READ_LIMIT {
+        padded.push('#');
+    }
+    padded.truncate(CassetteFile::READ_LIMIT as usize);
+    std::fs::write(&path, &padded).expect("a cassette exactly at the bound writes");
+    let read = CassetteFile::read(&path).expect("a file at the bound is read whole and parses");
+    assert_eq!(
+        read.provider, "gemini",
+        "the padding is comments, so the cassette still parses"
+    );
+    assert!(read.interactions.is_empty());
+}
+
+#[test]
 fn test_cassette_round_trips_through_yaml() {
     let file = CassetteFile {
         version: FORMAT_VERSION,
@@ -182,6 +253,7 @@ fn test_cassette_round_trips_through_yaml() {
                 },
             },
         ],
+        refusals: None,
     };
     let yaml = file.to_yaml().expect("a cassette serializes");
     assert_eq!(
@@ -235,6 +307,7 @@ fn test_find_matches_body_bytes_and_query_order_insensitively() {
             None,
             "ok",
         )],
+        refusals: None,
     });
 
     let reordered = post(
@@ -282,8 +355,10 @@ fn test_find_matches_body_bytes_and_query_order_insensitively() {
     );
     assert_eq!(
         index.find(&other_key),
-        Err(Miss::NoRoute),
-        "a recorded query pair the request spells differently is no route"
+        Err(Miss::QueryMismatch {
+            name: "key".to_string()
+        }),
+        "a recorded sensitive pair the request spells with another value than the dummy is a query mismatch naming it"
     );
 
     let with_extra = post(
@@ -343,6 +418,7 @@ fn test_a_recorded_wildcard_accept_is_satisfied_by_no_accept_header() {
             None,
             "ok",
         )],
+        refusals: None,
     });
     let mut without = post(
         "https://x/v1/chat/completions",
@@ -382,6 +458,7 @@ fn test_find_requires_recorded_contract_headers_by_presence() {
             None,
             "ok",
         )],
+        refusals: None,
     });
     let body = "{}";
     let present = post(
@@ -513,6 +590,7 @@ fn test_scrub_replaces_credentials_and_drops_other_headers() {
         version: FORMAT_VERSION,
         provider: "anthropic".to_string(),
         interactions,
+        refusals: None,
     };
     let when = &scrubbed.interactions[0].when;
     assert_eq!(
@@ -600,12 +678,26 @@ fn pre_move_scan_for_secrets(text: &str) -> Vec<String> {
 /// The crate's scanner withholds the token after the prefix; the harness's
 /// spelled it out. Cutting both at the prefix compares every decision either
 /// scanner made — which shapes, where, how many — without either log or
-/// assertion carrying a credential.
+/// assertion carrying a credential. The shapes the crate added after the
+/// move are cut the same way, so a finding of theirs is comparable too.
 fn finding_shape(finding: &str) -> &str {
-    ["sk-", "AIza", "AKIA"]
+    ["sk-", "AIza", "AKIA", "ghp_", "github_pat_", "xoxb-"]
         .iter()
         .find_map(|needle| finding.find(needle).map(|at| &finding[..at + needle.len()]))
         .unwrap_or(finding)
+}
+
+/// Whether every finding of `harness` has its shape in `crate`, in order:
+/// the crate's scanner finds at least what the harness's did.
+///
+/// The parity the move promised, stated as a superset rather than an
+/// equality — the crate's scanner has since learned shapes the harness
+/// never had, and a cassette the harness flagged must still be flagged,
+/// while a cassette it passed may now be refused for the new shapes alone.
+fn finds_at_least(found: &[&str], harness: &[&str]) -> bool {
+    harness
+        .iter()
+        .all(|shape| found.iter().any(|candidate| candidate == shape))
 }
 
 /// Both scanners' findings for `text`, reduced through [`finding_shape`].
@@ -618,15 +710,197 @@ fn shapes(findings: &[String]) -> Vec<&str> {
 }
 
 #[test]
+fn test_scan_for_secrets_finds_the_shapes_the_harness_missed() {
+    for (text, expected) in [
+        ("authorization: Bearer\tabc.def.ghi", "bearer token present"),
+        ("Authorization: bearer\tabc", "bearer token present"),
+        (
+            "authorization: Basic dXNlcjpwYXNz",
+            "basic credential present",
+        ),
+        (
+            "Proxy-Authorization: basic dXNlcjpwYXNz",
+            "basic credential present",
+        ),
+        (
+            "api_key=ghp_16C7e42F292c6912E7710c838347Ae589",
+            "GitHub token present",
+        ),
+        (
+            "token=github_pat_11ABCDEFG0abcdefghijklmnopqrstuvwxyz1234567890",
+            "GitHub fine-grained token present",
+        ),
+        (
+            "SLACK_BOT_TOKEN=xoxb-123456789012-abcdefghij",
+            "Slack bot token present",
+        ),
+    ] {
+        let findings = scan_for_secrets(text);
+        assert!(
+            findings.iter().any(|finding| finding.contains(expected)),
+            "{text:?} should yield {expected:?}: {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .all(|finding| !finding.contains(text.split_whitespace().last().unwrap_or(""))),
+            "no finding carries the credential itself: {findings:?}"
+        );
+    }
+    for (text, expected) in [
+        (
+            r#"{"content":"\nBearer abc.def.ghi"}"#,
+            "bearer token present",
+        ),
+        (
+            r#"{"content":"\tBearer abc.def.ghi"}"#,
+            "bearer token present",
+        ),
+        (
+            r#"{"content":"\r\nBearer abc.def.ghi"}"#,
+            "bearer token present",
+        ),
+        (
+            "Authorization: Basic\tdXNlcjpwYXNzd29yZA==",
+            "basic credential present",
+        ),
+    ] {
+        let findings = scan_for_secrets(text);
+        assert!(
+            findings.iter().any(|finding| finding.contains(expected)),
+            "{text:?} should yield {expected:?}: {findings:?}"
+        );
+    }
+    for clean in [
+        "bearertoken abc",
+        "unbearable basic",
+        "basic",
+        "Bearer",
+        "ghp_short",
+        "xoxb-1234567",
+        "the basics of it\n",
+        "Give a basic example of the flow",
+        "a basic auth header goes here: Basic short",
+        "this is quite basic really",
+    ] {
+        assert!(
+            scan_for_secrets(clean).is_empty(),
+            "{clean:?} is not a credential: {:?}",
+            scan_for_secrets(clean)
+        );
+    }
+}
+
+#[test]
+fn test_a_scheme_credential_is_found_however_the_separator_and_credential_are_spelled() {
+    // One table for the scheme gate: every spelling of the separator and of
+    // the credential, and the prose a `basic` in a sentence must not trip
+    // over. A fix for one spelling has to keep the others green.
+    for (text, expected) in [
+        ("Authorization: Bearer x", "bearer token present"),
+        ("Authorization: Bearer\tx", "bearer token present"),
+        (r#"{"content":"\nBearer x"}"#, "bearer token present"),
+        ("Authorization: Bearer  x", "bearer token present"),
+        ("x_bearer abc.def.ghi", "bearer token present"),
+        ("2bearer abc.def.ghi", "bearer token present"),
+        (
+            "authorization: Basic dXNlcjpwYXNz",
+            "basic credential present",
+        ),
+        (
+            "authorization: Basic OnNlY3JldA==",
+            "basic credential present",
+        ),
+        (
+            "authorization: Basic  dXNlcjpwYXNz",
+            "basic credential present",
+        ),
+        (
+            "Authorization: Basic\tdXNlcjpwYXNzd29yZA==",
+            "basic credential present",
+        ),
+        (
+            r#"{"content":"Basic\n\ndXNlcjpwYXNz"}"#,
+            "basic credential present",
+        ),
+        ("authorization: Basic dTpw", "basic credential present"),
+        ("authorization: Basic dTo=", "basic credential present"),
+    ] {
+        let findings = scan_for_secrets(text);
+        assert!(
+            findings.iter().any(|finding| finding.contains(expected)),
+            "{text:?} should yield {expected:?}: {findings:?}"
+        );
+    }
+    for clean in [
+        "a basic example of the flow",
+        "the basic authentication scheme",
+        "the basic characterization of the flow",
+        "this is quite basic really",
+        "the basics of it",
+        "Basic short",
+    ] {
+        assert!(
+            scan_for_secrets(clean).is_empty(),
+            "{clean:?} is no credential: {:?}",
+            scan_for_secrets(clean)
+        );
+    }
+}
+
+#[test]
+fn test_an_escaped_bearer_in_a_json_body_is_refused_at_publication() {
+    // A recorded response body is JSON text, so a newline before a scheme
+    // reaches the file as the two bytes `\\n`. The scan reads the file, and
+    // the publication refuses on it exactly as it would a header: the
+    // credential never lands on disk, and the earlier cassette is removed
+    // rather than renamed, since this is a secrets refusal.
+    let directory = tempfile::tempdir().expect("a scratch directory writes");
+    let path = directory.path().join("openai").join("escaped.yaml");
+    std::fs::create_dir_all(path.parent().expect("the path has a directory"))
+        .expect("the provider directory creates");
+    let recorder = Recorder::new("openai");
+    recorder
+        .record(
+            &TransportRequest {
+                method: Method::Post,
+                url: "https://api.openai.com/v1/chat/completions".to_string(),
+                headers: vec![Header::new("content-type", "application/json")],
+                body: b"{}".to_vec(),
+                deadline: None,
+            },
+            200,
+            &[Header::new("content-type", "application/json")],
+            br#"{"choices":[{"message":{"content":"\nBearer abc.def.ghi"}}]}"#,
+        )
+        .expect("the exchange records");
+    let refused = recorder
+        .write(&path)
+        .expect_err("the escaped credential refuses the write");
+    assert!(
+        matches!(&refused, CassetteError::Secrets(findings) if findings.iter().any(|f| f == "bearer token present")),
+        "as a bearer finding, through the escaped separator: {refused:?}"
+    );
+    assert!(!path.exists(), "and nothing is published");
+    let checked = recorder.finish_checked();
+    assert!(
+        matches!(checked, Err(CassetteError::Secrets(_))),
+        "the checked handoff refuses the same capture"
+    );
+}
+
+#[test]
 fn test_scan_for_secrets_is_the_harness_version() {
     let files = committed_cassettes();
     let mut compared = 0;
     for path in &files {
         let text = std::fs::read_to_string(path).expect("a committed cassette reads");
-        assert_eq!(
-            shapes(&scan_for_secrets(&text)),
-            shapes(&pre_move_scan_for_secrets(&text)),
-            "{} scans the same before and after the move",
+        let crate_findings = scan_for_secrets(&text);
+        let harness_findings = pre_move_scan_for_secrets(&text);
+        let (crate_shapes, harness_shapes) = (shapes(&crate_findings), shapes(&harness_findings));
+        assert!(
+            finds_at_least(&crate_shapes, &harness_shapes),
+            "{}: the crate finds at least the harness's shapes: {crate_shapes:?} vs {harness_shapes:?}",
             path.display()
         );
         compared += 1;
@@ -645,10 +919,16 @@ fn test_scan_for_secrets_is_the_harness_version() {
         "AIza mid sk-abcdefghijklmnopqrstuvwxyz0123",
         "",
     ] {
-        assert_eq!(
-            shapes(&scan_for_secrets(dirty)),
-            shapes(&pre_move_scan_for_secrets(dirty)),
-            "the scanners agree on {dirty:?}"
+        let crate_findings = scan_for_secrets(dirty);
+        let harness_findings = pre_move_scan_for_secrets(dirty);
+        let (crate_shapes, harness_shapes) = (shapes(&crate_findings), shapes(&harness_findings));
+        assert!(
+            finds_at_least(&crate_shapes, &harness_shapes),
+            "the crate finds at least the harness's shapes on {dirty:?}: {crate_shapes:?} vs {harness_shapes:?}"
+        );
+        assert!(
+            crate_findings.is_empty() == harness_findings.is_empty(),
+            "and on the harness's own dirty set the two still agree on whether there is a finding: {dirty:?}"
         );
     }
     assert!(
@@ -859,6 +1139,7 @@ fn test_body_mismatch_counts_only_the_candidates_whose_headers_matched() {
                 "third",
             ),
         ],
+        refusals: None,
     });
     let request = post(
         "https://x/v1/messages",
@@ -1003,6 +1284,7 @@ fn test_a_binary_candidate_is_skipped_so_a_text_exchange_on_the_same_route_repla
         version: FORMAT_VERSION,
         provider: "anthropic".to_string(),
         interactions: vec![binary, text],
+        refusals: None,
     });
     let request = post(
         "https://x/v1/messages",
@@ -1024,6 +1306,7 @@ fn test_a_binary_candidate_is_skipped_so_a_text_exchange_on_the_same_route_repla
         version: FORMAT_VERSION,
         provider: "anthropic".to_string(),
         interactions: vec![only_binary],
+        refusals: None,
     });
     assert_eq!(
         index.find(&post(
@@ -1229,6 +1512,7 @@ fn test_a_recorded_empty_request_body_is_matched_byte_for_byte_while_an_omitted_
         version: FORMAT_VERSION,
         provider: "openai".to_string(),
         interactions: vec![handwritten],
+        refusals: None,
     });
     assert!(
         index

@@ -134,7 +134,7 @@ pub use selector::{KeywordSelector, SelectionContext, StaticSelector, ToolSelect
 /// `#[non_exhaustive]` so fields can be added in minor
 /// releases — construct through [`new`](Self::new); struct
 /// literals compile only inside the crate.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ToolSchema {
     /// The tool's unique name identifier.

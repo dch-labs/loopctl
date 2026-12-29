@@ -110,6 +110,8 @@ use crate::api::error::ApiError;
 use crate::message::{MessagePart, Role};
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
 use futures::StreamExt;
+#[cfg(any(feature = "anthropic", feature = "gemini"))]
+use serde_json::Value;
 #[cfg(any(
     feature = "openai",
     feature = "anthropic",
@@ -464,24 +466,30 @@ fn ensure_media(
     Ok(())
 }
 
-/// Refuse provider-native tools on a wire that forwards none yet.
+/// Append server-tool entries to a built request body's `tools` array.
 ///
-/// No shipped wire encodes a provider tool, so a request carrying them is
-/// refused here with the same configuration error the trait's default
-/// entry points give — the three wires override those entry points to
-/// honour the structured-output fields, and an override that forgot this
-/// check would drop the tools silently. The trait's
-/// [`supports_provider_tools`](crate::api::ApiClient::supports_provider_tools)
-/// is `false` for every shipped client, which is the answer passed in.
-///
-/// # Errors
-///
-/// [`ApiError::config`] naming `provider_tools` when the options carry any.
-#[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
-pub(super) fn refuse_provider_tools(
-    options: &crate::structured::RequestOptions,
-) -> Result<(), ApiError> {
-    crate::api::unsupported_provider_tools_error(options, false).map_or(Ok(()), Err)
+/// The array is created when the body carried none — a request may carry
+/// provider tools and no client tools — and the entries follow the client's,
+/// in the order the host gave them, so the Anthropic and Gemini wires, which
+/// both read a `tools` array, agree on where a server tool stands. A body
+/// that is not an object is left alone, and so is a `tools` value that is
+/// present but not an array, which no wire builds: reshaping one would
+/// replace whatever the body meant by it.
+#[cfg(any(feature = "anthropic", feature = "gemini"))]
+pub(super) fn append_provider_tools(body: &mut Value, tools: &[Value]) {
+    if tools.is_empty() {
+        return;
+    }
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    let client_tools = obj
+        .entry("tools".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let Some(client_tools) = client_tools.as_array_mut() else {
+        return;
+    };
+    client_tools.extend_from_slice(tools);
 }
 
 /// Read the diagnostic body of an error response, capped at
@@ -1968,6 +1976,50 @@ pub fn self_hosted(base_url: &str, model: &str) -> Result<OpenAiClient, ApiError
 mod tests {
     #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
     use super::*;
+
+    #[cfg(any(feature = "anthropic", feature = "gemini"))]
+    #[test]
+    fn append_provider_tools_leaves_a_non_array_tools_value_alone() {
+        let mut reshaped = serde_json::json!({ "tools": "the host's own string" });
+        super::append_provider_tools(&mut reshaped, &[serde_json::json!({"type": "web_search"})]);
+        assert_eq!(
+            reshaped,
+            serde_json::json!({ "tools": "the host's own string" }),
+            "a tools value that is not an array is left as the body meant it"
+        );
+
+        let mut absent = serde_json::json!({ "model": "claude-3" });
+        super::append_provider_tools(&mut absent, &[serde_json::json!({"type": "web_search"})]);
+        assert_eq!(
+            absent["tools"],
+            serde_json::json!([{"type": "web_search"}]),
+            "an absent array is created for the server tools"
+        );
+
+        let mut existing = serde_json::json!({ "tools": [{"name": "echo"}] });
+        super::append_provider_tools(&mut existing, &[serde_json::json!({"type": "web_search"})]);
+        assert_eq!(
+            existing["tools"],
+            serde_json::json!([{"name": "echo"}, {"type": "web_search"}]),
+            "and a client tool keeps its place ahead of them"
+        );
+
+        let mut untouched = serde_json::json!({ "model": "claude-3" });
+        super::append_provider_tools(&mut untouched, &[]);
+        assert_eq!(
+            untouched,
+            serde_json::json!({ "model": "claude-3" }),
+            "no definitions change nothing"
+        );
+
+        let mut scalar = serde_json::json!("not a body");
+        super::append_provider_tools(&mut scalar, &[serde_json::json!({"type": "web_search"})]);
+        assert_eq!(
+            scalar,
+            serde_json::json!("not a body"),
+            "a body that is no object is left alone"
+        );
+    }
 
     #[cfg(feature = "testing")]
     use crate::testing::EnvGuard;

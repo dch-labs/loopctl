@@ -67,6 +67,16 @@ pub(super) struct TurnServing {
     /// `true` only on the handler's last-chance fallback path; counted by
     /// [`Run::transport_fallback_count`](crate::engine::core::Run::transport_fallback_count).
     pub(super) transport_fallback: bool,
+
+    /// The request this turn was sent as.
+    ///
+    /// The conversation after the transient contributors and retrieved
+    /// memory were folded in, the system prompt, the tool surface this turn
+    /// advertised, and the options that shaped the call — carried so a turn
+    /// the provider paused can hand a host the very request to continue
+    /// with, rather than one rebuilt from current inputs, which may omit
+    /// policy context or select another tool surface.
+    pub(super) request: crate::api::SentRequest,
 }
 
 impl<C: ApiClient> BareLoop<C> {
@@ -237,27 +247,29 @@ impl<C: ApiClient> BareLoop<C> {
         Ok(Some(started))
     }
 
-    /// The turn's options with the model whose modalities the document
-    /// check read named on them, when the check ran and the client can
-    /// serve a named model.
+    /// The turn's options with the model the turn resolved named on them,
+    /// for a client that can serve a named model.
     ///
     /// A client's default model is shared state another holder can switch
-    /// while the check awaits metadata, and a request naming no model is
-    /// built under whatever default the client holds then — so a document
-    /// cleared for one model could leave under another. A client that
-    /// honours a per-request model
+    /// between the moment the loop reads it and the moment the client
+    /// builds the request: the handler may wait out a rate limit in
+    /// between, and a transport fallback builds the request again from the
+    /// same options. A request naming no model is built under whatever
+    /// default the client holds then — so a turn could leave under one
+    /// model while the snapshot the loop recorded names another, and a
+    /// document cleared for one model could leave under a second. A client
+    /// that honours a per-request model
     /// ([`supports_model_override`](crate::api::ApiClient::supports_model_override))
-    /// is handed the checked model; one that does not keeps the request as
-    /// it came, since the trait's defaults refuse a named model outright.
-    /// A request that already names its model, or a turn that carried no
-    /// document, goes as it came.
-    fn options_naming_the_checked_model(
+    /// is therefore handed the resolved model on every turn, document or
+    /// not; one that does not keeps the request as it came, since the
+    /// trait's defaults refuse a named model outright. A request that
+    /// already names its model goes as it came.
+    fn options_naming_the_resolved_model(
         &self,
         options: crate::structured::RequestOptions,
         served: &str,
-        checked: bool,
     ) -> crate::structured::RequestOptions {
-        if checked && options.model.is_none() && self.client.supports_model_override() {
+        if options.model.is_none() && self.client.supports_model_override() {
             options.with_model(served)
         } else {
             options
@@ -319,17 +331,12 @@ impl<C: ApiClient> BareLoop<C> {
     ///
     /// Applies [`routed_model`](Self::routed_model) as the per-request
     /// model override; anything the host set on `request_options` passes
-    /// through untouched when no manager is configured. The model the
-    /// assembled request carries is recorded onto the turn span here —
-    /// the one place the request's own value exists — so the span and
-    /// the request can never disagree.
+    /// through untouched when no manager is configured.
     /// # Errors
     ///
     /// Returns [`LockPoisoned`](crate::error::LoopError::LockPoisoned) when the fallback state lock is poisoned.
     fn turn_request_options(&self) -> Result<crate::structured::RequestOptions, LoopError> {
-        let options = self.effective_request_options()?;
-        crate::tracing_spans::record_turn_model(self.effective_request_model()?.as_str());
-        Ok(options)
+        self.effective_request_options()
     }
 
     /// The request options for this turn with the fallback routing applied.
@@ -404,11 +411,22 @@ impl<C: ApiClient> BareLoop<C> {
     /// Single entry point for the run loop's `CallLLM` arm. Guards the
     /// already-cancelled case once here so neither turn path polls its
     /// provider future on a dead run.
+    /// The model the turn is served under is resolved once, here — the
+    /// request's own override or the client's default as this moment reads
+    /// it — and that one name goes three ways: onto the turn span, onto the
+    /// options the client is handed, and onto the snapshot a paused turn
+    /// reports. A client's default is shared state another holder can
+    /// switch, so reading it again per consumer is how a span, a request and
+    /// a snapshot come to disagree; this is the one read.
     ///
     /// # Errors
     ///
-    /// Returns [`LoopError::Cancelled`] if the run is already cancelled;
-    /// otherwise propagates the selected turn path's error.
+    /// Returns [`LoopError::Cancelled`] if the run is already cancelled,
+    /// and [`LoopError::PausedTurn`] — carrying the response the turn
+    /// assembled and the usage the provider billed for it — when the
+    /// provider ended the turn with [`StreamStopReason::PauseTurn`]
+    /// (see [`paused_turn_error`](Self::paused_turn_error)); otherwise
+    /// propagates the selected turn path's error.
     pub(super) async fn do_turn(
         &mut self,
         turn: usize,
@@ -420,13 +438,23 @@ impl<C: ApiClient> BareLoop<C> {
         }
         self.check_budget_before_request(turn)?;
         let options = self.turn_request_options()?;
-        match self.turn_mode {
+        let model = options.model.clone().unwrap_or_else(|| self.client.model());
+        crate::tracing_spans::record_turn_model(&model);
+        let served = match self.turn_mode {
             #[cfg(feature = "streaming")]
-            super::TurnMode::Streaming => self.do_stream(turn, messages, tools, options).await,
-            super::TurnMode::NonStreaming => {
-                self.do_create_message(turn, messages, tools, options).await
+            super::TurnMode::Streaming => {
+                self.do_stream(turn, messages, tools, options, &model)
+                    .await?
             }
+            super::TurnMode::NonStreaming => {
+                self.do_create_message(turn, messages, tools, options, &model)
+                    .await?
+            }
+        };
+        if served.stop_reason == crate::stream::StreamStopReason::PauseTurn {
+            return Err(Self::paused_turn_error(served));
         }
+        Ok(served)
     }
 
     /// Consult the budget gate before the turn's model request is sent.
@@ -508,18 +536,19 @@ impl<C: ApiClient> BareLoop<C> {
         messages: Vec<Message>,
         tools: Option<Vec<crate::tool::ToolSchema>>,
         options: crate::structured::RequestOptions,
+        served: &str,
     ) -> Result<TurnServing, LoopError> {
-        let served = options.model.clone().unwrap_or_else(|| self.client.model());
-        let lookup = match self.refuse_unsupported_documents(&messages, &served).await {
+        let lookup = match self.refuse_unsupported_documents(&messages, served).await {
             Ok(lookup) => lookup,
-            Err(error) => return Err(self.record_turn_failure(turn, error, &served)),
+            Err(error) => return Err(self.record_turn_failure(turn, error, served)),
         };
-        let options = self.options_naming_the_checked_model(options, &served, lookup.is_some());
+        let options = self.options_naming_the_resolved_model(options, served);
         let request = self.build_turn_request(messages, tools);
+        let carried = options.clone();
         let budget = RequestBudget::after_lookup(lookup, self.turn_timeout());
         if budget.exhausted() {
             let error = budget.expired_unless_cancelled(&self.cancelled);
-            return Err(self.record_turn_failure(turn, error, &served));
+            return Err(self.record_turn_failure(turn, error, served));
         }
         let cancel = std::sync::Arc::clone(&self.cancelled);
         let pause = std::sync::Arc::clone(&self.pause);
@@ -544,18 +573,19 @@ impl<C: ApiClient> BareLoop<C> {
                 if let Err(error) =
                     self.guard_completed_response(&response.message, response.usage.as_ref())
                 {
-                    self.observe_attempt_usage(response.usage.as_ref(), &served);
-                    return Err(self.record_turn_failure(turn, error, &served));
+                    self.observe_attempt_usage(response.usage.as_ref(), served);
+                    return Err(self.record_turn_failure(turn, error, served));
                 }
-                self.record_turn_success(turn, response.usage.as_ref(), &served)?;
+                self.record_turn_success(turn, response.usage.as_ref(), served)?;
                 Ok(TurnServing {
                     message: response.message,
                     usage: response.usage,
                     stop_reason: response.stop_reason,
                     transport_fallback: false,
+                    request: crate::api::SentRequest::new(request, &carried, served),
                 })
             }
-            Err(e) => Err(self.record_turn_failure(turn, e, &served)),
+            Err(e) => Err(self.record_turn_failure(turn, e, served)),
         }
     }
 
@@ -575,14 +605,14 @@ impl<C: ApiClient> BareLoop<C> {
         messages: Vec<Message>,
         tools: Option<Vec<crate::tool::ToolSchema>>,
         options: crate::structured::RequestOptions,
+        served: &str,
     ) -> Result<TurnServing, LoopError> {
-        let served = options.model.clone().unwrap_or_else(|| self.client.model());
-        match self.stream_turn(messages, tools, options).await {
+        match self.stream_turn(messages, tools, options, served).await {
             Ok(serving) => {
                 if serving.transport_fallback {
                     self.notify_transport_fallback(turn, serving.stop_reason);
                 }
-                self.record_turn_success(turn, serving.usage.as_ref(), &served)?;
+                self.record_turn_success(turn, serving.usage.as_ref(), served)?;
                 Ok(serving)
             }
             Err(e) => {
@@ -591,9 +621,9 @@ impl<C: ApiClient> BareLoop<C> {
                     ..
                 } = &e
                 {
-                    self.observe_attempt_usage(Some(rejected), &served);
+                    self.observe_attempt_usage(Some(rejected), served);
                 }
-                Err(self.record_turn_failure(turn, e, &served))
+                Err(self.record_turn_failure(turn, e, served))
             }
         }
     }
@@ -623,14 +653,13 @@ impl<C: ApiClient> BareLoop<C> {
         messages: Vec<Message>,
         tools: Option<Vec<crate::tool::ToolSchema>>,
         options: crate::structured::RequestOptions,
+        served: &str,
     ) -> Result<TurnServing, LoopError> {
         let handler = self.managers.stream_handler();
-        let served = options.model.clone().unwrap_or_else(|| self.client.model());
-        let lookup = self
-            .refuse_unsupported_documents(&messages, &served)
-            .await?;
-        let options = self.options_naming_the_checked_model(options, &served, lookup.is_some());
+        let lookup = self.refuse_unsupported_documents(&messages, served).await?;
+        let options = self.options_naming_the_resolved_model(options, served);
         let request = self.build_turn_request(messages, tools);
+        let carried = options.clone();
         let mut stream = handler.stream_turn(&*self.client, &request, options, &self.cancelled);
         let budget = RequestBudget::after_lookup(lookup, self.turn_timeout());
         if budget.exhausted() {
@@ -705,17 +734,20 @@ impl<C: ApiClient> BareLoop<C> {
                         usage: fallback_usage,
                         stop_reason: fallback_stop_reason,
                         transport_fallback: true,
+                        request: crate::api::SentRequest::new(request.clone(), &carried, served),
                     });
                 }
             }
         }
 
         let usage = accumulator.usage().copied();
+        drop(stream);
         Ok(TurnServing {
             message: accumulator.build(),
             usage,
             stop_reason,
             transport_fallback: false,
+            request: crate::api::SentRequest::new(request, &carried, served),
         })
     }
 

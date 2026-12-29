@@ -608,6 +608,43 @@ async fn golden_wire_body_with_options<C: ApiClient>(
     assert_golden(scenario, &value);
 }
 
+/// Capture the wire body for a caller-owned request under caller-owned
+/// options, golden it under `scenario`, and hand the body back.
+///
+/// The general form the three helpers above specialize: for a scenario
+/// whose history and options are both under test — a provider-tool
+/// definition rides the options while the history carries the server-tool
+/// events a wire echoes or drops — and the body comes back so the test can
+/// assert what the golden holds beyond its bytes.
+async fn golden_wire_body_for<C: ApiClient>(
+    scenario: &str,
+    build_client: impl FnOnce(&str) -> C,
+    request: StreamRequest,
+    options: RequestOptions,
+) -> Value {
+    let server = httpmock::MockServer::start_async().await;
+    let recording = server
+        .record_async(|rule| {
+            rule.filter(|when| {
+                when.any_request();
+            });
+        })
+        .await;
+    let client = build_client(&server.base_url());
+    let mut stream = client.stream_messages_with_options(&request, options);
+    while stream.next().await.is_some() {}
+    let bytes = recording
+        .export_async()
+        .await
+        .expect("the recording exports")
+        .expect("the provider client sent its request");
+    let body = first_recorded_request_body(&String::from_utf8_lossy(&bytes));
+    let value: Value = serde_json::from_str(&body)
+        .unwrap_or_else(|error| panic!("golden {scenario}: the wire body is not JSON: {error}"));
+    assert_golden(scenario, &value);
+    value
+}
+
 #[tokio::test]
 async fn minimal_chat_request_is_golden() {
     let client = Arc::new(RecordingClient::new(
@@ -2021,6 +2058,7 @@ fn test_existing_goldens_unchanged() {
             "anthropic_wire_document.json",
             "anthropic_wire_effort.json",
             "anthropic_wire_image.json",
+            "anthropic_wire_provider_tools.json",
             "constrained_decode.json",
             "effort_injected.json",
             "fallback_routed.json",
@@ -2028,6 +2066,7 @@ fn test_existing_goldens_unchanged() {
             "gemini_wire_document.json",
             "gemini_wire_effort.json",
             "gemini_wire_image.json",
+            "gemini_wire_provider_tools.json",
             "gemini_wire_reasoning.json",
             "memory_injected.json",
             "minimal_chat.json",
@@ -2036,6 +2075,7 @@ fn test_existing_goldens_unchanged() {
             "openai_wire_document.json",
             "openai_wire_effort.json",
             "openai_wire_image.json",
+            "openai_wire_provider_tools.json",
             "session_scoped_reasoning.json",
             "system_tools.json",
         ],
@@ -2043,44 +2083,91 @@ fn test_existing_goldens_unchanged() {
     );
 }
 
-#[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
+#[cfg(feature = "bedrock")]
 #[tokio::test]
-async fn test_provider_tools_are_refused_on_every_wire() {
+async fn test_provider_tools_are_refused_on_bedrock() {
+    use loopctl::provider::bedrock::BedrockPath;
     use loopctl::structured::RequestOptions;
     use loopctl::tool::provider::ProviderToolDefinition;
 
+    // The Converse wire forwards no provider tool and the Anthropic path
+    // through Bedrock forwards none either, so both refuse before any byte
+    // leaves — the trait's default `*_with_options` entry points, which
+    // Bedrock keeps. The double answers an empty 200, so a refusal that
+    // regressed would surface as something other than a configuration error.
+    let scripted = scripted_transport::ScriptedTransport::shared(Vec::new());
     let options = RequestOptions::default()
-        .with_provider_tools(vec![ProviderToolDefinition::new("web_search")]);
-    #[cfg(feature = "openai")]
-    assert_refuses_provider_tools_on_every_wire(
-        "openai",
-        |base| {
-            loopctl::provider::OpenAiClient::builder()
-                .with_api_key("refusal-key")
-                .with_base_url(format!("{base}/v1"))
-                .with_model("refusal-model")
-                .build()
-                .expect("the openai client builds")
-        },
-        &options,
-    )
-    .await;
-    #[cfg(feature = "anthropic")]
-    assert_refuses_provider_tools_on_every_wire(
-        "anthropic",
-        |base| {
-            loopctl::provider::AnthropicClient::builder()
-                .with_api_key("refusal-key")
-                .with_base_url(base.to_string())
-                .with_model("refusal-model")
-                .build()
-                .expect("the anthropic client builds")
-        },
-        &options,
-    )
-    .await;
+        .with_provider_tools(vec![ProviderToolDefinition::new("web_search_20250305")]);
+    for path in [BedrockPath::Anthropic, BedrockPath::Converse] {
+        let client = bedrock_on(&scripted, path)("http://127.0.0.1:9");
+        let request = StreamRequest::new(vec![Message::user("search for it")]);
+        let error = client
+            .stream_messages_with_options(&request, options.clone())
+            .next()
+            .await
+            .expect("the refusal is the stream's first item")
+            .expect_err("the stream yields the refusal");
+        assert!(
+            matches!(&error, ApiError::Config(message) if message.contains("provider_tools")),
+            "{path:?}: provider tools are refused by name, got {error:?}"
+        );
+        let error = client
+            .create_message_with_options(&request, options.clone())
+            .await
+            .expect_err("the non-streaming entry point refuses too");
+        assert!(
+            matches!(&error, ApiError::Config(message) if message.contains("provider_tools")),
+            "{path:?}: the non-streaming entry point names the field too, got {error:?}"
+        );
+    }
+    assert!(
+        scripted.seen().is_empty(),
+        "a refusal leaves nothing for the transport"
+    );
+}
+
+/// Both `*_with_options` entry points of one wire refuse `options` with a
+/// configuration error whose message carries `expected`, before any request
+/// leaves.
+async fn assert_refuses_options_on_every_wire<C: ApiClient>(
+    wire: &str,
+    build_client: impl FnOnce(&str) -> C,
+    options: &RequestOptions,
+    expected: &str,
+) {
+    // Port 9 is closed on purpose: a wire that let the options through would
+    // answer with a transport error, which is not the configuration error
+    // asserted here.
+    let client = build_client("http://127.0.0.1:9");
+    let request = StreamRequest::new(vec![Message::user("search for it")]);
+    let error = client
+        .stream_messages_with_options(&request, options.clone())
+        .next()
+        .await
+        .expect("the refusal is the stream's first item")
+        .expect_err("the stream yields the refusal");
+    assert!(
+        matches!(&error, ApiError::Config(message) if message.contains(expected)),
+        "{wire}: {expected} is refused by name, got {error:?}"
+    );
+    let error = client
+        .create_message_with_options(&request, options.clone())
+        .await
+        .expect_err("the non-streaming entry point refuses too");
+    assert!(
+        matches!(&error, ApiError::Config(message) if message.contains(expected)),
+        "{wire}: the non-streaming entry point names it too, got {error:?}"
+    );
+}
+
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
+#[tokio::test]
+async fn test_each_wire_refuses_the_provider_tools_it_cannot_spell() {
+    use loopctl::structured::RequestOptions;
+    use loopctl::tool::provider::ProviderToolDefinition;
+
     #[cfg(feature = "gemini")]
-    assert_refuses_provider_tools_on_every_wire(
+    assert_refuses_options_on_every_wire(
         "gemini",
         |base| {
             loopctl::provider::GeminiClient::builder()
@@ -2090,40 +2177,213 @@ async fn test_provider_tools_are_refused_on_every_wire() {
                 .build()
                 .expect("the gemini client builds")
         },
-        &options,
+        &RequestOptions::default()
+            .with_provider_tools(vec![ProviderToolDefinition::new("web_search_20250305")]),
+        "web_search_20250305",
+    )
+    .await;
+    #[cfg(feature = "openai")]
+    assert_refuses_options_on_every_wire(
+        "openai",
+        |base| {
+            loopctl::provider::OpenAiClient::builder()
+                .with_api_key("refusal-key")
+                .with_base_url(format!("{base}/v1"))
+                .with_model("refusal-model")
+                .build()
+                .expect("the openai client builds")
+        },
+        &RequestOptions::default()
+            .with_provider_tools(vec![ProviderToolDefinition::new("google_search")]),
+        "google_search",
+    )
+    .await;
+    #[cfg(feature = "anthropic")]
+    assert_refuses_options_on_every_wire(
+        "anthropic",
+        |base| {
+            loopctl::provider::AnthropicClient::builder()
+                .with_api_key("refusal-key")
+                .with_base_url(base.to_string())
+                .with_model("refusal-model")
+                .build()
+                .expect("the anthropic client builds")
+        },
+        &RequestOptions::default().with_provider_tools(vec![
+            ProviderToolDefinition::new("web_search_20250305").with_config(json!("three")),
+        ]),
+        "not an object",
     )
     .await;
 }
 
-/// Both `*_with_options` entry points of one wire refuse `options` with a
-/// configuration error naming `provider_tools`, before any request leaves.
-#[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
-async fn assert_refuses_provider_tools_on_every_wire<C: ApiClient>(
-    wire: &str,
-    build_client: impl FnOnce(&str) -> C,
-    options: &loopctl::structured::RequestOptions,
-) {
-    // Port 9 is closed on purpose: a wire that let the tools through would
-    // answer with a transport error, which is not the configuration error
-    // asserted here.
-    let client = build_client("http://127.0.0.1:9");
-    let request = StreamRequest::new(vec![loopctl::message::Message::user("search for it")]);
-    let mut stream = client.stream_messages_with_options(&request, options.clone());
-    let error = stream
-        .next()
-        .await
-        .expect("the refusal is the stream's first item")
-        .expect_err("the stream yields the refusal");
-    assert!(
-        matches!(&error, ApiError::Config(message) if message.contains("provider_tools")),
-        "{wire}: provider tools are refused by name, got {error:?}"
+/// A history carrying the Anthropic server-tool blocks of one search, the
+/// answer it grounded, and an OpenAI citation beside them: what a turn looks
+/// like after a web-search exchange, with another wire's event along for the
+/// drop.
+#[cfg(feature = "anthropic")]
+fn server_tool_history() -> StreamRequest {
+    StreamRequest::new(vec![
+        Message::user("What is Rust?"),
+        Message::new(
+            Role::Assistant,
+            vec![
+                MessagePart::provider_event(
+                    "anthropic",
+                    "server_tool_use",
+                    json!({
+                        "type": "server_tool_use",
+                        "id": "srvtoolu_gold_1",
+                        "name": "web_search",
+                        "input": {"query": "Rust programming language"}
+                    }),
+                ),
+                MessagePart::provider_event(
+                    "anthropic",
+                    "web_search_tool_result",
+                    json!({
+                        "type": "web_search_tool_result",
+                        "tool_use_id": "srvtoolu_gold_1",
+                        "content": [{
+                            "type": "web_search_result",
+                            "url": "https://rust-lang.org",
+                            "title": "Rust Programming Language"
+                        }]
+                    }),
+                ),
+                MessagePart::text("Rust is a systems programming language."),
+                MessagePart::provider_event(
+                    "openai",
+                    "url_citation",
+                    json!({"type": "url_citation", "url": "https://example.com"}),
+                ),
+            ],
+        ),
+        Message::user("And who maintains it?"),
+    ])
+}
+
+#[cfg(feature = "anthropic")]
+#[tokio::test]
+async fn test_anthropic_request_carries_server_tools_and_replays_events() {
+    use loopctl::tool::provider::ProviderToolDefinition;
+
+    let options = RequestOptions::default().with_provider_tools(vec![
+        ProviderToolDefinition::new("web_search_20250305")
+            .with_name("web_search")
+            .with_config(json!({"max_uses": 3})),
+        ProviderToolDefinition::new("code_execution_20250522"),
+    ]);
+    let body = golden_wire_body_for(
+        "anthropic_wire_provider_tools",
+        |base| {
+            loopctl::provider::AnthropicClient::builder()
+                .with_api_key("golden-key")
+                .with_base_url(base.to_string())
+                .with_model("claude-sonnet-4-5")
+                .build()
+                .expect("the anthropic client builds")
+        },
+        server_tool_history(),
+        options,
+    )
+    .await;
+    assert_eq!(
+        body["tools"],
+        json!([
+            {"type": "web_search_20250305", "name": "web_search", "max_uses": 3},
+            {"type": "code_execution_20250522"},
+        ]),
+        "each definition spelled as a server tool, in the order given"
     );
-    let error = client
-        .create_message_with_options(&request, options.clone())
-        .await
-        .expect_err("the non-streaming entry point refuses too");
-    assert!(
-        matches!(&error, ApiError::Config(message) if message.contains("provider_tools")),
-        "{wire}: the non-streaming entry point names the field too, got {error:?}"
+    let history = &body["messages"][1]["content"];
+    assert_eq!(
+        history[0],
+        json!({
+            "type": "server_tool_use",
+            "id": "srvtoolu_gold_1",
+            "name": "web_search",
+            "input": {"query": "Rust programming language"}
+        }),
+        "the server-tool block echoes byte-exact, first in its turn"
+    );
+    assert_eq!(
+        history[1]["type"], "web_search_tool_result",
+        "then its result"
+    );
+    assert_eq!(
+        history[2],
+        json!({"type": "text", "text": "Rust is a systems programming language."}),
+        "then the answer, in its place"
+    );
+    assert_eq!(
+        history.as_array().map(Vec::len),
+        Some(3),
+        "and nothing else: the OpenAI citation never reaches the Anthropic wire"
+    );
+}
+
+#[cfg(feature = "gemini")]
+#[tokio::test]
+async fn test_gemini_request_carries_google_search() {
+    use loopctl::tool::provider::ProviderToolDefinition;
+
+    let body = golden_wire_body_for(
+        "gemini_wire_provider_tools",
+        |base| {
+            loopctl::provider::GeminiClient::builder()
+                .with_api_key("golden-key")
+                .with_base_url(format!("{base}/v1beta"))
+                .with_model("gemini-2.5-pro")
+                .build()
+                .expect("the gemini client builds")
+        },
+        shared_conversation(),
+        RequestOptions::default().with_provider_tools(vec![
+            ProviderToolDefinition::new("google_search").with_name("web"),
+        ]),
+    )
+    .await;
+    assert_eq!(
+        body["tools"],
+        json!([
+            {"functionDeclarations": [{"name": "get_weather", "description": "Look up the current weather for a city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}]},
+            {"googleSearch": {}},
+        ]),
+        "the search stands beside the function declarations as its own entry; the name had no carrier"
+    );
+}
+
+#[cfg(feature = "openai")]
+#[tokio::test]
+async fn test_openai_request_carries_web_search_options() {
+    use loopctl::tool::provider::ProviderToolDefinition;
+
+    let body = golden_wire_body_for(
+        "openai_wire_provider_tools",
+        |base| {
+            loopctl::provider::OpenAiClient::builder()
+                .with_api_key("golden-key")
+                .with_base_url(format!("{base}/v1"))
+                .with_model("gpt-5")
+                .build()
+                .expect("the openai client builds")
+        },
+        shared_conversation(),
+        RequestOptions::default().with_provider_tools(vec![
+            ProviderToolDefinition::new("web_search")
+                .with_config(json!({"search_context_size": "medium"})),
+        ]),
+    )
+    .await;
+    assert_eq!(
+        body["web_search_options"],
+        json!({"search_context_size": "medium"}),
+        "the definition's config is the options object"
+    );
+    assert_eq!(
+        body["tools"].as_array().map(Vec::len),
+        Some(1),
+        "and the client's function tool is untouched"
     );
 }

@@ -43,6 +43,7 @@
 //!     version: FORMAT_VERSION,
 //!     provider: "openai".to_string(),
 //!     interactions: Vec::new(),
+//!     refusals: None,
 //! };
 //! let yaml = file.to_yaml().expect("a cassette serializes");
 //! assert_eq!(
@@ -148,6 +149,10 @@ impl fmt::Display for CassetteError {
                 f,
                 "a binary body has no text form in this format version; the recording is refused rather than dropped"
             ),
+            Self::IncompleteCapture { refused: 0 } => write!(
+                f,
+                "the file is the account of a refused publication, not a cassette: its session's capture was never published"
+            ),
             Self::IncompleteCapture { refused } => write!(
                 f,
                 "cassette capture is incomplete: {refused} exchange(s) were refused by the recorder, so the rest is not the session"
@@ -155,6 +160,10 @@ impl fmt::Display for CassetteError {
             Self::RecordingWithoutTransport => write!(
                 f,
                 "cassette record mode needs an inner transport to forward through; nothing was recorded"
+            ),
+            Self::TooLarge { size, limit } => write!(
+                f,
+                "cassette is {size} bytes, more than the {limit} a reader reads; it was not opened"
             ),
         }
     }
@@ -169,7 +178,8 @@ impl std::error::Error for CassetteError {
             | Self::Version { .. }
             | Self::BinaryBody
             | Self::IncompleteCapture { .. }
-            | Self::RecordingWithoutTransport => None,
+            | Self::RecordingWithoutTransport
+            | Self::TooLarge { .. } => None,
         }
     }
 }

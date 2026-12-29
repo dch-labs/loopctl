@@ -462,7 +462,8 @@ async fn drive_battery(
     let client: &dyn ApiClient = bundle.client.as_ref();
 
     let request = cassette::scenario_request(scenario);
-    let stream = client.stream_messages(&request);
+    let stream =
+        client.stream_messages_with_options(&request, cassette::scenario_options(scenario));
     let mut stream = std::pin::pin!(stream);
     let mut output = conformance::RunOutput {
         events: Vec::new(),

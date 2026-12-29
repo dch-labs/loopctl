@@ -289,7 +289,8 @@ async fn drive_scenario_and_save(
     session: cassette::CassetteSession<'_>,
 ) {
     let request = cassette::scenario_request(scenario);
-    let stream = client.stream_messages(&request);
+    let stream =
+        client.stream_messages_with_options(&request, cassette::scenario_options(scenario));
     let mut stream = std::pin::pin!(stream);
     let mut events = Vec::new();
     while let Some(result) = stream.next().await {
@@ -443,7 +444,8 @@ async fn attempt_openai_compat_missing_model_cassette() {
         .build()
         .unwrap();
     let request = cassette::scenario_request(&scenario);
-    let stream = client.stream_messages(&request);
+    let stream =
+        client.stream_messages_with_options(&request, cassette::scenario_options(&scenario));
     let mut stream = std::pin::pin!(stream);
     while let Some(result) = stream.next().await {
         if let Err(e) = result {
@@ -671,7 +673,8 @@ async fn attempt_rate_limit_recording<C: ApiClient>(
             .await;
     let client = build_client(&session.base_url());
     let request = cassette::scenario_request(scenario);
-    let stream = client.stream_messages(&request);
+    let stream =
+        client.stream_messages_with_options(&request, cassette::scenario_options(scenario));
     let mut stream = std::pin::pin!(stream);
     // The provider's choice, not the driver's: a 429 surfaces as an
     // error event, a success as a served stream. Either way the

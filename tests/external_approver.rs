@@ -70,6 +70,7 @@ mod engine {
     struct GateCollector {
         decisions: std::sync::Mutex<Vec<(usize, String, GateDecision)>>,
         order: std::sync::Mutex<Vec<(&'static str, String, bool)>>,
+        turn_ends: std::sync::Mutex<Vec<(usize, bool, Option<String>)>>,
     }
 
     impl GateCollector {
@@ -77,7 +78,14 @@ mod engine {
             Self {
                 decisions: std::sync::Mutex::new(Vec::new()),
                 order: std::sync::Mutex::new(Vec::new()),
+                turn_ends: std::sync::Mutex::new(Vec::new()),
             }
+        }
+
+        /// Every turn end the observer saw: the turn, its success flag, and
+        /// the error it carried when it failed.
+        fn turn_ends(&self) -> Vec<(usize, bool, Option<String>)> {
+            self.turn_ends.lock().expect("turn-end lock").clone()
         }
 
         fn recorded(&self) -> Vec<(usize, String, GateDecision)> {
@@ -123,6 +131,14 @@ mod engine {
                 ctx.is_error,
             ));
         }
+
+        fn on_turn_end(&self, ctx: &loopctl::observer::TurnEndContext) {
+            self.turn_ends.lock().expect("turn-end lock").push((
+                ctx.turn,
+                ctx.success,
+                ctx.error.as_deref().map(str::to_string),
+            ));
+        }
     }
 
     /// The deploy tool, counting its own executions.
@@ -160,6 +176,157 @@ mod engine {
             Box::pin(async move {
                 executions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(ToolOutput::text("deployed"))
+            })
+        }
+    }
+
+    /// A plain tool that records its own execution — the sibling of an
+    /// expired ask in the same batch.
+    struct NoteTool {
+        ran: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl loopctl::tool::Tool for NoteTool {
+        fn name(&self) -> &'static str {
+            "note"
+        }
+
+        fn description(&self) -> &'static str {
+            "Write a note"
+        }
+
+        fn schema(&self) -> loopctl::tool::ToolSchema {
+            loopctl::tool::ToolSchema::new(
+                "note",
+                "Write a note",
+                serde_json::json!({ "type": "object" }),
+            )
+        }
+
+        fn call(
+            &self,
+            _input: serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, loopctl::tool::ToolError>> + Send + '_>>
+        {
+            let ran = Arc::clone(&self.ran);
+            Box::pin(async move {
+                ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(ToolOutput::text("noted"))
+            })
+        }
+    }
+
+    /// A client whose first turn carries two tool calls — one that asks and
+    /// one that does not — in a single batch.
+    ///
+    /// The canned [`MockApiClient`] response carries one call per turn, and
+    /// this pin needs a sibling beside the call whose ask expires, so the
+    /// stream is scripted here.
+    struct TwoCallClient;
+
+    impl loopctl::api::ApiClient for TwoCallClient {
+        fn model(&self) -> String {
+            "gated".to_string()
+        }
+
+        fn stream_messages(
+            &self,
+            _request: &loopctl::api::StreamRequest,
+        ) -> Pin<
+            Box<
+                dyn futures::Stream<
+                        Item = Result<loopctl::stream::StreamEvent, loopctl::api::error::ApiError>,
+                    > + Send
+                    + 'static,
+            >,
+        > {
+            use loopctl::stream::{
+                DeltaPart, IndexedDelta, MessageDelta, MessageDeltaPayload, MessageMetadata,
+                MessageStart, PartStart, StreamEvent,
+            };
+            Box::pin(futures::stream::iter(vec![
+                Ok(StreamEvent::MessageStart(MessageStart {
+                    message: MessageMetadata {
+                        id: "msg_1".to_string(),
+                        role: "assistant".to_string(),
+                        model: "gated".to_string(),
+                    },
+                })),
+                Ok(StreamEvent::PartStart(PartStart {
+                    index: 0,
+                    part: Some(MessagePart::tool_call(
+                        "call_note_1",
+                        "note",
+                        serde_json::Value::Null,
+                    )),
+                })),
+                Ok(StreamEvent::IndexedDelta(IndexedDelta {
+                    index: 0,
+                    delta: DeltaPart::InputJson {
+                        partial_json: serde_json::json!({ "text": "sibling" }).to_string(),
+                    },
+                })),
+                Ok(StreamEvent::PartStop { index: Some(0) }),
+                Ok(StreamEvent::PartStart(PartStart {
+                    index: 1,
+                    part: Some(MessagePart::tool_call(
+                        "call_ask_2",
+                        "deploy",
+                        serde_json::Value::Null,
+                    )),
+                })),
+                Ok(StreamEvent::IndexedDelta(IndexedDelta {
+                    index: 1,
+                    delta: DeltaPart::InputJson {
+                        partial_json: serde_json::json!({ "target": "/prod" }).to_string(),
+                    },
+                })),
+                Ok(StreamEvent::PartStop { index: Some(1) }),
+                Ok(StreamEvent::MessageDelta(MessageDelta {
+                    delta: MessageDeltaPayload {
+                        stop_reason: Some("tool_use".to_string()),
+                    },
+                    usage: None,
+                })),
+                Ok(StreamEvent::MessageStop),
+            ]))
+        }
+
+        fn create_message(
+            &self,
+            _request: &loopctl::api::StreamRequest,
+        ) -> Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            loopctl::api::NonStreamingResponse,
+                            loopctl::api::error::ApiError,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async {
+                Ok(loopctl::api::NonStreamingResponse {
+                    message: Message::new(
+                        loopctl::message::Role::Assistant,
+                        vec![
+                            MessagePart::tool_call(
+                                "call_note_1",
+                                "note",
+                                serde_json::json!({ "text": "sibling" }),
+                            ),
+                            MessagePart::tool_call(
+                                "call_ask_2",
+                                "deploy",
+                                serde_json::json!({ "target": "/prod" }),
+                            ),
+                        ],
+                    ),
+                    stop_reason: loopctl::stream::StreamStopReason::ToolCall,
+                    usage: None,
+                })
             })
         }
     }
@@ -973,5 +1140,189 @@ mod engine {
         let (_, _, decision) = recorded.first().cloned().expect("the record exists");
         assert_eq!(decision.verdict, GateVerdict::AskAllowed);
         assert_eq!(decision.rule_source, GateRuleSource::AskResolver);
+    }
+
+    #[tokio::test]
+    async fn ask_timeout_policy_skip_continues_the_turn_without_an_error() {
+        let collector = Arc::new(GateCollector::new());
+        let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let registry = deploy_registry(Arc::clone(&executions));
+        let managers = LoopManagers::new()
+            .with_observer(collector.clone() as Arc<dyn LoopObserver>)
+            .with_hook_executor(asking_executor())
+            .with_ask_resolver(Arc::new(NeverResolves))
+            .with_ask_timeout(Duration::from_millis(50))
+            .with_ask_timeout_policy(loopctl::engine::core::AskTimeoutPolicy::Skip)
+            .with_clock(Arc::new(
+                loopctl::determinism::FixedClock::new(fixed_wall()),
+            ));
+        let client = MockApiClient::new("gated").with_responses(deploy_then_done("/prod", None));
+        let mut agent = BareLoop::new_with_managers(
+            Arc::new(client),
+            registry,
+            SessionConfig::default(),
+            managers,
+        );
+        let run = agent
+            .run("deploy", &RunConfig::default())
+            .await
+            .expect("a skipped expiry lets the turn continue");
+        assert_eq!(
+            run.output.as_deref(),
+            Some("done"),
+            "the model carried on after the skip"
+        );
+        assert_eq!(
+            executions.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the expired call never executed"
+        );
+        let recorded = collector.recorded();
+        assert_eq!(recorded.len(), 1, "the expiry is still audited");
+        assert_eq!(
+            recorded[0].2.verdict,
+            GateVerdict::AskExpired,
+            "under the same verdict the refusal has always carried"
+        );
+        assert!(
+            collector
+                .order()
+                .last()
+                .is_some_and(|(_, _, is_error)| !is_error),
+            "and the model sees a skipped result, not a failed one"
+        );
+    }
+
+    #[tokio::test]
+    async fn ask_timeout_policy_fail_stops_the_run_naming_the_tool() {
+        let collector = Arc::new(GateCollector::new());
+        let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let registry = deploy_registry(Arc::clone(&executions));
+        let managers = LoopManagers::new()
+            .with_observer(collector.clone() as Arc<dyn LoopObserver>)
+            .with_hook_executor(asking_executor())
+            .with_ask_resolver(Arc::new(NeverResolves))
+            .with_ask_timeout(Duration::from_millis(50))
+            .with_ask_timeout_policy(loopctl::engine::core::AskTimeoutPolicy::Fail)
+            .with_clock(Arc::new(
+                loopctl::determinism::FixedClock::new(fixed_wall()),
+            ));
+        let client = MockApiClient::new("gated").with_responses(deploy_then_done("/prod", None));
+        let mut agent = BareLoop::new_with_managers(
+            Arc::new(client),
+            registry,
+            SessionConfig::default(),
+            managers,
+        );
+        let error = agent
+            .run("deploy", &RunConfig::default())
+            .await
+            .expect_err("a failed expiry stops the run");
+        assert!(
+            matches!(
+                &error,
+                loopctl::error::LoopError::UserInputRequired { message }
+                    if message.contains("deploy")
+            ),
+            "the typed signal names the tool the unanswered ask was about: {error:?}"
+        );
+        assert_eq!(
+            executions.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the expired call never executed"
+        );
+        let recorded = collector.recorded();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "the refusal is audited before the run ends"
+        );
+        assert_eq!(recorded[0].2.verdict, GateVerdict::AskExpired);
+    }
+
+    #[tokio::test]
+    async fn ask_timeout_policy_fail_settles_the_batch_so_the_sibling_result_stays() {
+        // Under `Fail` the run still stops on an expired ask — but after the
+        // batch has settled: the expired call answers with a result naming
+        // the expiry, so the tool that already acted beside it keeps its
+        // record in the conversation a host retries from, rather than having
+        // its result discarded with the incomplete phase.
+        let collector = Arc::new(GateCollector::new());
+        let deployments = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let notes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let registry = ToolRegistry::new();
+        registry.register(CountingDeploy {
+            executions: Arc::clone(&deployments),
+        });
+        registry.register(NoteTool {
+            ran: Arc::clone(&notes),
+        });
+        let managers = LoopManagers::new()
+            .with_observer(collector.clone() as Arc<dyn LoopObserver>)
+            .with_hook_executor(asking_executor())
+            .with_ask_resolver(Arc::new(NeverResolves))
+            .with_ask_timeout(Duration::from_millis(50))
+            .with_ask_timeout_policy(loopctl::engine::core::AskTimeoutPolicy::Fail)
+            .with_clock(Arc::new(
+                loopctl::determinism::FixedClock::new(fixed_wall()),
+            ));
+        let mut agent = BareLoop::new_with_managers(
+            Arc::new(TwoCallClient),
+            registry,
+            SessionConfig::default(),
+            managers,
+        );
+        let error = agent
+            .run("note and deploy", &RunConfig::default())
+            .await
+            .expect_err("a failed expiry still stops the run");
+        assert!(
+            matches!(
+                &error,
+                loopctl::error::LoopError::UserInputRequired { message }
+                    if message.contains("deploy")
+            ),
+            "the typed signal names the tool the unanswered ask was about: {error:?}"
+        );
+        assert_eq!(
+            deployments.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the expired call never executed"
+        );
+        assert_eq!(
+            notes.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the sibling beside it did act"
+        );
+        let results: Vec<String> = agent
+            .conversation()
+            .iter()
+            .flat_map(|message| message.parts.iter())
+            .filter_map(|part| match part {
+                MessagePart::ToolResult { output, .. } => Some(output.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            results.len(),
+            2,
+            "both calls of the batch keep their record in the conversation: {results:?}"
+        );
+        assert!(
+            results.iter().any(|output| output.contains("noted")),
+            "the sibling's result is in the history the host retries from: {results:?}"
+        );
+        assert!(
+            results
+                .iter()
+                .any(|output| output.contains("expired unanswered")),
+            "and the expired call is answered by name, not left without a result: {results:?}"
+        );
+        let turn_ends = collector.turn_ends();
+        assert!(
+            turn_ends.iter().any(|(_, success, error)| !success
+                && error.as_deref().is_some_and(|text| text.contains("deploy"))),
+            "the stop is reported as a failed turn end naming the tool, not left for observers to infer from a missing event: {turn_ends:?}"
+        );
     }
 }

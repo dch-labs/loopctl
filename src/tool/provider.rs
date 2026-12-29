@@ -34,11 +34,15 @@ use serde::{Deserialize, Serialize};
 /// A server-side tool the provider runs on its own infrastructure.
 ///
 /// `kind` is the provider's own spelling of the tool, and the crate never
-/// translates it — only the provider knows its vocabulary. `name` and
-/// `config` are whatever the host wants beside it. The definition is
+/// translates it from one provider's vocabulary into another's. Each wire
+/// spells the kinds it can carry and refuses the rest by name before any
+/// request leaves: Anthropic carries any kind as a server tool —
+/// `web_search_20250305`, `code_execution_20250522` — Gemini carries
+/// `google_search`, the OpenAI chat wire `web_search`, and Bedrock
+/// carries none. A wire that carries the kind decides what it does with
+/// `name` and `config`; their docs say, wire by wire. The definition is
 /// serialized as given — `name` absent when `None`, `config` absent when
-/// null — and none of the three is validated here, so what a provider
-/// makes of a definition is between the host and the provider.
+/// null — and nothing is validated against a provider's schema here.
 ///
 /// # Example
 ///
@@ -56,23 +60,32 @@ pub struct ProviderToolDefinition {
     /// The provider's name for the tool, exactly as its API spells it.
     ///
     /// The one field without a default: a definition without a kind names
-    /// nothing. Carried as given — the crate translates no provider's
-    /// vocabulary into another's.
+    /// nothing. Anthropic writes it as the server-tool entry's `type`;
+    /// Gemini matches it against `google_search` and the OpenAI chat wire
+    /// against `web_search`, each refusing any other kind by name rather
+    /// than dropping it; Bedrock refuses every kind. The crate translates
+    /// no provider's vocabulary into another's.
     pub kind: String,
 
-    /// An optional name for the tool, carried as given.
+    /// An optional name for the tool, carried where the wire has a carrier.
     ///
     /// Serialized as the definition's `name` and absent from it when
-    /// `None`. The crate neither requires it nor reads it; whether a
-    /// provider makes use of a name is the provider's to say.
+    /// `None`. Anthropic writes it beside the tool's `type` — its web
+    /// search expects `web_search` here; Gemini and the OpenAI chat wire
+    /// have no carrier for a name and drop it, whatever it says. The crate
+    /// neither requires a name nor reads one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 
     /// The provider-specific configuration for the tool, verbatim.
     ///
-    /// `null` by default and then absent from the definition; whatever the
-    /// host puts here is the host's responsibility to spell in the
-    /// provider's terms.
+    /// `null` by default and then absent from the definition; otherwise an
+    /// object, spelled in the provider's terms — every wire that carries
+    /// the kind refuses one that is not. Anthropic flattens the object's
+    /// keys into the server-tool entry (`max_uses`, `allowed_domains`),
+    /// Gemini sends it as the `googleSearch` object, and the OpenAI chat
+    /// wire as the `web_search_options` object. Nothing here is validated
+    /// against the provider's schema.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub config: serde_json::Value,
 }
@@ -122,9 +135,10 @@ impl ProviderToolDefinition {
 
     /// Configure the tool with `config`, consuming the definition.
     ///
-    /// Carried verbatim in the provider's own shape — the crate spells
-    /// nothing for the host, so `max_uses` on one provider and
-    /// `quota` on another are both the host's to write.
+    /// Carried verbatim as an object in the provider's own shape — the
+    /// crate spells nothing for the host, so `max_uses` on one provider
+    /// and `excludeDomains` on another are both the host's to write, and
+    /// a wire that carries the kind refuses a value that is not an object.
     ///
     /// # Example
     ///

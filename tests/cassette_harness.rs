@@ -623,6 +623,7 @@ fn scenario_request_honours_the_document_and_tools_flags() {
         tools: false,
         stream_usage: false,
         document: false,
+        provider_tools: false,
     };
     let request = cassette::scenario_request(&plain);
     assert!(
@@ -644,6 +645,7 @@ fn scenario_request_honours_the_document_and_tools_flags() {
         tools: true,
         stream_usage: false,
         document: true,
+        provider_tools: false,
     };
     let request = cassette::scenario_request(&document);
     assert!(

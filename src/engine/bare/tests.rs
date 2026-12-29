@@ -20665,6 +20665,50 @@ async fn a_client_without_model_overrides_keeps_a_document_turn_unbound() {
     }
 }
 
+#[cfg(feature = "streaming")]
+#[tokio::test]
+async fn a_turn_with_no_document_names_the_model_it_resolved_on_the_options() {
+    // The snapshot a paused turn hands a host records the model the call was
+    // served as. A request naming no model is built by the client under
+    // whatever default it holds at that moment, and another holder can change
+    // that default while the turn waits — so a client that honours a
+    // per-request model is handed the resolved name on every turn, document
+    // or not: what the provider is asked for is what the snapshot records. A
+    // client that cannot name one keeps the request as it came.
+    for mode in [TurnMode::Streaming, TurnMode::NonStreaming] {
+        let (client, _, _) = modality_client("unreported-model", None);
+        client.inner.add_text_response("answered");
+        let served_models = client.served_models();
+        let mut agent = BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config());
+        agent.set_turn_mode(mode);
+        agent
+            .run("no document here", &RunConfig::default())
+            .await
+            .expect("the turn is served");
+        assert_eq!(
+            served_models.lock().unwrap().as_slice(),
+            [Some("unreported-model".to_string())],
+            "{mode:?}: the request names the model the turn resolved, though it carried no document"
+        );
+
+        let (client, _, _) = modality_client("unreported-model", None);
+        client.inner.add_text_response("answered");
+        let served_models = client.served_models();
+        let client = client.without_model_override_support();
+        let mut agent = BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config());
+        agent.set_turn_mode(mode);
+        agent
+            .run("no document here", &RunConfig::default())
+            .await
+            .expect("the turn is served");
+        assert_eq!(
+            served_models.lock().unwrap().as_slice(),
+            [None],
+            "{mode:?}: a client that cannot name a model per request keeps the request as it came"
+        );
+    }
+}
+
 /// A tool that offers a document to the run's steering slot while its
 /// call is in flight, so the turn after it would carry the document.
 struct SteeringDocumentTool {
@@ -21385,6 +21429,208 @@ fn supporting_mock_with_one_turn() -> crate::testing::MockApiClient {
         }])
 }
 
+#[cfg(all(feature = "testing", feature = "streaming"))]
+#[tokio::test]
+async fn test_a_paused_turn_fails_by_name_instead_of_completing_on_a_partial_answer() {
+    // With provider tools on, Anthropic can stop a turn with `pause_turn`
+    // and server-tool blocks, expecting another request that carries them.
+    // Nothing here issues that continuation, so the turn must not end as
+    // though the model had finished: the run fails with an error that names
+    // the stop reason, and the error carries what a host continuing the
+    // turn needs — the response the turn assembled, and the usage the
+    // provider billed for a turn that never reaches the history.
+    use crate::memory::trajectory::TrajectoryObserver;
+    use crate::testing::{MockApiClient, MockResponse, MockToolCall};
+    use crate::tool::provider::ProviderToolDefinition;
+
+    for mode in [TurnMode::Streaming, TurnMode::NonStreaming] {
+        let client = MockApiClient::new("test-model")
+            .with_provider_tool_support()
+            .with_responses(vec![
+                MockResponse {
+                    text: "the search found".to_string(),
+                    tool_call: Some(MockToolCall {
+                        id: "call-1".to_string(),
+                        name: "echo".to_string(),
+                        input: serde_json::json!({ "message": "ping" }),
+                    }),
+                    stop_reason: "tool_use".to_string(),
+                },
+                MockResponse {
+                    text: "a partial answer".to_string(),
+                    tool_call: None,
+                    stop_reason: "pause_turn".to_string(),
+                },
+                MockResponse {
+                    text: "never reached".to_string(),
+                    tool_call: None,
+                    stop_reason: "end_turn".to_string(),
+                },
+            ]);
+        let trajectory = Arc::new(TrajectoryObserver::in_memory());
+        let mut agent = BareLoop::new_with_managers(
+            Arc::new(client),
+            ToolRegistry::new(),
+            make_config(),
+            LoopManagers::new().with_observer(Arc::clone(&trajectory) as _),
+        )
+        .with_provider_tools(vec![ProviderToolDefinition::new("web_search_20250305")]);
+        agent.tool_registry().register(EchoTool);
+        agent.set_turn_mode(mode);
+        let error = agent
+            .run("look it up, then answer", &RunConfig::default())
+            .await
+            .expect_err("a paused turn is not a completed one");
+        let crate::error::LoopError::PausedTurn {
+            message,
+            response,
+            usage,
+            request,
+        } = &error
+        else {
+            panic!("{mode:?}: the paused-turn error, matchable without parsing prose: {error:?}");
+        };
+        assert!(
+            message.contains("pause_turn"),
+            "{mode:?}: the error names the stop reason: {message}"
+        );
+        assert_eq!(
+            response.text_content(),
+            "a partial answer",
+            "{mode:?}: the response the turn assembled rides the error, so a host continuing the turn has what it sends"
+        );
+        assert_eq!(
+            response.role,
+            crate::message::Role::Assistant,
+            "{mode:?}: as the assistant turn it was"
+        );
+        assert_eq!(
+            *usage,
+            Some(crate::stream::Usage::new(50, 25)),
+            "{mode:?}: and the usage the provider billed for the paused turn"
+        );
+        let sent_request = match mode {
+            TurnMode::Streaming => agent.client.captured_stream_requests().pop(),
+            TurnMode::NonStreaming => agent.client.captured_requests().pop(),
+        }
+        .expect("the paused call was sent");
+        assert_eq!(
+            request.messages, sent_request.messages,
+            "{mode:?}: the error carries the very conversation the provider was sent, transient context and retrieved memory included"
+        );
+        assert_eq!(
+            request.tools, sent_request.tools,
+            "{mode:?}: with the tool surface the turn advertised"
+        );
+        assert_eq!(
+            request.system, sent_request.system,
+            "{mode:?}: and the system prompt that rode above it"
+        );
+        assert!(
+            request
+                .provider_tools
+                .iter()
+                .any(|tool| tool.kind == "web_search_20250305"),
+            "{mode:?}: the provider-native tools a continuation must repeat: {:?}",
+            request.provider_tools
+        );
+        assert_eq!(
+            request.model, "test-model",
+            "{mode:?}: the snapshot names the model the call was served as, though the request named none"
+        );
+        assert!(
+            agent.client.set_model("another-default"),
+            "{mode:?}: the fixture moves the client's default after the pause"
+        );
+        assert_eq!(
+            request.model, "test-model",
+            "{mode:?}: and a host repeating the snapshot still names the model the paused turn spoke to"
+        );
+        let logged = format!("{error:?}");
+        assert!(
+            !logged.contains("a partial answer") && !logged.contains("look it up"),
+            "{mode:?}: a logged error carries the shape and none of the conversation: {logged}"
+        );
+        assert!(
+            logged.contains("PausedResponse") && logged.contains("SentRequest"),
+            "{mode:?}: and still says what it is holding back: {logged}"
+        );
+        let serialized = serde_json::to_string(&error).expect("the paused error serializes");
+        assert!(
+            serialized.contains("a partial answer")
+                && serialized.contains("look it up, then answer"),
+            "{mode:?}: while serializing writes the payload whole, which is the deliberate way to hand it on"
+        );
+        let records = trajectory.records();
+        let paused = records
+            .iter()
+            .flat_map(|record| record.turns.iter())
+            .find(|turn| turn.turn == 1)
+            .expect("the paused turn reaches the trajectory");
+        assert_eq!(
+            (paused.input_tokens, paused.output_tokens),
+            (50, 25),
+            "{mode:?}: the failed turn's end reports what the pause was billed, not zeros"
+        );
+        let sent = match mode {
+            TurnMode::Streaming => agent.client.captured_stream_requests().len(),
+            TurnMode::NonStreaming => agent.client.captured_requests().len(),
+        };
+        assert_eq!(
+            sent, 2,
+            "{mode:?}: the run stopped at the paused turn and never sent the third response"
+        );
+    }
+}
+
+#[cfg(feature = "testing")]
+#[test]
+fn a_paused_turn_s_failed_end_reports_the_provider_s_stop_reason_and_usage() {
+    // The failed turn's end event is the one place a run reports the turn
+    // the provider cut, so it names the provider's own stop reason rather
+    // than an ordinary ending, and counts the tokens the pause was billed
+    // for. A pause with no usage report — a backend that omits the field —
+    // reports zeros, as every failure without one does.
+    use crate::testing::MockApiClient;
+
+    let request = || {
+        Box::new(crate::api::SentRequest::new(
+            crate::api::StreamRequest::new(vec![crate::message::Message::user("partial")]),
+            &crate::structured::RequestOptions::default(),
+            "test-model",
+        ))
+    };
+    let reported = crate::error::LoopError::PausedTurn {
+        message: "stop reason `pause_turn`".to_string(),
+        response: crate::error::PausedResponse::new(crate::message::Message::user("partial")),
+        usage: Some(crate::stream::Usage::new(50, 25)),
+        request: request(),
+    };
+    assert_eq!(
+        BareLoop::<MockApiClient>::failed_attempt_stop_reason(&reported),
+        crate::stream::StreamStopReason::PauseTurn,
+        "the provider ended this turn, and the host sees how"
+    );
+    let usage = BareLoop::<MockApiClient>::failed_attempt_usage(&reported);
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens),
+        (50, 25),
+        "and the tokens the paused turn spent are counted, not dropped with it"
+    );
+    let unreported = crate::error::LoopError::PausedTurn {
+        message: "stop reason `pause_turn`".to_string(),
+        response: crate::error::PausedResponse::new(crate::message::Message::user("partial")),
+        usage: None,
+        request: request(),
+    };
+    let usage = BareLoop::<MockApiClient>::failed_attempt_usage(&unreported);
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens),
+        (0, 0),
+        "a provider that reported no usage leaves the figures at zero"
+    );
+}
+
 #[cfg(feature = "testing")]
 async fn provider_tools_served_by_one_turn(
     mut agent: BareLoop<crate::testing::MockApiClient>,
@@ -21831,6 +22077,114 @@ async fn test_resume_rewires_the_default_profile() {
     assert!(
         over_memory.contributors.is_empty() && over_memory.managers.pipeline().is_none(),
         "no goal reminder and no middleware wired over a memory manager"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[test]
+fn a_downgraded_checkpoint_drops_the_usage_anchor_its_rewritten_conversation_armed() {
+    // The anchor floors a context estimate at the input figure of the request
+    // it was armed on. A downgrade that removes messages rewrote that request,
+    // so the anchor goes with them and a resumed run estimates from what is
+    // left — while a checkpoint with nothing to downgrade keeps the anchor it
+    // carries.
+    use crate::engine::core::{Checkpoint, LoopMachine};
+    let parked = |history: Vec<Message>| {
+        let mut machine = LoopMachine::from_history(history);
+        assert!(machine.park(), "the fixture parks a machine between steps");
+        machine
+    };
+    let checkpoint_over = |machine: LoopMachine| Checkpoint {
+        machine,
+        session_id: uuid::Uuid::new_v4(),
+        run: Run::new("look it up", &RunConfig::default()),
+        budget_tallies: None,
+        pending_ask: None,
+        steering_leftovers: Vec::new(),
+        anchor: Some(crate::engine::bare::UsageAnchor {
+            input_tokens: 960,
+            raw_payload: 800,
+            anchored_at_turn: 1,
+            model: "test-model".to_string(),
+        }),
+        calibration: crate::engine::bare::EstimateCalibration::identity(),
+        last_advertised_surface: None,
+    };
+    let with_event = checkpoint_over(parked(vec![
+        Message::user("look it up"),
+        Message::new(
+            crate::message::Role::Assistant,
+            vec![MessagePart::provider_event(
+                "anthropic",
+                "server_tool_use",
+                json!({ "type": "server_tool_use", "id": "srvtoolu_1" }),
+            )],
+        ),
+    ]));
+    let (downgraded, removed) = with_event.without_provider_events();
+    assert_eq!(removed, 1, "the event part went");
+    assert!(
+        downgraded.anchor.is_none(),
+        "so the anchor that measured that request goes with it: a resumed run estimates from the rewritten conversation, not from a floor the removed text set"
+    );
+    assert!(
+        with_event.anchor.is_some(),
+        "the checkpoint it was taken from keeps its own anchor"
+    );
+
+    let clean = checkpoint_over(parked(vec![Message::user("look it up")]));
+    let (kept, removed) = clean.without_provider_events();
+    assert_eq!(removed, 0, "nothing to downgrade");
+    assert!(
+        kept.anchor.is_some(),
+        "and an anchor whose conversation was not rewritten stays"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn a_run_entry_clears_an_expiry_an_abandoned_batch_left_behind() {
+    // A dispatch future abandoned before its batch returned leaves the expiry
+    // it had recorded in the loop's slot, since the batch never reached the
+    // end that drains it. The next run starts with the slot empty, so the
+    // stale failure cannot stop a batch whose own asks were all answered.
+    use crate::testing::{MockApiClient, MockResponse, MockToolCall};
+    let client = MockApiClient::new("test-model").with_responses(vec![
+        MockResponse {
+            text: "calling".to_string(),
+            tool_call: Some(MockToolCall {
+                id: "call-1".to_string(),
+                name: "echo".to_string(),
+                input: json!({ "message": "ping" }),
+            }),
+            stop_reason: "tool_use".to_string(),
+        },
+        MockResponse {
+            text: "done".to_string(),
+            tool_call: None,
+            stop_reason: "end_turn".to_string(),
+        },
+    ]);
+    let mut agent = BareLoop::new(Arc::new(client), ToolRegistry::new(), make_config());
+    agent.tool_registry().register(EchoTool);
+    *crate::error::recover_guard(agent.ask_expiry_failure.lock()) =
+        Some(LoopError::UserInputRequired {
+            message: "the ask for tool 'deploy' expired unanswered; the run stops rather \
+                      than guessing the answer"
+                .to_string(),
+        });
+    let run = agent
+        .run("say hello, then answer", &RunConfig::default())
+        .await
+        .expect("the expiry an abandoned batch left behind does not stop this run");
+    assert_eq!(
+        run.output.as_deref(),
+        Some("done"),
+        "the run's own batch settled and the model carried on"
+    );
+    assert!(
+        agent.take_ask_expiry_failure().is_none(),
+        "and the slot holds nothing afterwards"
     );
 }
 

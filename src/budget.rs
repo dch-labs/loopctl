@@ -1426,6 +1426,46 @@ mod tests {
         assert!(!legacy.unpriced_usd, "an absent latch reads as not latched");
     }
 
+    #[test]
+    fn a_hard_line_crossed_before_save_is_still_crossed_after_restore() {
+        let gate = BudgetGate::new(BudgetLimits {
+            tokens: Some(100),
+            ..BudgetLimits::default()
+        });
+        gate.observe_usage(60, 60);
+        let (_, crossed) = gate.pre_request(Duration::ZERO);
+        assert!(
+            crossed.is_some(),
+            "120 tokens spend crossed the 100-token line before the save"
+        );
+        let saved = gate.tallies();
+        let restored = BudgetGate::new(BudgetLimits {
+            tokens: Some(100),
+            ..BudgetLimits::default()
+        });
+        restored.restore_tallies(saved);
+        assert_eq!(
+            restored.tallies(),
+            gate.tallies(),
+            "the restored gate reads the same spend the saved one did"
+        );
+        let (_, crossed) = restored.pre_request(Duration::ZERO);
+        assert_eq!(
+            crossed.map(|crossing| crossing.dimension),
+            Some(BudgetDimension::Tokens),
+            "and the line a fresh gate would have allowed is still crossed after the restore"
+        );
+        let fresh = BudgetGate::new(BudgetLimits {
+            tokens: Some(100),
+            ..BudgetLimits::default()
+        });
+        let (_, crossed) = fresh.pre_request(Duration::ZERO);
+        assert!(
+            crossed.is_none(),
+            "the control: a gate that never spent refuses nothing"
+        );
+    }
+
     #[cfg(feature = "manifest")]
     mod manifest_mapping {
         use super::*;

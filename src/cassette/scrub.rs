@@ -113,7 +113,7 @@ fn is_forbidden_header(name: &str) -> bool {
 /// is one of the reasons a cassette's query values are reviewed before it is
 /// shared. A match's value becomes [`CASSETTE_KEY`] on the way into a
 /// cassette, while the recorded pair keeps the name as it was spelled.
-fn is_sensitive_query(name: &str) -> bool {
+pub(crate) fn is_sensitive_query(name: &str) -> bool {
     let spelled = without_ignored_bytes(name);
     spells_sensitive_name(&spelled)
         || percent_decoded(&spelled).is_some_and(|decoded| spells_sensitive_name(&decoded))
@@ -648,17 +648,160 @@ pub fn scrub(interactions: &mut [Interaction]) {
     apply_id_renames(interactions, &renames);
 }
 
+/// Where the credential after an authentication scheme starts, if one does.
+///
+/// A scheme names a credential only when whitespace separates them: real
+/// whitespace, or the two bytes a JSON or YAML string writes for it —
+/// `\n`, `\t`, `\r` — since response text lives inside a quoted string
+/// where a literal newline cannot appear and the escape is how the
+/// separator reaches the file. The whole run of separators is consumed,
+/// literal and escaped alike, up to the first byte that is neither: a
+/// header padded past one space is followed by its credential, not by the
+/// padding. Answers the offset of the first byte after that run, or
+/// `None` when the scheme is followed by anything else — the end of the
+/// text, a quote, another word.
+fn scheme_whitespace_then(lowercase: &str, at: usize) -> Option<usize> {
+    let bytes = lowercase.as_bytes();
+    let mut cursor = at;
+    loop {
+        if bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+            cursor = cursor.saturating_add(1);
+        } else if matches!(bytes.get(cursor), Some(b'\\'))
+            && matches!(
+                bytes.get(cursor.saturating_add(1)),
+                Some(b'n' | b't' | b'r')
+            )
+        {
+            cursor = cursor.saturating_add(2);
+        } else {
+            break;
+        }
+    }
+    (cursor > at).then_some(cursor)
+}
+
+/// Whether the run of base64 after `at` decodes to a `Basic` credential.
+///
+/// The scheme word alone is prose ("a basic example") in a way `Bearer`
+/// never is, so the word is not enough. A `Basic` header carries the
+/// standard base64 of a user name and a password with a colon between
+/// them, so the run is a credential only when it decodes to that shape: a
+/// whole number of four-character groups, padding at the end alone, and a
+/// decoded `:`. A user name may be empty — `OnNlY3JldA==` is `:secret`,
+/// the password-only form a host sends when it has only a token — so the
+/// colon counts at any offset. `dTpw` — `u:p` — is a credential at four
+/// characters, while `example` and `authentication` are words a
+/// sentence's `basic` sits beside: one is no whole group and neither
+/// decodes to a colon. A run that is no base64 at all is the word in a
+/// sentence, and not a finding.
+/// The run is measured on the folded text and read from `text`, as it
+/// came: the scheme is matched without case, but a base64 payload is not —
+/// `dTpw` and `dtpw` decode to different bytes.
+fn basic_credential_at(lowercase: &str, text: &str, at: usize) -> bool {
+    let bytes = lowercase.as_bytes();
+    let mut end = at;
+    while bytes
+        .get(end)
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+    {
+        end = end.saturating_add(1);
+    }
+    let Some(run) = text.get(at..end) else {
+        return false;
+    };
+    let Some(decoded) = base64_decoded(run) else {
+        return false;
+    };
+    decoded.contains(&b':')
+}
+
+/// `run` as the bytes standard base64 decodes it to, `None` when it is no
+/// standard base64.
+///
+/// The scanner's own reader, spelled here the way the document
+/// attachments' encoder is: the `base64` crate is optional, and a cassette
+/// is scanned in a build that does not have it. Four-character groups over
+/// the standard alphabet with `=` padding at the end of the run, up to two
+/// of them; anything else — a character outside the alphabet, a length
+/// that is no whole number of groups, data after the padding — answers
+/// `None`. The bits a padded group leaves unused are not read: the scan
+/// reads text a provider sent, and a credential is still a credential
+/// however its encoder spelled the last group.
+fn base64_decoded(run: &str) -> Option<Vec<u8>> {
+    let bytes = run.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut decoded = Vec::with_capacity(bytes.len().saturating_div(4).saturating_mul(3));
+    for group in bytes.chunks(4) {
+        let [first, second, third, fourth] = group else {
+            return None;
+        };
+        let padding = match (*third, *fourth) {
+            (b'=', b'=') => 2,
+            (_, b'=') => 1,
+            _ => 0,
+        };
+        let first = u32::from(base64_sextet(*first)?);
+        let second = u32::from(base64_sextet(*second)?);
+        let third = match padding {
+            2 => 0,
+            _ => u32::from(base64_sextet(*third)?),
+        };
+        let fourth = match padding {
+            0 => u32::from(base64_sextet(*fourth)?),
+            _ => 0,
+        };
+        let triple = (first << 18) | (second << 12) | (third << 6) | fourth;
+        let carried = 3usize.saturating_sub(padding);
+        for octet in [triple >> 16, triple >> 8, triple]
+            .into_iter()
+            .take(carried)
+        {
+            decoded.push(u8::try_from(octet & 0xff).ok()?);
+        }
+    }
+    Some(decoded)
+}
+
+/// The six bits one character of the standard base64 alphabet stands for.
+///
+/// `None` for a byte outside the alphabet, which a run carrying one is no
+/// standard base64 at all.
+fn base64_sextet(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte.saturating_sub(b'A')),
+        b'a'..=b'z' => Some(byte.saturating_sub(b'a').saturating_add(26)),
+        b'0'..=b'9' => Some(byte.saturating_sub(b'0').saturating_add(52)),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
 /// Scan cassette text for anything that must never be committed.
 ///
 /// Returns one violation message per finding — forbidden header names,
-/// bearer tokens, and the well-known shapes of OpenAI, Google, and AWS
-/// keys. A key shape that begins mid-token — inside one of the multi-KiB
+/// bearer and basic credentials, and the well-known shapes of OpenAI,
+/// Google, AWS, `GitHub`, and Slack bot tokens. A key shape that begins
+/// mid-token — inside one of the multi-KiB
 /// base64 signature blobs thinking models attach — is not a finding: that is
 /// payload coincidence, not a credential. A key shape at the start of its
 /// token is a finding at any length, because a real credential always
 /// arrives delimited (a JSON value, a header, a query parameter), never as
-/// the tail of a longer word. The committed-corpus meta-test fails on any
-/// non-empty result.
+/// the tail of a longer word. That boundary is the key shapes' alone: a
+/// `bearer` or `basic` word is a finding wherever it stands, since a
+/// credential after `x_bearer` is as real as one after a space, and the
+/// bare word is what the harness's scanner matched. A scheme counts with
+/// real whitespace after it or with the `\n`/`\t`/`\r` a quoted JSON or YAML
+/// string writes in its place — a header value may legally carry a tab,
+/// and a JSON body carries every newline escaped, so a needle that
+/// assumed a literal space missed both. The whole run of separators is
+/// consumed, so padding past one space hides nothing. `basic` additionally
+/// requires the credential the scheme carries — the base64 of a
+/// `user:password` — since the word is ordinary English ("a basic
+/// example") where `bearer` is not. The
+/// committed-corpus meta-test fails on any non-empty result.
 /// A finding names the shape, the token's prefix, and the token's length —
 /// never the token itself. The message ends up in a write's error and in a
 /// host's log, which must not carry the very thing the cassette was refused
@@ -677,13 +820,33 @@ pub fn scan_for_secrets(text: &str) -> Vec<String> {
             violations.push(format!("forbidden header {forbidden:?} present"));
         }
     }
-    if lowercase.contains("bearer ") {
-        violations.push("bearer token present".to_string());
+    for (scheme, what) in [("bearer", "bearer token"), ("basic", "basic credential")] {
+        let mut from = 0;
+        while let Some(found) = lowercase.get(from..).and_then(|rest| rest.find(scheme)) {
+            let after = from.saturating_add(found).saturating_add(scheme.len());
+            let Some(token_start) = scheme_whitespace_then(&lowercase, after) else {
+                from = after;
+                continue;
+            };
+            let credential = if scheme == "basic" {
+                basic_credential_at(&lowercase, text, token_start)
+            } else {
+                true
+            };
+            if credential {
+                violations.push(format!("{what} present"));
+                break;
+            }
+            from = after;
+        }
     }
-    for (needle, what) in [
-        ("sk-", "OpenAI-style key"),
-        ("AIza", "Google-style key"),
-        ("AKIA", "AWS-style key"),
+    for (needle, what, minimum) in [
+        ("sk-", "OpenAI-style key", 16),
+        ("AIza", "Google-style key", 16),
+        ("AKIA", "AWS-style key", 16),
+        ("ghp_", "GitHub token", 20),
+        ("github_pat_", "GitHub fine-grained token", 20),
+        ("xoxb-", "Slack bot token", 20),
     ] {
         let mut from = 0;
         while let Some(found) = text.get(from..).and_then(|rest| rest.find(needle)) {
@@ -702,7 +865,7 @@ pub fn scan_for_secrets(text: &str) -> Vec<String> {
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
                     .collect()
             });
-            if run.len() >= 16 {
+            if run.len() >= minimum {
                 violations.push(format!(
                     "{what} present ({needle} and {} more characters, withheld)",
                     run.len()

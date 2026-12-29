@@ -8,7 +8,7 @@
 //! cap on a stream with no `Content-Length`). The classification is the
 //! one the clients have always produced; the seam must not move it.
 
-#![cfg(any(feature = "openai", feature = "bedrock"))]
+#![cfg(any(feature = "openai", feature = "bedrock", feature = "anthropic"))]
 #![allow(
     dead_code,
     clippy::pedantic,
@@ -31,17 +31,25 @@ use loopctl::api::{ApiClient, StreamRequest};
 use loopctl::message::Message;
 #[cfg(feature = "openai")]
 use loopctl::message::MessagePart;
-use loopctl::transport::{Header, HttpTransport, Method, TransportRequest};
+#[cfg(any(feature = "openai", feature = "bedrock"))]
+use loopctl::transport::Method;
+use loopctl::transport::{Header, HttpTransport, TransportRequest};
 use scripted_transport::{Scripted, ScriptedTransport};
 #[cfg(feature = "openai")]
 use std::sync::atomic::Ordering;
 #[cfg(feature = "openai")]
 use std::time::Duration;
 
+#[cfg(feature = "anthropic")]
+use futures::StreamExt as _;
+#[cfg(feature = "anthropic")]
+use loopctl::provider::AnthropicClient;
 #[cfg(feature = "bedrock")]
 use loopctl::provider::BedrockClient;
 #[cfg(feature = "openai")]
 use loopctl::provider::OpenAiClient;
+#[cfg(feature = "anthropic")]
+use loopctl::stream::StreamAccumulator;
 
 /// A one-turn user request saying `text`.
 fn saying(text: &str) -> StreamRequest {
@@ -296,5 +304,114 @@ async fn test_bedrock_signed_post_goes_through_the_transport() {
         request.body,
         serde_json::to_vec(&body).expect("serializes again"),
         "what was signed is what leaves: one compact serialization"
+    );
+}
+
+/// An Anthropic Messages stream whose one turn runs the web search server
+/// tool: a `server_tool_use` block, the `web_search_tool_result` it is
+/// answered with, and the text that follows, each opened and closed in
+/// turn, then the terminal `message_delta` and `message_stop`.
+#[cfg(feature = "anthropic")]
+const SERVER_TOOL_STREAM: &str = concat!(
+    r#"event: message_start
+data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"stop_reason":null,"usage":{"input_tokens":12,"output_tokens":1}}}
+
+"#,
+    r#"event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"rust "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"programming language\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[{"type":"web_search_result","url":"https://www.rust-lang.org","title":"Rust Programming Language","encrypted_content":"EkpXQ29udGVudDOj"}]}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"Rust is a systems programming language."}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":2}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":12,"output_tokens":9}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#
+);
+
+// A server-tool exchange through the seam becomes two provider events and
+// the text, in order, and nothing for the loop to dispatch: the blocks are
+// the provider's own work, carried whole into the history so the next
+// request can replay them.
+#[cfg(feature = "anthropic")]
+#[tokio::test]
+async fn test_server_tool_blocks_become_provider_events_without_dispatch() {
+    let transport = ScriptedTransport::shared(vec![Scripted::status(
+        200,
+        vec![Header::new("content-type", "text/event-stream")],
+        SERVER_TOOL_STREAM,
+    )]);
+    let client = AnthropicClient::builder()
+        .with_api_key("sk-ant-test")
+        .with_base_url("https://example.test")
+        .with_model("claude-sonnet-4-5")
+        .with_transport(carrier(&transport))
+        .build()
+        .expect("a client over a scripted transport needs only static fields");
+
+    let mut stream = client.stream_messages(&saying("what is rust?"));
+    let mut accumulated = StreamAccumulator::new();
+    while let Some(event) = stream.next().await {
+        accumulated
+            .process(&event.expect("the replayed exchange completes"))
+            .expect("every part assembles");
+    }
+    let message = accumulated.build();
+    let kinds: Vec<Option<&str>> = message
+        .parts
+        .iter()
+        .map(|part| part.as_provider_event().map(|(_, kind, _)| kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            Some("server_tool_use"),
+            Some("web_search_tool_result"),
+            None
+        ],
+        "two events, then the text: {:?}",
+        message.parts
+    );
+    let (_, _, block) = message.parts[0]
+        .as_provider_event()
+        .expect("the first part is the server tool's use");
+    assert_eq!(block["id"], "srvtoolu_1", "the block rides verbatim");
+    assert_eq!(
+        block["input"]["query"], "rust programming language",
+        "and its input, streamed as fragments after the start, is assembled into the block"
+    );
+    assert!(
+        message.tool_call_parts().is_empty(),
+        "a server tool's blocks are nothing for the loop to dispatch"
+    );
+    assert!(
+        message
+            .text_content()
+            .contains("systems programming language"),
+        "the answer is the turn's text"
     );
 }

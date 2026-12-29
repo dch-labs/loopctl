@@ -24,6 +24,7 @@ use crate::error::recover_guard;
 use crate::transport::{Header, Method, TransportRequest, TransportResponse};
 
 use super::format::{CassetteFile, Interaction, WhenSpec};
+use super::scrub::{CASSETTE_KEY, is_sensitive_query};
 use super::scrub::{
     legacy_key_of, legacy_query_pairs, legacy_route, origin_of, path_of, query_pairs,
 };
@@ -59,10 +60,31 @@ pub enum Miss {
     /// No recorded interaction shares the request's method and path.
     ///
     /// Or none carries every query pair the request spells with its recorded
-    /// value.
+    /// value — unless the pair that differs is one the scrub replaced, which
+    /// is [`QueryMismatch`](Self::QueryMismatch) instead, since the fix is
+    /// different: a host whose credential the scrub replaced has to send the
+    /// dummy the cassette holds, not change its route.
     /// The cassette never saw this request, or saw it with different query
     /// bytes.
     NoRoute,
+    /// The route matched, but a query pair the request spells differs from
+    /// the recording — a pair the scrub replaces by name.
+    ///
+    /// The recorded value is the replay dummy
+    /// ([`CASSETTE_KEY`]), since the
+    /// recording never held the real credential; a host replaying with its
+    /// real key in that pair misses here, and the message names the pair
+    /// without spelling either value, as every miss does. A pair of any
+    /// other name that differs stays [`NoRoute`](Self::NoRoute): the
+    /// cassette saw a different request.
+    QueryMismatch {
+        /// The pair's name, as the request spells it.
+        ///
+        /// The scrub's own name for it is matched case-insensitively and
+        /// after one round of percent-decoding, but the host reads the
+        /// spelling it sent, so it knows exactly which pair to change.
+        name: String,
+    },
     /// The route matched but the request lacks this contract header.
     ///
     /// The first absent one in the provider's order, by name.
@@ -128,6 +150,11 @@ impl fmt::Display for Miss {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoRoute => write!(f, "no recorded interaction matches the request's route"),
+            Self::QueryMismatch { name } => write!(
+                f,
+                "the request's {name:?} query pair differs from the recording, which holds the scrub \
+                 dummy; replay clients send the dummy in that pair, not the real credential"
+            ),
             Self::HeaderMissing(name) => {
                 write!(f, "the request lacks the contract header {name:?}")
             }
@@ -190,6 +217,14 @@ pub enum ReplayPolicy {
     /// before that takes none, and one issued while a sibling held the
     /// last answer finds that answer again once the sibling is dropped
     /// unpolled.
+    ///
+    /// Taken is final: a send that was polled and then cancelled before
+    /// its body was read has still spent its match, and the next identical
+    /// request walks on to the following one — or misses with
+    /// [`Miss::SequenceExhausted`] when there is none. A client with a
+    /// retry layer over a `Sequential` replay therefore consumes one
+    /// recorded answer per attempt, read or not, which is the count the
+    /// recording made; un-reading an answer cannot put it back.
     Sequential,
 }
 
@@ -556,8 +591,25 @@ impl ReplayIndex {
     /// portable recording whose path equals the legacy reading is another
     /// route, not a fallback for this request. Only the query filter
     /// narrows the list; headers and body are judged per candidate in
-    /// [`find`](Self::find).
-    fn candidates(&self, request: &Lookup<'_>, origin_required: bool) -> Vec<usize> {
+    /// [`find`](Self::find). Returns the positions and, beside them, the
+    /// name of the first sensitive-named query pair a dropped candidate
+    /// holds as the dummy while the request spells something else, for
+    /// [`find_under`](Self::find_under) to name when nothing is left.
+    /// The candidates for `request`, with the first scrubbed pair a dropped
+    /// candidate spelled differently.
+    ///
+    /// Every candidate the query filter removes for a sensitive-named pair
+    /// whose recorded value is the dummy is a host sending its real
+    /// credential where the cassette holds [`CASSETTE_KEY`]; the first such
+    /// pair is handed back so [`find_under`](Self::find_under) can name it
+    /// rather than the route, and the convention reaches the host that
+    /// never saw the fixture header.
+    fn candidates(
+        &self,
+        request: &Lookup<'_>,
+        origin_required: bool,
+    ) -> (Vec<usize>, Option<String>) {
+        let mut scrubbed_mismatch: Option<String> = None;
         let Lookup {
             method,
             path,
@@ -634,6 +686,14 @@ impl ReplayIndex {
             };
             if !recorded_query_covered(&interaction.when, if legacy { legacy_query } else { query })
             {
+                if scrubbed_mismatch.is_none()
+                    && let Some(name) = first_scrubbed_mismatch(
+                        &interaction.when,
+                        if legacy { legacy_query } else { query },
+                    )
+                {
+                    scrubbed_mismatch = Some(name);
+                }
                 continue;
             }
             let precedence = if !legacy {
@@ -646,7 +706,10 @@ impl ReplayIndex {
             ranked.push((precedence, position));
         }
         ranked.sort_unstable();
-        ranked.into_iter().map(|(_, position)| position).collect()
+        (
+            ranked.into_iter().map(|(_, position)| position).collect(),
+            scrubbed_mismatch,
+        )
     }
 
     /// Whether `path` holds recordings of more than one origin.
@@ -679,7 +742,10 @@ impl ReplayIndex {
     ///
     /// # Errors
     ///
-    /// [`Miss::NoRoute`] when nothing shares the route; [`Miss::BinaryBody`]
+    /// [`Miss::NoRoute`] when nothing shares the route;
+    /// [`Miss::QueryMismatch`] when a route shared everything but a
+    /// sensitive-named query pair the recording holds as the scrub dummy —
+    /// the host sent its real credential; [`Miss::BinaryBody`]
     /// when every candidate on the route carries a base64 body;
     /// [`Miss::HeaderMissing`] when a contract header is absent;
     /// [`Miss::HeaderMismatch`] when a recorded allowlist header differs;
@@ -711,7 +777,7 @@ impl ReplayIndex {
         let query = query_pairs(&request.url);
         let legacy = legacy_query_pairs(&request.url);
         let legacy_path = legacy_route(&request.url);
-        let candidates = self.candidates(
+        let (candidates, scrubbed_mismatch) = self.candidates(
             &Lookup {
                 method,
                 path: &path,
@@ -725,7 +791,10 @@ impl ReplayIndex {
             origin_required,
         );
         if candidates.is_empty() {
-            return Err(Miss::NoRoute);
+            return match scrubbed_mismatch {
+                Some(name) => Err(Miss::QueryMismatch { name }),
+                None => Err(Miss::NoRoute),
+            };
         }
         for name in contract_headers(&self.provider) {
             if request.header(name).is_none() {
@@ -818,6 +887,26 @@ fn recorded_query_covered(when: &WhenSpec, query: &[(String, String)]) -> bool {
         query
             .iter()
             .any(|(name, value)| *name == pair.name && *value == pair.value)
+    })
+}
+
+/// The first sensitive-named query pair on which `when` and `query` differ
+/// while the recording holds the replay dummy, by the request's spelling.
+///
+/// The signature of a host sending its real credential where the cassette
+/// holds [`CASSETTE_KEY`]: the pair's name is one the scrub replaces, the
+/// recorded value is the dummy, and the request spells something else. A
+/// recording that holds a value other than the dummy, or a pair of a name
+/// the scrub never touches, answers `None` — that is a different request,
+/// not a credential in the wrong spelling.
+fn first_scrubbed_mismatch(when: &WhenSpec, query: &[(String, String)]) -> Option<String> {
+    when.query_param.iter().flatten().find_map(|pair| {
+        let sensitive = is_sensitive_query(&pair.name);
+        let dummy = pair.value == CASSETTE_KEY;
+        let differs = !query
+            .iter()
+            .any(|(name, value)| *name == pair.name && *value == pair.value);
+        (sensitive && dummy && differs).then(|| pair.name.clone())
     })
 }
 

@@ -11,6 +11,18 @@
 //! — pendings stream out to a host-side [`Approver`], resolutions come
 //! back by ask id, and each ask accepts exactly one answer.
 //!
+//! A wait the resolver outlasts is settled by the host's own policy,
+//! configured on the managers:
+//! [`with_ask_timeout`](crate::managers::LoopManagers::with_ask_timeout)
+//! bounds the park, and `LoopManagers::with_ask_timeout_policy` says what
+//! the expiry means — a refusal the model sees as an error
+//! ([`Deny`](crate::engine::core::AskTimeoutPolicy::Deny), the default), a
+//! refusal it sees as skipped
+//! ([`Skip`](crate::engine::core::AskTimeoutPolicy::Skip)), or the end of
+//! the run ([`Fail`](crate::engine::core::AskTimeoutPolicy::Fail)). The
+//! policy reads only at an expiry; an answer that arrives in time decides
+//! the call itself.
+//!
 //! # Example
 //!
 //! ```rust,ignore

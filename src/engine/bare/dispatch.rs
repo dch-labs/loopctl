@@ -1365,6 +1365,8 @@ impl<C: ApiClient> BareLoop<C> {
                 )))
             }
             Parked::Expired => {
+                use crate::engine::core::AskTimeoutPolicy;
+                let policy = self.managers.ask_timeout_policy();
                 let record = GateDecision::new(
                     &tc.tool,
                     GateVerdict::AskExpired,
@@ -1374,10 +1376,44 @@ impl<C: ApiClient> BareLoop<C> {
                 .for_args(&tc.input)
                 .with_reason("ask expired unanswered");
                 self.notify_gate_decision(turn, &tc.id, record);
-                Ok(HookAskResolution::Denied(Self::ask_denied_result(
-                    tc,
-                    &format!("Permission ask expired unanswered for tool '{}'", tc.tool),
-                )))
+                match policy {
+                    AskTimeoutPolicy::Deny => {
+                        Ok(HookAskResolution::Denied(Self::ask_denied_result(
+                            tc,
+                            &format!("Permission ask expired unanswered for tool '{}'", tc.tool),
+                        )))
+                    }
+                    AskTimeoutPolicy::Skip => {
+                        let mut skipped = Self::ask_denied_result(
+                            tc,
+                            &format!(
+                                "Permission ask expired unanswered for tool '{}'; skipped",
+                                tc.tool
+                            ),
+                        );
+                        skipped.is_error = false;
+                        Ok(HookAskResolution::Denied(skipped))
+                    }
+                    AskTimeoutPolicy::Fail => {
+                        let failure = LoopError::UserInputRequired {
+                            message: format!(
+                                "the ask for tool '{}' expired unanswered; the run stops rather \
+                                 than guessing the answer",
+                                tc.tool
+                            ),
+                        };
+                        let denied = Self::ask_denied_result(
+                            tc,
+                            &format!(
+                                "Permission ask expired unanswered for tool '{}'; the run stops here",
+                                tc.tool
+                            ),
+                        );
+                        *crate::error::recover_guard(self.ask_expiry_failure.lock()) =
+                            Some(failure);
+                        Ok(HookAskResolution::Denied(denied))
+                    }
+                }
             }
             Parked::Cancelled => {
                 let record = GateDecision::new(
@@ -2131,6 +2167,47 @@ mod tests {
         fn is_concurrency_safe(&self) -> bool {
             true
         }
+    }
+
+    #[tokio::test]
+    async fn an_error_that_ends_a_batch_drains_the_expiry_failure_it_recorded() {
+        // The expiry a `Fail` ask records is the batch's own and lives only
+        // until that batch ends. A batch whose sibling errored or whose run
+        // was cancelled ends on its error arm instead of its settled
+        // results, and the expiry has to go with it: left behind, the next
+        // batch on the same loop consumes it and stops after its own tools
+        // ran, on an ask nobody answered in it.
+        let registry = ToolRegistry::new();
+        registry.register(safe_tool("echo"));
+        let mut bare = make_loop(registry);
+        let calls = vec![make_call("1", "echo", Value::Null)];
+        *crate::error::recover_guard(bare.ask_expiry_failure.lock()) =
+            Some(LoopError::UserInputRequired {
+                message: "the ask for tool 'deploy' expired unanswered; the run stops rather \
+                          than guessing the answer"
+                    .to_string(),
+            });
+        bare.cancel();
+        let accounting = crate::engine::bare::TurnAccounting {
+            start: bare.managers.clock().monotonic(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            stop_reason: crate::stream::StreamStopReason::EndTurn,
+        };
+        let outcome = bare
+            .dispatch_and_record(&calls, &in_phase_order(&calls), 0, &accounting)
+            .await;
+        assert!(
+            matches!(outcome, Err(LoopError::Cancelled)),
+            "the cancelled batch ends on its own error: {outcome:?}"
+        );
+        assert!(
+            bare.take_ask_expiry_failure().is_none(),
+            "and the expiry it had recorded went with it, so no later batch is stopped by it"
+        );
     }
 
     #[tokio::test]

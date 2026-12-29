@@ -41,6 +41,7 @@ use crate::stream::{
 use crate::structured::ToolConstraint;
 use crate::structured::tighten_json_schema;
 use crate::tool::ToolSchema;
+use crate::tool::provider::ProviderToolDefinition;
 use crate::transport::{Header, HttpTransport, TransportRequest, TransportResponse};
 
 /// Default OpenAI chat-completions endpoint used when a builder sets none.
@@ -406,7 +407,10 @@ impl OpenAiClient {
     /// string becomes a [`MessagePart::Text`] part (skipped when
     /// `null`), and each entry
     /// in `tool_calls` becomes a [`MessagePart::ToolCall`] with its
-    /// `function.arguments` JSON-string parsed into a [`Value`].
+    /// `function.arguments` JSON-string parsed into a [`Value`], and each
+    /// entry in `annotations` — the citations a web-search turn attaches to
+    /// the message — a [`MessagePart::ProviderEvent`] after the content,
+    /// by the annotation's own `type`.
     /// Maps `choices[0].finish_reason` to a [`StreamStopReason`] using the
     /// same mapping the streaming emitter applies (`"tool_calls"` →
     /// `ToolCall`, `"length"` → `MaxTokens`, anything else via
@@ -475,6 +479,15 @@ impl OpenAiClient {
                     };
                     parts.push(MessagePart::tool_call(id, name, input));
                 }
+            }
+            for annotation in msg
+                .get("annotations")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|annotation| annotation.is_object())
+            {
+                parts.push(provider_event_annotation(annotation));
             }
         }
         let reason = choice
@@ -989,6 +1002,10 @@ impl ApiClient for OpenAiClient {
         self.base_url.clone()
     }
 
+    fn supports_provider_tools(&self) -> bool {
+        true
+    }
+
     fn supports_model_override(&self) -> bool {
         true
     }
@@ -1250,15 +1267,16 @@ impl ApiClient for OpenAiClient {
         request: &crate::api::StreamRequest,
         options: crate::structured::RequestOptions,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamEvent, ApiError>> + Send + 'static>> {
-        if let Err(error) = super::ensure_carried(
+        let web_search_options = match super::ensure_carried(
             &request.messages,
             "openai",
             super::CarriedMedia::ImagesAndDocuments,
         )
-        .and_then(|()| super::refuse_provider_tools(&options))
+        .and_then(|()| encode_provider_tools(&options.provider_tools))
         {
-            return Box::pin(futures::stream::once(async move { Err(error) }));
-        }
+            Ok(options) => options,
+            Err(error) => return Box::pin(futures::stream::once(async move { Err(error) })),
+        };
         let system = request.system.clone();
         let tools = request.tools.clone();
         let model = options
@@ -1277,7 +1295,8 @@ impl ApiClient for OpenAiClient {
                 self.replay_reasoning,
             )
             .with_stream_usage(self.stream_usage)
-            .with_reasoning_effort(options.effort.or(self.thinking_effort)),
+            .with_reasoning_effort(options.effort.or(self.thinking_effort))
+            .with_web_search_options(web_search_options),
         );
         let url = self.completions_url();
         let api_key = self.api_key.clone();
@@ -1345,15 +1364,16 @@ impl ApiClient for OpenAiClient {
         options: crate::structured::RequestOptions,
     ) -> Pin<Box<dyn Future<Output = Result<crate::api::NonStreamingResponse, ApiError>> + Send + '_>>
     {
-        if let Err(error) = super::ensure_carried(
+        let web_search_options = match super::ensure_carried(
             &request.messages,
             "openai",
             super::CarriedMedia::ImagesAndDocuments,
         )
-        .and_then(|()| super::refuse_provider_tools(&options))
+        .and_then(|()| encode_provider_tools(&options.provider_tools))
         {
-            return Box::pin(async move { Err(error) });
-        }
+            Ok(options) => options,
+            Err(error) => return Box::pin(async move { Err(error) }),
+        };
         let system = request.system.clone();
         let tools = request.tools.clone();
         let model = options
@@ -1371,7 +1391,8 @@ impl ApiClient for OpenAiClient {
                 &options.tool_constraint,
                 self.replay_reasoning,
             )
-            .with_reasoning_effort(options.effort.or(self.thinking_effort)),
+            .with_reasoning_effort(options.effort.or(self.thinking_effort))
+            .with_web_search_options(web_search_options),
         );
         let url = self.completions_url();
 
@@ -1986,6 +2007,16 @@ struct RequestBody {
     /// via [`with_stream_usage`](Self::with_stream_usage). Ignored on
     /// non-streaming requests.
     stream_usage: bool,
+
+    /// The `web_search_options` object for a provider-native web search.
+    ///
+    /// `None` — the default — omits the field. `Some` carries the one
+    /// provider tool this wire spells, a `web_search` definition, as the
+    /// object the Chat Completions API reads: the definition's `config`
+    /// when it is an object, an empty object otherwise. Set from the
+    /// request's options via
+    /// [`with_web_search_options`](Self::with_web_search_options).
+    web_search_options: Option<Value>,
 }
 
 impl RequestBody {
@@ -2069,6 +2100,7 @@ impl RequestBody {
             max_tokens: None,
             presence_penalty: None,
             frequency_penalty: None,
+            web_search_options: None,
         }
     }
 
@@ -2129,6 +2161,19 @@ impl RequestBody {
         self
     }
 
+    /// Attach the `web_search_options` object a provider tool spelled.
+    ///
+    /// `None` omits the field; `Some` emits the object as the Chat
+    /// Completions API reads it — the shape
+    /// [`encode_provider_tools`] gives for a `web_search` definition — on
+    /// both the streaming and non-streaming bodies. Set by the
+    /// `*_with_options` entry points from the request's
+    /// [`provider_tools`](crate::structured::RequestOptions::provider_tools).
+    fn with_web_search_options(mut self, options: Option<Value>) -> Self {
+        self.web_search_options = options;
+        self
+    }
+
     /// Serialize to a [`serde_json::Value`] for the HTTP request body.
     ///
     /// Emits `model`, `messages`, `stream` (toggled by the parameter),
@@ -2138,7 +2183,8 @@ impl RequestBody {
     /// `response_format` key; otherwise omits it entirely (not `null`). When a
     /// grammar was captured, appends `guided_json`. When a thinking-effort
     /// level was resolved in, appends `reasoning_effort`; otherwise omits
-    /// it entirely.
+    /// it entirely. When [`web_search_options`](Self::web_search_options)
+    /// is set, appends it; otherwise omits it.
     fn to_json(&self, stream: bool) -> Value {
         let mut body = serde_json::json!({
             "model": self.model,
@@ -2181,6 +2227,9 @@ impl RequestBody {
                     "frequency_penalty".to_string(),
                     Value::from(f64::from(frequency)),
                 );
+            }
+            if let Some(options) = &self.web_search_options {
+                obj.insert("web_search_options".to_string(), options.clone());
             }
         }
         body
@@ -2269,6 +2318,7 @@ fn convert_message(m: &Message, replay_reasoning: bool) -> Vec<Value> {
                 super::record_reasoning_block("skipped");
                 super::record_reasoning_skip();
             }
+            MessagePart::ProviderEvent { .. } => {}
             MessagePart::Image { .. } | MessagePart::Document { .. } => has_media = true,
         }
     }
@@ -2373,6 +2423,63 @@ fn build_assistant_message(role: &str, tool_calls: &[Value], text_parts: &[&str]
         "content": content,
         "tool_calls": tool_calls,
     })
+}
+
+/// One annotation on an OpenAI message or delta as a provider event.
+///
+/// The annotation rides verbatim — a `url_citation` carries its `url`,
+/// `title`, `start_index` and `end_index` — under its own `type` as the
+/// kind, whatever that type is: the wire names its citations, and the
+/// crate translates none of them.
+fn provider_event_annotation(annotation: &Value) -> MessagePart {
+    let kind = annotation
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("annotation");
+    MessagePart::provider_event("openai", kind, annotation.clone())
+}
+
+/// Spell provider-native tools as the Chat Completions `web_search_options`.
+///
+/// This wire spells one provider tool: a `web_search` definition becomes
+/// `web_search_options`, the definition's object `config` when it gave one
+/// — `search_context_size`, `user_location` — and an empty object when the
+/// config is null. A `name` has no carrier here and is dropped. Any other
+/// kind is refused by name, as is a second `web_search` definition — the
+/// field names one search — and a config that is not an object. No
+/// definitions answer `None`, which omits the field.
+///
+/// # Errors
+///
+/// [`ApiError::config_validation`] naming the kind, for any kind but
+/// `web_search`, for a second `web_search`, or for a non-object config.
+fn encode_provider_tools(tools: &[ProviderToolDefinition]) -> Result<Option<Value>, ApiError> {
+    let mut spelled = None;
+    for tool in tools {
+        if tool.kind != "web_search" {
+            return Err(ApiError::config_validation(format!(
+                "the OpenAI chat wire forwards `web_search` provider tools only; `{}` is not carried",
+                tool.kind
+            )));
+        }
+        if spelled.is_some() {
+            return Err(ApiError::config_validation(
+                "provider tools name `web_search` twice; the OpenAI chat wire carries one `web_search_options`",
+            ));
+        }
+        let config = if tool.config.is_null() {
+            serde_json::json!({})
+        } else if tool.config.is_object() {
+            tool.config.clone()
+        } else {
+            return Err(ApiError::config_validation(format!(
+                "provider tool `{}` carries a config that is not an object; the OpenAI chat wire sends a config as the `web_search_options` object",
+                tool.kind
+            )));
+        };
+        spelled = Some(config);
+    }
+    Ok(spelled)
 }
 
 /// Convert framework tool schemas into the OpenAI `tools` array shape.
@@ -2808,6 +2915,13 @@ struct OpenAiDelta {
     /// [`StreamEmitter`] accumulates them per index until each call's
     /// arguments are complete.
     tool_calls: Option<Vec<OpenAiToolCallDelta>>,
+
+    /// Citations a web-search turn attaches to this chunk, each whole.
+    ///
+    /// Forwarded as provider events the moment they arrive; the wire gives
+    /// an annotation no index of its own.
+    #[serde(default)]
+    annotations: Option<Vec<Value>>,
 }
 
 /// Incremental fragment of a single tool call within a chunk.
@@ -3054,6 +3168,17 @@ struct StreamEmitter {
     /// [`drain`](Self::drain) after each chunk so events are yielded
     /// promptly rather than buffered until stream end.
     pending: Vec<StreamEvent>,
+
+    /// Annotations the stream has attached and not yet forwarded.
+    ///
+    /// Each complete the moment it arrived, but forwarded only at the
+    /// finish, after every tool part has stopped: the accumulator appends a
+    /// part when it stops, so an annotation forwarded while a tool part was
+    /// still open would land ahead of the tool call in the assembled
+    /// message, the reverse of the non-streaming shape. Held here in arrival
+    /// order and emitted together, so the sequence is text, tool calls, then
+    /// their citations.
+    staged_annotations: Vec<Value>,
 }
 
 impl StreamEmitter {
@@ -3130,6 +3255,57 @@ impl StreamEmitter {
             for tc in tool_calls {
                 self.process_tool_call(tc);
             }
+        }
+
+        if let Some(annotations) = &delta.annotations {
+            self.stage_annotations(annotations);
+        }
+    }
+
+    /// Hold a delta's annotations until the stream finishes.
+    ///
+    /// The Chat Completions stream attaches a web-search turn's citations
+    /// to a delta's `annotations`, each complete the moment it arrives.
+    /// Only object annotations are held; an empty array, which the wire
+    /// sends on chunks that carry none, changes nothing — in particular it
+    /// does not close the content lanes, since a reasoning fragment ending
+    /// in half the `</thinking>` delimiter must stay pending until the next
+    /// fragment completes it or the stream ends. Nothing is forwarded here:
+    /// see [`staged_annotations`](Self::staged_annotations) for why the
+    /// finish is where they go.
+    fn stage_annotations(&mut self, annotations: &[Value]) {
+        self.staged_annotations.extend(
+            annotations
+                .iter()
+                .filter(|annotation| annotation.is_object())
+                .cloned(),
+        );
+    }
+
+    /// Forward every held annotation as a whole provider event.
+    ///
+    /// Run at the finish, once the tool parts have stopped, so each lands
+    /// after the tool call it cites in the assembled message — the order
+    /// the non-streaming parser produces and the one a host reads a
+    /// complete sequence in. The indices sit above every tool index the
+    /// stream named, since the wire gives an annotation none.
+    fn forward_staged_annotations(&mut self) {
+        let base = self
+            .seen_tool_indices
+            .iter()
+            .copied()
+            .max()
+            .map_or(0, |highest| highest.saturating_add(1));
+        for (offset, annotation) in std::mem::take(&mut self.staged_annotations)
+            .into_iter()
+            .enumerate()
+        {
+            let index = base.saturating_add(offset);
+            self.push(StreamEvent::PartStart(PartStart {
+                index,
+                part: Some(provider_event_annotation(&annotation)),
+            }));
+            self.push(StreamEvent::PartStop { index: Some(index) });
         }
     }
 
@@ -3388,6 +3564,7 @@ impl StreamEmitter {
             self.flush_reasoning_pending();
             self.close_content_lanes();
         }
+        self.forward_staged_annotations();
 
         let stop_reason = match reason {
             "tool_calls" => StreamStopReason::ToolCall,
@@ -7613,6 +7790,293 @@ mod tests {
                 || request.contains("authorization: bearer probe-bearer"),
             "the listing GET carries the same bearer credential a completion \
              sends: {request}"
+        );
+    }
+
+    #[test]
+    fn provider_tools_spell_as_one_web_search_options_object() {
+        use crate::tool::provider::ProviderToolDefinition;
+        assert_eq!(
+            encode_provider_tools(&[]).unwrap(),
+            None,
+            "no definitions: the field is omitted"
+        );
+        assert_eq!(
+            encode_provider_tools(&[ProviderToolDefinition::new("web_search").with_name("web")])
+                .unwrap(),
+            Some(serde_json::json!({})),
+            "a null config is an empty object, and a name has no carrier"
+        );
+        assert_eq!(
+            encode_provider_tools(&[ProviderToolDefinition::new("web_search")
+                .with_config(serde_json::json!({ "search_context_size": "medium" })),])
+            .unwrap(),
+            Some(serde_json::json!({ "search_context_size": "medium" })),
+            "an object config is the object itself"
+        );
+        let other = encode_provider_tools(&[ProviderToolDefinition::new("google_search")])
+            .expect_err("a kind this wire cannot spell is refused, never dropped");
+        assert!(
+            matches!(&other, ApiError::Config(message) if message.contains("google_search")),
+            "{other:?}"
+        );
+        let twice = encode_provider_tools(&[
+            ProviderToolDefinition::new("web_search"),
+            ProviderToolDefinition::new("web_search"),
+        ])
+        .expect_err("the field names one search");
+        assert!(
+            matches!(&twice, ApiError::Config(message) if message.contains("twice")),
+            "{twice:?}"
+        );
+        let unshapely = encode_provider_tools(&[
+            ProviderToolDefinition::new("web_search").with_config(serde_json::json!([]))
+        ])
+        .expect_err("a config that is not an object cannot be the options object");
+        assert!(
+            matches!(&unshapely, ApiError::Config(message) if message.contains("not an object")),
+            "{unshapely:?}"
+        );
+    }
+
+    #[test]
+    fn web_search_options_ride_the_body_only_when_a_tool_spelled_them() {
+        let msgs = vec![Message::user("search for it")];
+        let plain = RequestBody::build(
+            "gpt-4o",
+            &msgs,
+            None,
+            None,
+            None,
+            &ToolConstraint::None,
+            false,
+        )
+        .to_json(false);
+        assert!(
+            plain.get("web_search_options").is_none(),
+            "the default body omits the field"
+        );
+        let searched = RequestBody::build(
+            "gpt-4o",
+            &msgs,
+            None,
+            None,
+            None,
+            &ToolConstraint::None,
+            false,
+        )
+        .with_web_search_options(
+            encode_provider_tools(&[crate::tool::provider::ProviderToolDefinition::new(
+                "web_search",
+            )])
+            .unwrap(),
+        )
+        .to_json(true);
+        assert_eq!(searched["web_search_options"], serde_json::json!({}));
+        assert_eq!(
+            searched["messages"].as_array().map(Vec::len),
+            Some(1),
+            "and nothing else moves"
+        );
+    }
+
+    #[test]
+    fn a_provider_event_is_dropped_on_the_openai_wire_whatever_its_provider() {
+        let message = Message::new(
+            Role::Assistant,
+            vec![
+                MessagePart::provider_event(
+                    "openai",
+                    "url_citation",
+                    serde_json::json!({ "type": "url_citation", "url": "https://example.com" }),
+                ),
+                MessagePart::provider_event(
+                    "anthropic",
+                    "server_tool_use",
+                    serde_json::json!({ "type": "server_tool_use", "id": "srvtoolu_1" }),
+                ),
+                MessagePart::text("an answer"),
+            ],
+        );
+        assert_eq!(
+            convert_message(&message, false),
+            vec![serde_json::json!({ "role": "assistant", "content": "an answer" })],
+            "the citations stay in the history for the host; the wire carries no annotations back"
+        );
+    }
+
+    #[test]
+    fn annotations_become_provider_events_after_the_content() {
+        let citation = serde_json::json!({
+            "type": "url_citation",
+            "url_citation": {
+                "url": "https://rust-lang.org",
+                "title": "Rust",
+                "start_index": 0,
+                "end_index": 4
+            }
+        });
+        let raw = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Rust is a language.",
+                    "annotations": [citation]
+                },
+                "finish_reason": "stop"
+            }]
+        });
+        let response = OpenAiClient::build_response(&raw).unwrap();
+        let parts = &response.message.parts;
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0].is_text());
+        assert_eq!(
+            parts[1].as_provider_event().map(|(provider, kind, data)| (
+                provider,
+                kind,
+                data.clone()
+            )),
+            Some(("openai", "url_citation", citation)),
+            "the annotation rides verbatim under its own type"
+        );
+        assert!(response.message.tool_call_parts().is_empty());
+    }
+
+    #[test]
+    fn a_tool_call_is_assembled_before_the_annotation_that_follows_it() {
+        // The accumulator appends a part when it stops, and a tool part
+        // stays open until the finish. An annotation forwarded the moment
+        // it arrived would stop first and land ahead of the tool call —
+        // the reverse of the non-streaming shape. Held until the finish,
+        // it lands after, and the assembled sequence reads text, tool,
+        // citation.
+        let mut em = StreamEmitter::default();
+        em.process_chunk(
+            &OpenAiChunk::parse(
+                &serde_json::json!({
+                    "id": "c1", "model": "gpt-5",
+                    "choices": [{"delta": {"content": "Let me look."}, "finish_reason": null}]
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        );
+        em.process_chunk(&OpenAiChunk::parse(&serde_json::json!({
+            "id": "c1", "model": "gpt-5",
+            "choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1",
+                "function": {"name": "lookup", "arguments": "{}"}}]}, "finish_reason": null}]
+        }).to_string()).unwrap());
+        em.process_chunk(
+            &OpenAiChunk::parse(
+                &serde_json::json!({
+                    "id": "c1", "model": "gpt-5",
+                    "choices": [{"delta": {"annotations": [{"type": "url_citation",
+                        "url_citation": {"url": "https://example.com"}}]}, "finish_reason": null}]
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        );
+        em.mark_done();
+        let mut events = em.drain();
+        events.extend(em.finish().unwrap());
+        let mut accumulated = crate::stream::StreamAccumulator::new();
+        for event in &events {
+            accumulated.process(event).unwrap();
+        }
+        let message = accumulated.build();
+        let kinds: Vec<&str> = message
+            .parts
+            .iter()
+            .map(|part| match part {
+                MessagePart::Text { .. } => "text",
+                MessagePart::ToolCall { .. } => "tool",
+                MessagePart::ProviderEvent { kind, .. } => kind.as_str(),
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            ["text", "tool", "url_citation"],
+            "the assembled order matches the non-streaming parser: {:?}",
+            message.parts
+        );
+        assert_eq!(message.tool_call_parts().len(), 1);
+    }
+
+    #[test]
+    fn an_empty_annotations_array_does_not_close_the_lanes_or_flush_a_split_delimiter() {
+        // A reasoning fragment ending in half the `</think>` delimiter must
+        // stay pending until the next fragment completes it. The wire sends
+        // `annotations: []` on chunks that carry none; that must not be
+        // mistaken for an annotation, close the content lanes, and flush the
+        // half delimiter as thinking — which would leave the visible answer
+        // classified as reasoning for the rest of the stream.
+        let message = message_from_reasoning_chunks(&[
+            &reasoning_chunk("mulling over it </thin"),
+            r#"{"id":"c1","model":"gpt-4o","choices":[{"delta":{"annotations":[]},"finish_reason":null}]}"#,
+            &reasoning_chunk("k>the answer"),
+        ]);
+        let text = message.text_content();
+        assert!(
+            text.contains("the answer") && !text.contains("</thin") && !text.contains("k>"),
+            "the completed delimiter turned the tail into visible text: {text:?}"
+        );
+        let thinking = message.parts.iter().find_map(|part| match part {
+            MessagePart::Thinking { text, .. } => Some(text.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            thinking.as_deref(),
+            Some("mulling over it "),
+            "the reasoning before the delimiter is thinking, and the delimiter itself is neither"
+        );
+    }
+
+    #[test]
+    fn a_streamed_annotation_lands_whole_above_the_tool_indices() {
+        let mut em = StreamEmitter::default();
+        let tool = OpenAiChunk::parse(
+            r#"{"id":"c1","model":"gpt-4o","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":null}]}"#,
+        )
+        .unwrap();
+        em.process_chunk(&tool);
+        em.drain();
+        let citation = serde_json::json!({ "type": "url_citation", "url_citation": { "url": "https://example.com" } });
+        let annotated = OpenAiChunk::parse(
+            &serde_json::json!({
+                "id": "c1", "model": "gpt-4o",
+                "choices": [{"delta": {"annotations": [citation]}, "finish_reason": "stop"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        em.process_chunk(&annotated);
+        let events = em.drain();
+        let start = events
+            .iter()
+            .find_map(|event| match event {
+                StreamEvent::PartStart(start) => Some(start),
+                _ => None,
+            })
+            .expect("the annotation opens a part");
+        assert_eq!(
+            start.index, 1,
+            "above the tool index the stream named: {events:?}"
+        );
+        assert_eq!(
+            start
+                .part
+                .as_ref()
+                .and_then(MessagePart::as_provider_event)
+                .map(|(provider, kind, _)| (provider, kind)),
+            Some(("openai", "url_citation"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::PartStop { index: Some(1) })),
+            "and its own stop follows: {events:?}"
         );
     }
 }

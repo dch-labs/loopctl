@@ -190,3 +190,67 @@ async fn rate_limit_error_replays_from_cassette() {
         "the recorded Retry-After must reach the caller parsed"
     );
 }
+
+// The server-tool exchange: the wire's own web search rides the request
+// as the cassette recorded it, and the provider's server-tool blocks come
+// back as provider events in the order the stream carried them — nothing
+// for the loop to dispatch, and the events in the history for the next
+// request to replay or the host to read.
+#[tokio::test]
+async fn server_tool_round_trip_replays_from_cassette() {
+    let scenario = cassette::scenarios()
+        .into_iter()
+        .find(|s| s.provider == "anthropic" && s.name == "server_tool_round_trip")
+        .expect("the anthropic server_tool_round_trip scenario exists");
+    let server = httpmock::MockServer::start_async().await;
+    let session =
+        cassette::CassetteSession::start(scenario.provider, scenario.name, "", &server).await;
+    let client = loopctl::provider::AnthropicClient::builder()
+        .with_api_key(cassette::CASSETTE_KEY)
+        .with_base_url(cassette::client_base_url(
+            scenario.provider,
+            &session.base_url(),
+        ))
+        .with_model(scenario.model)
+        .build()
+        .unwrap();
+    let request = cassette::scenario_request(&scenario);
+    let options = cassette::scenario_options(&scenario);
+    let mut stream = std::pin::pin!(client.stream_messages_with_options(&request, options));
+    let mut accumulated = loopctl::stream::StreamAccumulator::new();
+    while let Some(result) = stream.next().await {
+        accumulated
+            .process(&result.expect("replayed events arrive as recorded"))
+            .expect("every part assembles");
+    }
+    session.finish().await;
+    let message = accumulated.build();
+    let kinds: Vec<&str> = message
+        .parts
+        .iter()
+        .filter_map(|part| part.as_provider_event().map(|(_, kind, _)| kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        ["server_tool_use", "web_search_tool_result"],
+        "the server-tool blocks, in stream order: {:?}",
+        message.parts
+    );
+    let query: &serde_json::Value = &message.parts[0]
+        .as_provider_event()
+        .expect("the first part is the server tool's use")
+        .2["input"]["query"];
+    assert_eq!(
+        query, "latest stable Rust release",
+        "the input streamed as fragments after the start block is assembled into the event, as the recorded answer's query"
+    );
+    assert!(
+        message.text_content().contains("1.90.0"),
+        "and the answer is the turn's text: {:?}",
+        message.parts
+    );
+    assert!(
+        message.tool_call_parts().is_empty(),
+        "a server tool's blocks are nothing for the loop to dispatch"
+    );
+}

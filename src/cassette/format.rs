@@ -224,11 +224,12 @@ pub struct Interaction {
 /// A cassette as the engine reads and writes it: the interactions plus the
 /// framing a written file names.
 ///
-/// Serialized as a mapping of `version`, `provider`, and `interactions`;
-/// a field outside those three fails to parse, since the format knows no
-/// other. A bare sequence — the committed fixtures' framing — parses too,
-/// with [`FORMAT_VERSION`] implied and the provider taken from the
-/// directory the file sits in.
+/// Serialized as a mapping of `version`, `provider`, and `interactions` —
+/// and `refusals` on the account of a refused session, and nothing else: a
+/// field outside those fails to parse, since the format knows no other. A
+/// bare sequence — the committed fixtures' framing — parses too, with
+/// [`FORMAT_VERSION`] implied and the provider taken from the directory the
+/// file sits in.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CassetteFile {
@@ -258,6 +259,26 @@ pub struct CassetteFile {
     /// The first matching interaction wins a replay, as the harness's first
     /// registered mock does.
     pub interactions: Vec<Interaction>,
+
+    /// How many exchanges the session that wrote this file refused or lost,
+    /// when the file is the account of a refused publication.
+    ///
+    /// The recorder writes the account of a session whose publication it
+    /// refused beside the destination — the scrubbed, scanned exchanges the
+    /// session held — as `<stem>.refused.<attempt>.yaml`, and that file is a
+    /// record of what the session saw, not a cassette: it lacks every
+    /// exchange the session refused or lost, and a replay built from it
+    /// would miss one only when a request went looking for it. This field is
+    /// the marker that says so in the file itself, and [`parse`](Self::parse)
+    /// refuses a file that carries it with
+    /// [`CassetteError::IncompleteCapture`] — the refusal a checked handoff
+    /// gives a capture with an exchange missing — so an account cannot be
+    /// loaded as a fixture by naming it.
+    ///
+    /// `None` in every cassette this engine writes and in every fixture,
+    /// those written before the field existed included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusals: Option<usize>,
 }
 
 /// Why a cassette could not be read, written, or replayed.
@@ -317,14 +338,20 @@ pub enum CassetteError {
     /// [`Miss::BinaryBody`](crate::cassette::Miss::BinaryBody).
     BinaryBody,
     /// Exchanges were refused or lost during the capture, so a cassette of
-    /// the rest would be missing them.
+    /// the rest would be missing them — or the file is the account of a
+    /// refused publication, which is no cassette at all.
     ///
     /// A recording transport refuses a binary body by name and lets the live
     /// exchange go on, so the session succeeds while the capture grows a
     /// hole; a carrier that fails mid-body loses its exchange the same way,
     /// the live reader getting the error. The recorder counts both, and a
     /// write refuses to publish what is left as though it were the whole
-    /// session.
+    /// session. The account a refused publication is recorded in carries the
+    /// count in its `refusals` field, and a reader that meets the field
+    /// refuses the file with this variant — the count it holds, zero
+    /// included — so a host pointing replay at an account is told what the
+    /// file is rather than missing an exchange only when a request goes
+    /// looking for it.
     IncompleteCapture {
         /// The exchanges the recorder refused or lost during this capture.
         ///
@@ -332,6 +359,28 @@ pub enum CassetteError {
         /// it with its own exchange count knows exactly how short the cassette
         /// would be.
         refused: usize,
+    },
+    /// The file at the path is larger than a cassette is read for.
+    ///
+    /// Both readers of a destination — this constructor, and a `to_file`
+    /// recording's retirement of what sits at its path — read at most
+    /// [`CassetteFile::READ_LIMIT`] bytes, so a host-sized file is never
+    /// pulled into memory whole and parsed before it fails. A cassette past
+    /// the bound exists only for a recording few hosts make; one that
+    /// large is left where it is, and the operator decides.
+    TooLarge {
+        /// The file's size in bytes, as the filesystem reported it.
+        ///
+        /// Measured by `metadata` before any byte was read, so an operator
+        /// comparing it with `limit` knows how far past the bound the file
+        /// is without opening it.
+        size: u64,
+        /// The most a reader reads, in bytes.
+        ///
+        /// The bound the reader was given —
+        /// [`CassetteFile::READ_LIMIT`](CassetteFile::READ_LIMIT) for both
+        /// shipped readers — so the message names the rule it enforced.
+        limit: u64,
     },
     /// Record mode was asked for with no transport to forward through.
     ///
@@ -365,21 +414,62 @@ impl From<serde_yaml_ng::Error> for CassetteError {
     }
 }
 
+/// Read at most `limit` bytes of the file at `path` as text, refusing a
+/// larger file by name before any of it is read.
+///
+/// The one reader both destinations share: `CassetteFile::read` for a host
+/// opening a cassette, and a recording's retirement of what sits at its
+/// path. The size is taken from the file's metadata, so an oversized file
+/// costs a stat and nothing else, and the read itself is capped at `limit`
+/// as well, so a file that grew between the two checks is cut off rather
+/// than read whole.
+///
+/// # Errors
+///
+/// [`CassetteError::Io`] when the file cannot be opened, measured, or read;
+/// [`CassetteError::TooLarge`] when its size exceeds `limit`.
+pub(crate) fn read_within(path: &Path, limit: u64) -> Result<String, CassetteError> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    if size > limit {
+        return Err(CassetteError::TooLarge { size, limit });
+    }
+    let mut text = String::new();
+    file.take(limit).read_to_string(&mut text)?;
+    Ok(text)
+}
+
 impl CassetteFile {
     /// Read the cassette at `path`.
     ///
+    /// The most bytes of a file either reader reads as a cassette.
+    ///
+    /// Generous beside any cassette a session writes, so the bound is met
+    /// only by a file that is not one or a recording few hosts make. A
+    /// reader that finds a larger file refuses it as
+    /// [`TooLarge`](CassetteError::TooLarge) rather than reading it into
+    /// memory whole, and reads a file at or under it whole and parses it.
+    pub const READ_LIMIT: u64 = 64 * 1024 * 1024;
+
     /// A bare sequence takes its provider from the file's directory; a
     /// mapping names its own. The version is checked after the shape.
+    /// The file is read only up to [`READ_LIMIT`](Self::READ_LIMIT) bytes:
+    /// a larger one is refused by name, never pulled into memory whole.
     ///
     /// # Errors
     ///
     /// [`CassetteError::Io`] when the file cannot be read;
-    /// [`CassetteError::Parse`] when the text is neither framing or names a
-    /// field the format does not define; [`CassetteError::Version`] when the
-    /// file names a version other than [`FORMAT_VERSION`].
+    /// [`CassetteError::TooLarge`] when it exceeds
+    /// [`READ_LIMIT`](Self::READ_LIMIT); [`CassetteError::Parse`] when the
+    /// text is neither framing or names a field the format does not define;
+    /// [`CassetteError::Version`] when the file names a version other than
+    /// [`FORMAT_VERSION`]; [`CassetteError::IncompleteCapture`] when the
+    /// file is the account of a refused session — its `refusals` marker —
+    /// which is a record of what a session saw and not a cassette.
     pub fn read(path: impl AsRef<Path>) -> Result<Self, CassetteError> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path)?;
+        let text = read_within(path, Self::READ_LIMIT)?;
         Self::parse(&text, &directory_provider(path))
     }
 
@@ -396,7 +486,8 @@ impl CassetteFile {
     ///
     /// [`CassetteError::Parse`] for any shape or field outside the format;
     /// [`CassetteError::Version`] for a version other than
-    /// [`FORMAT_VERSION`].
+    /// [`FORMAT_VERSION`]; [`CassetteError::IncompleteCapture`] for the
+    /// account of a refused session, which is no cassette to replay.
     pub fn parse(text: &str, directory_provider: &str) -> Result<Self, CassetteError> {
         let document: serde_yaml_ng::Value = serde_yaml_ng::from_str(text)?;
         let file = if document.is_sequence() {
@@ -404,6 +495,7 @@ impl CassetteFile {
                 version: FORMAT_VERSION,
                 provider: directory_provider.to_string(),
                 interactions: serde_yaml_ng::from_value(document)?,
+                refusals: None,
             }
         } else {
             serde_yaml_ng::from_value(document)?
@@ -413,6 +505,9 @@ impl CassetteFile {
                 found: file.version,
                 supported: FORMAT_VERSION,
             });
+        }
+        if let Some(refused) = file.refusals {
+            return Err(CassetteError::IncompleteCapture { refused });
         }
         Ok(file)
     }

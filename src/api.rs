@@ -120,6 +120,187 @@ impl StreamRequest {
     }
 }
 
+/// The request one turn was sent as, as the provider received it.
+///
+/// Built by the turn that sent it, from the request the engine assembled:
+/// the conversation after the transient contributors and retrieved memory
+/// were folded in, the system prompt above it, the tool surface the turn
+/// advertised, and the options that shaped the call. A host handed a
+/// paused turn reads it from
+/// [`LoopError::PausedTurn`](crate::error::LoopError::PausedTurn) and can
+/// repeat the very request the provider paused on, rather than rebuilding
+/// one from current inputs — which can omit policy context, or select a
+/// different tool surface, and so continue a conversation the provider
+/// never saw.
+///
+/// `#[non_exhaustive]` so fields can be added in minor releases: a host
+/// reads the fields, and the crate builds it. Its `Debug` prints the
+/// snapshot's shape and none of its content — the messages and the system
+/// prompt are the conversation, retrieved memory and transient policy
+/// context included — so a log line or a `{:?}` of the error that carries
+/// one keeps the text out of the log; serializing it carries the content
+/// whole, which is the deliberate way to hand it on.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub struct SentRequest {
+    /// The conversation the turn sent, transient context included.
+    ///
+    /// The machine's full history with the turn's transient messages ahead
+    /// of it, coalesced the way the wire reads them — the same list the
+    /// provider was handed, in the same order.
+    pub messages: Vec<Message>,
+
+    /// The system prompt that rode above the conversation, when one was set.
+    ///
+    /// `None` when the turn sent none: a session without one, or one whose
+    /// contributors added nothing to it.
+    pub system: Option<String>,
+
+    /// The tool surface the turn advertised, when it advertised any.
+    ///
+    /// The schemas a selector resolved for this turn, so a host continuing
+    /// it advertises the same surface the paused call was served with.
+    pub tools: Option<Vec<ToolSchema>>,
+
+    /// The model the call was served as.
+    ///
+    /// The request's own override when it named one, and the client's
+    /// default as the turn read it otherwise — the figure the provider was
+    /// actually asked for, not the override alone. It is recorded because a
+    /// client's default is mutable state: another owner can change it
+    /// between the pause and the continuation, and a host repeating this
+    /// snapshot then still names the model the paused turn spoke to rather
+    /// than whichever default stands when it continues.
+    pub model: String,
+
+    /// The thinking effort the request asked for, when it asked for one.
+    ///
+    /// `None` when the request left the level to the serving client.
+    pub effort: Option<crate::structured::ThinkingEffort>,
+
+    /// The provider-native tools the request carried, in the order it
+    /// carried them.
+    ///
+    /// Empty when the turn carried none. A continuation of a provider-paused
+    /// turn repeats these beside the blocks the response holds.
+    pub provider_tools: Vec<crate::tool::provider::ProviderToolDefinition>,
+
+    /// How the request constrained the tool surface above.
+    ///
+    /// A constraint changes the schemas the provider is advertised —
+    /// `Strict` tightens every one of them, a grammar guides them — so two
+    /// requests whose `tools` lists are identical can still have put
+    /// different surfaces in front of the model. The snapshot is comparable
+    /// and serializable where the constraint itself holds a live grammar
+    /// provider, which is what lets a host tell the two apart.
+    pub tool_constraint: crate::structured::SentToolConstraint,
+
+    /// The structured-output shape the request carried, when it carried one.
+    ///
+    /// A response format can replace the advertised tool surface outright —
+    /// the Anthropic wire sends it as a forced tool and no other tool — so a
+    /// snapshot without it cannot say what surface the model was offered.
+    /// `None` when the request asked for free text.
+    pub response_format: Option<crate::structured::ResponseFormat>,
+}
+
+impl std::fmt::Debug for SentRequest {
+    /// Prints the snapshot's shape, never its content.
+    ///
+    /// Counts for what the turn said — the messages, the system prompt, the
+    /// tools, the provider-native tools — and the values that are not
+    /// conversation: the model the call was served as, the thinking effort,
+    /// and which constraint and format the request carried. A host that
+    /// needs the text reads the fields; a host that needs it in a log has
+    /// asked for the conversation to be in the log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let constraint = match &self.tool_constraint {
+            crate::structured::SentToolConstraint::None => "none",
+            crate::structured::SentToolConstraint::Strict => "strict",
+            #[cfg(feature = "grammar")]
+            crate::structured::SentToolConstraint::Grammar { .. } => "grammar",
+        };
+        f.debug_struct("SentRequest")
+            .field(
+                "messages",
+                &format_args!("<{} messages>", self.messages.len()),
+            )
+            .field(
+                "system",
+                &format_args!(
+                    "<{}>",
+                    if self.system.is_some() {
+                        "set"
+                    } else {
+                        "unset"
+                    }
+                ),
+            )
+            .field(
+                "tools",
+                &format_args!(
+                    "<{}>",
+                    self.tools.as_ref().map_or_else(
+                        || "unset".to_string(),
+                        |tools| format!("{} schemas", tools.len())
+                    )
+                ),
+            )
+            .field("model", &self.model)
+            .field("effort", &self.effort)
+            .field(
+                "provider_tools",
+                &format_args!("<{} tools>", self.provider_tools.len()),
+            )
+            .field("tool_constraint", &constraint)
+            .field(
+                "response_format",
+                &format_args!(
+                    "<{}>",
+                    if self.response_format.is_some() {
+                        "set"
+                    } else {
+                        "unset"
+                    }
+                ),
+            )
+            .finish()
+    }
+}
+
+impl SentRequest {
+    /// The request a turn sent: `request` as built, with the options that
+    /// shaped the call.
+    ///
+    /// Takes the request by value, so the turn that hands its own request
+    /// over copies nothing of the conversation, and reads the option fields
+    /// a continuation depends on: the thinking effort, the provider-native
+    /// tools, and the two knobs that reshape the advertised tool surface —
+    /// the constraint the provider applies to the schemas and the response
+    /// format that can replace them. `served` is the model the call was
+    /// served as, which the turn has already resolved: the request's own
+    /// override, or the client's default it read, so the snapshot names the
+    /// model the provider was asked for however the client's default moves
+    /// afterwards.
+    #[must_use]
+    pub fn new(
+        request: StreamRequest,
+        options: &crate::structured::RequestOptions,
+        served: &str,
+    ) -> Self {
+        Self {
+            messages: request.messages,
+            system: request.system,
+            tools: request.tools,
+            model: served.to_string(),
+            effort: options.effort,
+            provider_tools: options.provider_tools.clone(),
+            tool_constraint: crate::structured::SentToolConstraint::of(options),
+            response_format: options.response_format.clone(),
+        }
+    }
+}
+
 /// A completed, non-streaming LLM response.
 ///
 /// The typed counterpart to a streamed response: instead of a sequence of
@@ -269,9 +450,16 @@ pub trait ApiClient: Send + Sync {
     /// configuration error naming `provider_tools`, rather than dropping
     /// them: a tool the host asked for that never reached the model is
     /// indistinguishable from a model that ignored it. Returns `false` by
-    /// default; no shipped provider client forwards them yet, so the
-    /// three wires that override the `*_with_options` entry points apply
-    /// the same refusal themselves, and the testing mock ties it to its
+    /// default; the `openai`, `anthropic`, and `gemini` clients return
+    /// `true`, each spelling the kinds its wire carries — Anthropic its
+    /// server tools, Gemini `google_search`, the OpenAI chat wire
+    /// `web_search` — and refusing every other kind by name, so `true`
+    /// means a definition is forwarded or refused, never silently trimmed
+    /// of its `kind` or `config`; a `name` is the one field a wire with no
+    /// carrier for it drops, as
+    /// [`name`](crate::tool::provider::ProviderToolDefinition::name)
+    /// says wire by wire. Bedrock keeps the honest `false`, and the mock
+    /// ties it to its
     /// [`with_provider_tool_support`](crate::testing::MockApiClient::with_provider_tool_support)
     /// flag.
     ///
@@ -304,10 +492,14 @@ pub trait ApiClient: Send + Sync {
     /// `*_with_options` entry points that read the override, Bedrock, which
     /// takes no per-request model, keeps the honest `false`, and the testing
     /// mock answers `true` as it serves whatever model a request names. The
-    /// loop reads it on a document turn, to name on the request the model
-    /// whose modalities it checked for the document — a client's default is
-    /// shared state another holder can switch — and leaves a client that
-    /// cannot honour the name alone.
+    /// loop reads it on every turn, to name on the request the model the
+    /// turn resolved — the host's override or the client's default as the
+    /// turn read it, which is the same name the turn span records and a
+    /// paused turn's snapshot reports — since a client's default is shared
+    /// state another holder can switch between that read and the send, and
+    /// a document whose modalities were checked would otherwise leave under
+    /// whatever default stood then. A client that cannot honour the name is
+    /// left alone: it keeps the request as it came.
     ///
     /// # Example
     ///
@@ -627,8 +819,9 @@ pub(crate) fn unsupported_options_error(
 /// request, which is why it stands apart from
 /// [`unsupported_options_error`]: `supports` is the client's own answer
 /// from [`ApiClient::supports_provider_tools`]. Used by the trait's
-/// default `*_with_options` implementations and by the shipped wires'
-/// own overrides, none of which forwards a provider tool yet.
+/// default `*_with_options` implementations, which every wire that
+/// forwards no provider tool keeps — Bedrock among them; the three wires
+/// that forward them spell the kinds they carry and refuse the rest.
 pub(crate) fn unsupported_provider_tools_error(
     options: &crate::structured::RequestOptions,
     supports: bool,
@@ -767,6 +960,56 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[test]
+    fn a_sent_request_prints_its_shape_and_none_of_its_conversation() {
+        // The snapshot is handed out on an error a host may log, so its
+        // `Debug` shows what it holds — the counts, the model, the effort,
+        // which constraint and format ride — and never the text: the
+        // messages and the system prompt are the conversation, retrieved
+        // memory and transient policy context included.
+        let request = StreamRequest::new(vec![Message::user(
+            "the retrieved memory says the account is 4111",
+        )])
+        .with_system(Some(
+            "policy: never reveal the internal escalation path".to_string(),
+        ))
+        .with_tools(Some(vec![crate::tool::ToolSchema::new(
+            "echo".to_string(),
+            "Echo back".to_string(),
+            serde_json::json!({ "type": "object" }),
+        )]));
+        let snapshot = SentRequest::new(
+            request,
+            &crate::structured::RequestOptions::default(),
+            "served-model",
+        );
+        let printed = format!("{snapshot:?}");
+        assert!(
+            !printed.contains("4111"),
+            "the messages stay out of a log line: {printed}"
+        );
+        assert!(
+            !printed.contains("escalation path"),
+            "and so does the system prompt: {printed}"
+        );
+        assert!(
+            printed.contains("<1 messages>")
+                && printed.contains("<set>")
+                && printed.contains("<1 schemas>")
+                && printed.contains("served-model"),
+            "while the shape says what the snapshot holds: {printed}"
+        );
+        assert_eq!(
+            snapshot
+                .messages
+                .first()
+                .map(Message::text_content)
+                .as_deref(),
+            Some("the retrieved memory says the account is 4111"),
+            "and the content is still there for the host that reads it"
+        );
     }
 
     #[test]

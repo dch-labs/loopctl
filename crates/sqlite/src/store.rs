@@ -214,9 +214,11 @@ impl SqliteMemoryStore {
     /// Idempotent: every DDL statement is `IF NOT EXISTS`, so opening an
     /// existing database is safe and leaves its rows untouched. Enables
     /// WAL journaling (concurrent readers with one writer), `NORMAL`
-    /// sync, and a five-second busy timeout, set before the schema is
-    /// touched so that every wait the bootstrap may need is covered: a
-    /// contended writer waits rather than failing immediately.
+    /// sync, and a busy handler that waits out a competing writer — five
+    /// seconds for a write, a tenth of a second for a retrieval's stamps —
+    /// installed before the schema is touched so that every wait the
+    /// bootstrap may need is covered: a contended writer waits rather than
+    /// failing immediately.
     ///
     /// # Errors
     ///
@@ -225,7 +227,7 @@ impl SqliteMemoryStore {
     /// `LoopError` boundary; the trait methods convert there.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SqliteMemoryError> {
         let mut conn = Connection::open(path)?;
-        conn.busy_timeout(Duration::from_millis(5000))?;
+        conn.busy_handler(Some(keep_waiting))?;
         Self::configure(&mut conn)?;
         Ok(Self::from_connection(conn))
     }
@@ -242,7 +244,7 @@ impl SqliteMemoryStore {
     /// cause before the `LoopError` boundary.
     pub fn in_memory() -> Result<Self, SqliteMemoryError> {
         let mut conn = Connection::open_in_memory()?;
-        conn.busy_timeout(Duration::from_millis(5000))?;
+        conn.busy_handler(Some(keep_waiting))?;
         Self::configure(&mut conn)?;
         Ok(Self::from_connection(conn))
     }
@@ -273,7 +275,10 @@ impl SqliteMemoryStore {
     ///
     /// Takes the connection as the constructors leave it, busy timeout
     /// included: nothing here replaces the busy handler, so a caller that
-    /// arms its own before calling keeps it.
+    /// arms its own before calling keeps it. What it does clear is the
+    /// thread's lock-wait deadline, since the bootstrap is a connection
+    /// entered: the fallback an earlier unarmed wait stored there belongs
+    /// to that wait and not to these statements.
     /// WAL on an in-memory database reports `memory` instead — the
     /// pragma statement still succeeds, and journaling is irrelevant
     /// without a file. Columns a database written before them lacks are
@@ -290,22 +295,21 @@ impl SqliteMemoryStore {
     /// Any pragma statement, DDL batch, or migration failure, mapped from
     /// [`rusqlite`](rusqlite).
     fn configure(conn: &mut Connection) -> Result<(), SqliteMemoryError> {
-        let _journal: String = conn
-            .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
-            .map_err(SqliteMemoryError::from)?;
-        conn.pragma_update(None, "synchronous", "NORMAL")
-            .map_err(SqliteMemoryError::from)?;
-        conn.execute_batch(CREATE_CORE_TABLE)
-            .map_err(SqliteMemoryError::from)?;
-        conn.execute_batch(CREATE_FTS_TABLE)
-            .map_err(SqliteMemoryError::from)?;
-        conn.execute_batch(CREATE_STAMPS_TABLE)
-            .map_err(SqliteMemoryError::from)?;
-        conn.execute_batch(CREATE_SEQUENCE_TABLE)
-            .map_err(SqliteMemoryError::from)?;
-        let migration = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(SqliteMemoryError::from)?;
+        clear_lock_wait();
+        let _journal: String = Self::bootstrap(conn, |conn| {
+            conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+        })?;
+        Self::bootstrap(conn, |conn| {
+            conn.pragma_update(None, "synchronous", "NORMAL")
+        })?;
+        Self::bootstrap(conn, |conn| conn.execute_batch(CREATE_CORE_TABLE))?;
+        Self::bootstrap(conn, |conn| conn.execute_batch(CREATE_FTS_TABLE))?;
+        Self::bootstrap(conn, |conn| conn.execute_batch(CREATE_STAMPS_TABLE))?;
+        Self::bootstrap(conn, |conn| conn.execute_batch(CREATE_SEQUENCE_TABLE))?;
+        let previous = arm_lock_wait(WRITE_BUSY_TIMEOUT);
+        let migration = conn.transaction_with_behavior(TransactionBehavior::Immediate);
+        restore_lock_wait(previous);
+        let migration = migration.map_err(SqliteMemoryError::from)?;
         add_missing_column(
             &migration,
             "memory_entries",
@@ -323,6 +327,30 @@ impl SqliteMemoryStore {
         Self::seed_generation_sequence(&migration)?;
         migration.commit().map_err(SqliteMemoryError::from)?;
         Ok(())
+    }
+
+    /// Run one bootstrap statement under its own lock-wait budget.
+    ///
+    /// The statements [`configure`](Self::configure) runs before the
+    /// migration arms anything are each given the full write budget and hand
+    /// the thread's deadline back afterwards, so no statement inherits the
+    /// one before it: an unarmed statement's first retry sets a fallback
+    /// deadline in the cell, and a statement that waited most of its budget
+    /// out would leave the next one giving up on its first busy callback —
+    /// a refusal nobody asked for, mid-bootstrap. Arming here is what makes
+    /// each `PRAGMA` and `CREATE` wait as long as the write it is.
+    ///
+    /// # Errors
+    ///
+    /// The statement's own failure, mapped from [`rusqlite`](rusqlite).
+    fn bootstrap<T>(
+        conn: &Connection,
+        statement: impl FnOnce(&Connection) -> Result<T, rusqlite::Error>,
+    ) -> Result<T, SqliteMemoryError> {
+        let previous = arm_lock_wait(WRITE_BUSY_TIMEOUT);
+        let result = statement(conn);
+        restore_lock_wait(previous);
+        result.map_err(SqliteMemoryError::from)
     }
 
     /// Start the generation sequence from the generations already on file,
@@ -396,6 +424,7 @@ impl SqliteMemoryStore {
             tracing::dispatcher::with_default(&dispatch, move || {
                 let _in_the_callers_span = span.enter();
                 let mut guard = recover_guard(conn.lock());
+                clear_lock_wait();
                 if seen_by_worker.load(Ordering::Acquire) {
                     tracing::debug!(
                         target: "loopctl_sqlite",
@@ -439,16 +468,26 @@ impl SqliteMemoryStore {
     /// flag is set) or waits behind a write that was not yet abandoned.
     /// The transaction drops open, rolled back, when the flag is set.
     ///
+    /// The wait for the lock is bounded by `budget`, the deadline the
+    /// connection's busy handler reads while the statement waits: an
+    /// ordinary write passes [`WRITE_BUSY_TIMEOUT`], a retrieval's stamps
+    /// [`STAMP_BUSY_TIMEOUT`], and the budget is lifted again once the
+    /// statement has answered either way.
+    ///
     /// # Errors
     ///
-    /// The `BEGIN IMMEDIATE` fails.
+    /// The `BEGIN IMMEDIATE` fails — as [`SqliteMemoryError::Busy`] when
+    /// the budget passes under a writer that still holds the lock, and as
+    /// [`SqliteMemoryError::Sqlite`] for any other failure.
     fn write_lock_or_abandoned<'a>(
         conn: &'a mut Connection,
         abandoned: &AtomicBool,
+        budget: Duration,
     ) -> Result<Option<rusqlite::Transaction<'a>>, SqliteMemoryError> {
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(SqliteMemoryError::from)?;
+        let previous = arm_lock_wait(budget);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate);
+        restore_lock_wait(previous);
+        let tx = tx.map_err(SqliteMemoryError::from)?;
         if abandoned.load(Ordering::Acquire) {
             drop(tx);
             return Ok(None);
@@ -555,7 +594,13 @@ impl SqliteMemoryStore {
     /// checkout as the read that chose them. They take the database's
     /// write lock first, and a retrieval its caller abandoned while it
     /// waited for that lock writes none: an access nobody received is
-    /// not an access. Each stamp carries the generation of the row its
+    /// not an access. The wait for that lock is [`STAMP_BUSY_TIMEOUT`],
+    /// not the connection's own [`WRITE_BUSY_TIMEOUT`]: a caller waiting
+    /// on the retrieval's answer should not sit out a writer that can
+    /// hold the lock for seconds, and the stamp it then loses is the loss
+    /// this function already reports as best-effort — the connection's
+    /// timeout is restored whatever the outcome. Each stamp carries the
+    /// generation of the row its
     /// retrieval read, so a stamp that lands after another connection
     /// replaced the entry under the same id never counts for the
     /// replacement.
@@ -571,7 +616,25 @@ impl SqliteMemoryStore {
         if accesses.is_empty() {
             return Ok(());
         }
-        let Some(tx) = Self::write_lock_or_abandoned(conn, abandoned)? else {
+        Self::write_access_stamps(conn, accesses, abandoned)
+    }
+
+    /// Write `accesses` as pending stamp rows, under the stamp budget.
+    ///
+    /// One `BEGIN IMMEDIATE`, one statement per id, committed together, so
+    /// either every stamp of the retrieval lands or none does; the lock is
+    /// waited for under [`STAMP_BUSY_TIMEOUT`] and the thread's deadline
+    /// is lifted again before this answers, whatever it answers.
+    ///
+    /// # Errors
+    ///
+    /// The transaction or the upsert statement fails.
+    fn write_access_stamps(
+        conn: &mut Connection,
+        accesses: &[(Uuid, i64)],
+        abandoned: &AtomicBool,
+    ) -> Result<(), SqliteMemoryError> {
+        let Some(tx) = Self::write_lock_or_abandoned(conn, abandoned, STAMP_BUSY_TIMEOUT)? else {
             tracing::debug!(
                 target: "loopctl_sqlite",
                 "a retrieval was abandoned before its access stamps took the write lock"
@@ -1007,7 +1070,8 @@ impl LoopMemory for SqliteMemoryStore {
         let conn = Arc::clone(&self.conn);
         Box::pin(async move {
             Self::run_blocking(conn, move |conn, abandoned| {
-                let Some(tx) = Self::write_lock_or_abandoned(conn, abandoned)? else {
+                let Some(tx) = Self::write_lock_or_abandoned(conn, abandoned, WRITE_BUSY_TIMEOUT)?
+                else {
                     return Err(Self::abandoned_before_write_lock());
                 };
                 let generation = Self::next_generation(&tx, entry.id)?;
@@ -1038,7 +1102,10 @@ impl LoopMemory for SqliteMemoryStore {
     /// before the stamps took the write lock, in which case none are
     /// written. Reading, scoring, and stamping all run off the polling
     /// thread (`run_blocking`), so a busy database never parks an executor
-    /// worker.
+    /// worker; the stamps wait a bounded tenth of a second for a competing
+    /// writer, so a retrieval answers promptly even while one holds the
+    /// lock, filing the stamps it can and losing the rest to the
+    /// best-effort path above.
     fn retrieve<'a>(
         &'a self,
         query: &'a str,
@@ -1104,7 +1171,8 @@ impl LoopMemory for SqliteMemoryStore {
         Box::pin(async move {
             Self::run_blocking(conn, move |conn, abandoned| {
                 let now = SystemTime::now();
-                let Some(tx) = Self::write_lock_or_abandoned(conn, abandoned)? else {
+                let Some(tx) = Self::write_lock_or_abandoned(conn, abandoned, WRITE_BUSY_TIMEOUT)?
+                else {
                     return Err(Self::abandoned_before_write_lock());
                 };
                 let loaded = Self::load_all_entries(&tx)?;
@@ -1154,8 +1222,19 @@ impl LoopMemory for SqliteMemoryStore {
     /// errors under the count (busy past the timeout, corruption) reads
     /// as zero with a warning — treat a sudden zero on a known-loaded
     /// store as an error signal, not as emptiness.
+    ///
+    /// Synchronous, and it waits for the connection a blocking worker
+    /// holds for its whole operation, busy wait included: on a
+    /// current-thread runtime that parks every task on the executor until
+    /// the worker answers, where `store`, `retrieve` and `consolidate`
+    /// would have handed their wait to the blocking pool. That is the
+    /// completion boundary the CHANGELOG describes — a `len` that returns
+    /// has seen every earlier write settle — and the price of it; call it
+    /// between operations, never on a single-threaded runtime while a
+    /// write is in flight.
     fn len(&self) -> usize {
         let conn = recover_guard(self.conn.lock());
+        clear_lock_wait();
         match conn.query_row("SELECT COUNT(*) FROM memory_entries", [], |row| {
             row.get::<_, i64>(0)
         }) {
@@ -1168,11 +1247,147 @@ impl LoopMemory for SqliteMemoryStore {
     }
 }
 
+/// How long an ordinary write waits for the database's write lock.
+///
+/// The budget a `store`, a `consolidate` or the column migration hands
+/// [`SqliteMemoryStore::write_lock_or_abandoned`]: the connection's busy
+/// handler keeps waiting for a competing writer until a deadline that
+/// long out, then answers `SQLITE_BUSY`, so a contended writer waits
+/// rather than failing at once. Describes those statements only — a
+/// retrieval's access stamps take the shorter [`STAMP_BUSY_TIMEOUT`],
+/// since a read the caller is waiting on must not sit out a writer that
+/// can hold the lock for seconds.
+const WRITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+
+/// How long a retrieval's access stamps wait for the write lock.
+///
+/// The same lock as an ordinary write, for a fraction of the wait: a
+/// retrieval has already read its rows and is only filing what it saw,
+/// so it is better to lose the stamp — which `consolidate` counts as no
+/// access, exactly as an abandoned retrieval is — than to hold the
+/// caller for the whole [`WRITE_BUSY_TIMEOUT`] behind a writer that
+/// happens to hold the lock. The stamps are best-effort by construction
+/// (their failure is logged and the retrieval's answer returned), so the
+/// shorter wait trades a silent, expected loss for an answer the caller
+/// gets promptly.
+const STAMP_BUSY_TIMEOUT: Duration = Duration::from_millis(100);
+
+thread_local! {
+    /// When the lock wait the current thread is in must give up, if one is.
+    ///
+    /// Set by [`arm_lock_wait`] before a statement that may wait for the
+    /// lock and restored by [`restore_lock_wait`] once it has returned or
+    /// failed, so a budget never leaks past the statement it was meant
+    /// for — and cleared by [`clear_lock_wait`] where a connection is
+    /// entered, so the fallback [`keep_waiting`] stores for an unarmed
+    /// statement never reaches the next one. The busy handler runs on the
+    /// thread that is waiting, which is
+    /// what makes a thread-local the right home for it: two stores waiting
+    /// on two threads never read each other's deadline.
+    static LOCK_DEADLINE: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Bound the lock wait the current thread is about to enter to `budget`.
+///
+/// Returns the deadline that was in force, for
+/// [`restore_lock_wait`]; a wait that began with none in force
+/// (a statement outside every budgeted transaction) is bounded by
+/// [`WRITE_BUSY_TIMEOUT`] from its first retry.
+fn arm_lock_wait(budget: Duration) -> Option<std::time::Instant> {
+    LOCK_DEADLINE.with(|deadline| deadline.replace(Some(deadline_after(budget))))
+}
+
+/// `budget` from now, or as far ahead as the clock reaches.
+///
+/// An `Instant` plus a `Duration` can overflow, and the crate denies
+/// arithmetic that might panic. Every budget in this crate is a few
+/// seconds, so the sum cannot overflow on any platform; were one to, the
+/// budget steps down by half until the clock accepts it, which for a
+/// budget that large is still a wait nobody outlives — never an early
+/// give-up, which a saturating `now` would be.
+fn deadline_after(budget: Duration) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    let mut candidate = budget;
+    let mut deadline = now.checked_add(candidate);
+    while deadline.is_none() {
+        candidate = candidate.div_f64(0.5);
+        deadline = now.checked_add(candidate);
+    }
+    deadline.unwrap_or(now)
+}
+
+/// Put `previous` back as the thread's lock-wait deadline.
+///
+/// The counterpart of [`arm_lock_wait`], run whether the statement
+/// succeeded or failed, so one transaction's short budget never shortens
+/// the next one's wait. A fallback that [`keep_waiting`] set for the
+/// statement goes with it: the cell returns to `previous` exactly, so a
+/// wait that armed nothing and one that armed a budget both leave the
+/// thread as they found it.
+fn restore_lock_wait(previous: Option<std::time::Instant>) {
+    LOCK_DEADLINE.with(|deadline| deadline.set(previous));
+}
+
+/// Start a fresh lock-wait episode on the thread entering a connection.
+///
+/// The fallback deadline [`keep_waiting`] writes for an unarmed statement
+/// is stored in the cell above, and no statement ends by clearing it: a
+/// thread that has waited once carries that deadline into whatever it runs
+/// next. Nothing would refuse earlier — until the deadline passes, which
+/// it does once the wait it was minted for is over — and then the next
+/// unarmed statement on the thread, another connection's bootstrap
+/// `CREATE` or a `PRAGMA` of its own, reads an expired deadline and
+/// answers `SQLITE_BUSY` on its first callback: a refusal under contention
+/// that nobody asked for. So the cell is cleared where a connection is
+/// entered — [`SqliteMemoryStore::configure`],
+/// [`SqliteMemoryStore::run_blocking`] and [`SqliteMemoryStore::len`], the
+/// three places this crate runs a statement — and the fallback bounds the
+/// operation that set it, never the one after.
+fn clear_lock_wait() {
+    LOCK_DEADLINE.with(|deadline| deadline.set(None));
+}
+
+/// The connection's busy handler: wait out a competing writer, within
+/// the thread's deadline.
+///
+/// Installed once by the constructors and never replaced, so a test that
+/// installs its own handler to observe the wait replaces a handler, not a
+/// timeout set per statement. Each retry sleeps a millisecond — a busy
+/// loop would spin the thread the waiter is blocking — and the wait ends
+/// when the deadline in force passes. The deadline is the one
+/// [`arm_lock_wait`] set for the statement, or, for a statement that armed
+/// nothing — the bootstrap's `CREATE` statements, a `PRAGMA`, a read that
+/// met a writer before any budget — one this handler sets on its first
+/// retry and then keeps for the rest of the episode: it is written back
+/// into the cell, not computed anew on every retry, so the wait is bounded
+/// by [`WRITE_BUSY_TIMEOUT`] from the first retry and the statement that
+/// waits without a budget cannot wait forever. An explicitly armed budget
+/// is never replaced: the fallback fills an empty cell and nothing else.
+/// Write-back into the cell is what keeps the wait bounded, and the
+/// cell is cleared when a connection is entered
+/// ([`clear_lock_wait`]), so a fallback bounds one operation's unarmed
+/// wait and is never inherited by the statement after it.
+fn keep_waiting(_count: i32) -> bool {
+    std::thread::sleep(Duration::from_millis(1));
+    let deadline = LOCK_DEADLINE.with(|deadline| {
+        if deadline.get().is_none() {
+            deadline.set(Some(deadline_after(WRITE_BUSY_TIMEOUT)));
+        }
+        deadline.get()
+    });
+    let Some(deadline) = deadline else {
+        return false;
+    };
+    std::time::Instant::now() < deadline
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        EntryRow, SqliteMemoryStore, access_count_column, category_from_name, category_name,
-        decode_entry, millis_to_time, time_to_millis,
+        EntryRow, LOCK_DEADLINE, SqliteMemoryStore, WRITE_BUSY_TIMEOUT, access_count_column,
+        arm_lock_wait, category_from_name, category_name, decode_entry, keep_waiting,
+        millis_to_time, restore_lock_wait, time_to_millis,
     };
     use crate::error::SqliteMemoryError;
     use loopctl::memory::consolidate::ConsolidationConfig;
@@ -1413,7 +1628,8 @@ mod tests {
     /// says less — a worker can take it and pause before that check — and
     /// a test that drops the future in that pause watches the worker decline
     /// at the first fence instead. Install before the worker exists: the
-    /// handler replaces the busy timeout, so it also bounds its own retries.
+    /// handler replaces the store's own, so it also bounds its own retries,
+    /// and a transaction's short stamp budget no longer applies to it.
     fn arm_write_lock_probe(conn: &std::sync::Mutex<rusqlite::Connection>) -> Arc<AtomicBool> {
         let waiting = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&waiting);
@@ -1776,7 +1992,12 @@ mod tests {
         let stored = runtime.block_on(SqliteMemoryStore::run_blocking(
             std::sync::Arc::clone(&store.conn),
             move |conn, abandoned| {
-                let Some(tx) = SqliteMemoryStore::write_lock_or_abandoned(conn, abandoned)? else {
+                let Some(tx) = SqliteMemoryStore::write_lock_or_abandoned(
+                    conn,
+                    abandoned,
+                    WRITE_BUSY_TIMEOUT,
+                )?
+                else {
                     return Err(SqliteMemoryError::Worker("unreachable".into()));
                 };
                 // The caller lets go exactly here: the check has passed
@@ -2647,5 +2868,363 @@ mod tests {
             "a fold the older consolidator made is not this version's to undo"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_retrieval_under_a_held_write_lock_answers_without_waiting_out_the_write_timeout() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (dir, path) = scratch_dir("retrieval-held-lock");
+        let store = SqliteMemoryStore::open(&path).unwrap();
+        runtime
+            .block_on(store.store(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "content a writer is holding",
+            )))
+            .unwrap();
+        let saboteur = rusqlite::Connection::open(&path).unwrap();
+        saboteur.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = std::time::Instant::now();
+        let hits = runtime
+            .block_on(store.retrieve("content a writer is holding", 5))
+            .unwrap();
+        let waited = started.elapsed();
+        assert_eq!(hits.len(), 1, "the read itself does not wait for a writer");
+        assert!(
+            waited < Duration::from_secs(1),
+            "the access stamps wait their own short timeout, not the store's five seconds: {waited:?}"
+        );
+        let stamps: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM access_stamps", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            stamps, 0,
+            "the stamp the retrieval could not file under the held lock is absent, the documented best-effort loss"
+        );
+        saboteur.execute_batch("ROLLBACK").unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_skipped_stamp_write_leaves_the_write_timeout_for_the_next_write() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (dir, path) = scratch_dir("stamp-timeout-restored");
+        let store = SqliteMemoryStore::open(&path).unwrap();
+        runtime
+            .block_on(store.store(MemoryEntry::new(MemoryCategory::Fact, "the first row")))
+            .unwrap();
+        let saboteur = rusqlite::Connection::open(&path).unwrap();
+        saboteur.execute_batch("BEGIN IMMEDIATE").unwrap();
+        runtime
+            .block_on(store.retrieve("the first row", 5))
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            saboteur.execute_batch("ROLLBACK").unwrap();
+        });
+        let started = std::time::Instant::now();
+        runtime
+            .block_on(store.store(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "after the skipped stamp",
+            )))
+            .expect("the write waits for the lock with the store's own timeout, not the stamps'");
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(250),
+            "the write sat out the holder rather than failing on the stamp timeout: {waited:?}"
+        );
+        releaser.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lock_wait_ends_when_its_budget_passes_and_the_next_one_is_fresh() {
+        let (dir, path) = scratch_dir("lock-budget");
+        let store = SqliteMemoryStore::open(&path).unwrap();
+        let saboteur = rusqlite::Connection::open(&path).unwrap();
+        saboteur.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let flag = AtomicBool::new(false);
+        let mut conn = store.conn.lock().unwrap();
+        let started = std::time::Instant::now();
+        let refused =
+            SqliteMemoryStore::write_lock_or_abandoned(&mut conn, &flag, Duration::from_millis(80))
+                .expect_err("a budget that passes under a holder refuses the lock");
+        let waited = started.elapsed();
+        assert!(
+            matches!(refused, SqliteMemoryError::Busy(_)),
+            "the refusal is the store's own busy error: {refused:?}"
+        );
+        assert!(
+            waited >= Duration::from_millis(70) && waited < Duration::from_secs(2),
+            "the wait lasted about its budget, not the five-second default: {waited:?}"
+        );
+        drop(conn);
+        std::thread::sleep(Duration::from_millis(20));
+        saboteur.execute_batch("ROLLBACK").unwrap();
+        let mut conn = store.conn.lock().unwrap();
+        let started = std::time::Instant::now();
+        SqliteMemoryStore::write_lock_or_abandoned(&mut conn, &flag, Duration::from_millis(80))
+            .expect("with the holder gone the lock is taken at once");
+        assert!(
+            started.elapsed() < Duration::from_millis(70),
+            "a fresh wait is never shortened by the budget before it: {:?}",
+            started.elapsed()
+        );
+        drop(conn);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_statement_outside_every_budget_waits_the_ordinary_timeout() {
+        // The budgeted wait before this one passed under the holder, so its
+        // deadline is in the past: a statement that arms nothing must not
+        // inherit it, or the holder's release 300 ms later would come too
+        // late for a wait that gave up at once.
+        let (dir, path) = scratch_dir("lock-default-budget");
+        let store = SqliteMemoryStore::open(&path).unwrap();
+        let saboteur = rusqlite::Connection::open(&path).unwrap();
+        saboteur.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let flag = AtomicBool::new(false);
+        let mut conn = store.conn.lock().unwrap();
+        SqliteMemoryStore::write_lock_or_abandoned(&mut conn, &flag, Duration::from_millis(80))
+            .expect_err("the first wait passes under the holder");
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            saboteur.execute_batch("ROLLBACK").unwrap();
+        });
+        let started = std::time::Instant::now();
+        conn.busy_timeout(Duration::from_millis(0))
+            .expect("a plain timeout installs");
+        conn.busy_handler(Some(keep_waiting))
+            .expect("and the store's handler is back");
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect("a statement with no deadline in force waits the holder out");
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(250),
+            "the wait ran to the holder's release, under the default budget: {waited:?}"
+        );
+        drop(tx);
+        drop(conn);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_refused_write_surfaces_as_busy_and_succeeds_once_the_holder_lets_go() {
+        use crate::error::SqliteMemoryError;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (dir, path) = scratch_dir("busy-variant");
+        let store = SqliteMemoryStore::open(&path).unwrap();
+        let saboteur = rusqlite::Connection::open(&path).unwrap();
+        saboteur.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let flag = AtomicBool::new(false);
+        let mut conn = store.conn.lock().unwrap();
+        let refused =
+            SqliteMemoryStore::write_lock_or_abandoned(&mut conn, &flag, Duration::from_millis(80))
+                .expect_err("the holder keeps the lock past the budget");
+        drop(conn);
+        assert!(
+            matches!(&refused, SqliteMemoryError::Busy(message) if message.contains("locked")),
+            "contention is its own variant, naming the lock: {refused:?}"
+        );
+        let crossed: loopctl::error::LoopError = refused.into();
+        assert!(
+            matches!(
+                &crossed,
+                loopctl::error::LoopError::MemoryBusy { backend } if backend == "loopctl-sqlite"
+            ),
+            "and across the trait boundary a host matches the variant, not a string: {crossed:?}"
+        );
+        assert!(
+            serde_json::to_string(&crossed)
+                .expect("the error serializes")
+                .contains("MemoryBusy"),
+            "the variant's name rides its serialized form"
+        );
+        saboteur.execute_batch("ROLLBACK").unwrap();
+        let mut entry = MemoryEntry::new(MemoryCategory::Fact, "written after the holder let go");
+        entry.id = Uuid::new_v4();
+        let id = entry.id;
+        runtime.block_on(store.store(entry)).unwrap();
+        let hits = runtime
+            .block_on(store.retrieve("after the holder let go", 5))
+            .unwrap();
+        assert_eq!(
+            hits.iter().filter(|hit| hit.id == id).count(),
+            1,
+            "the store is intact: the same operation succeeds once the lock is free"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_wait_that_arms_nothing_gets_one_fallback_deadline_and_keeps_it() {
+        restore_lock_wait(None);
+        assert!(
+            keep_waiting(0),
+            "the first retry of an unbudgeted wait keeps waiting"
+        );
+        let first = LOCK_DEADLINE
+            .with(std::cell::Cell::get)
+            .expect("the handler stored its fallback in the cell, not in a copy");
+        let until = first.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            until <= WRITE_BUSY_TIMEOUT
+                && until > WRITE_BUSY_TIMEOUT.saturating_sub(Duration::from_secs(1)),
+            "bounded by the write timeout from the first retry: {until:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(keep_waiting(1), "a later retry keeps waiting");
+        let again = LOCK_DEADLINE.with(std::cell::Cell::get).expect("still set");
+        assert_eq!(
+            first, again,
+            "and the deadline is the one the first retry set, never recomputed, or the wait would never end"
+        );
+        restore_lock_wait(None);
+        assert!(
+            LOCK_DEADLINE.with(|deadline| deadline.get().is_none()),
+            "and restoring clears the fallback with the budget, so the next episode starts afresh"
+        );
+    }
+
+    #[test]
+    fn a_fallback_never_replaces_an_armed_budget() {
+        restore_lock_wait(None);
+        let previous = arm_lock_wait(Duration::from_millis(60));
+        assert!(previous.is_none(), "the cell was empty before arming");
+        assert!(keep_waiting(0));
+        let deadline = LOCK_DEADLINE
+            .with(std::cell::Cell::get)
+            .expect("a deadline is in force");
+        let until = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            until <= Duration::from_millis(60),
+            "the armed short budget stands; the fallback did not widen it to five seconds: {until:?}"
+        );
+        restore_lock_wait(None);
+    }
+
+    #[test]
+    fn each_bootstrap_statement_gets_its_own_lock_wait_budget() {
+        // `configure` runs its pragmas and DDL batches before the migration
+        // arms anything. Each one is armed with the full write budget and
+        // hands the thread's deadline back afterwards, so a statement that
+        // spent its wait cannot leave the next one an expired deadline to
+        // give up on at its first busy callback — which is what an unarmed
+        // statement inheriting the residue would do.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let expired = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("the clock reaches a second back");
+        restore_lock_wait(Some(expired));
+        let in_force = SqliteMemoryStore::bootstrap(&conn, |conn| {
+            let deadline = LOCK_DEADLINE.with(std::cell::Cell::get);
+            conn.execute_batch("CREATE TABLE probe (x INTEGER)")?;
+            Ok(deadline)
+        })
+        .expect("the statement runs");
+        let until = in_force
+            .expect("the statement runs under a budget of its own, not the expired residue")
+            .saturating_duration_since(std::time::Instant::now());
+        assert!(
+            until <= WRITE_BUSY_TIMEOUT
+                && until > WRITE_BUSY_TIMEOUT.saturating_sub(Duration::from_secs(1)),
+            "with the full write budget counted from now: {until:?}"
+        );
+        assert_eq!(
+            LOCK_DEADLINE.with(std::cell::Cell::get),
+            Some(expired),
+            "and the deadline the thread had is handed back once the statement answered"
+        );
+        restore_lock_wait(None);
+    }
+
+    #[test]
+    fn an_expired_fallback_never_reaches_the_next_operation() {
+        // The residue of an unarmed wait: keep_waiting writes its fallback
+        // into the cell, and no statement ends by clearing it. Left there it
+        // outlives the wait it was minted for, and the next unarmed
+        // statement on the thread — another connection's bootstrap CREATE, a
+        // PRAGMA, a count — reads an expired deadline and answers
+        // SQLITE_BUSY on its first callback. Entering a connection clears
+        // it, so the fallback bounds one operation and never the next.
+        let expired = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("the clock reaches a second back");
+        restore_lock_wait(Some(expired));
+        assert!(
+            !keep_waiting(0),
+            "premise: an expired deadline refuses the very first retry"
+        );
+
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        SqliteMemoryStore::configure(&mut conn).unwrap();
+        assert!(
+            LOCK_DEADLINE.with(std::cell::Cell::get).is_none(),
+            "a connection's bootstrap starts its own episode: another statement's expired deadline is not inherited"
+        );
+        drop(conn);
+
+        let store = SqliteMemoryStore::in_memory().unwrap();
+        restore_lock_wait(Some(expired));
+        assert_eq!(store.len(), 0, "the count runs a statement of its own");
+        assert!(
+            LOCK_DEADLINE.with(std::cell::Cell::get).is_none(),
+            "and clears the residue as it takes the connection"
+        );
+
+        // An operation on the blocking pool, on a pool of one worker thread:
+        // the residue one operation leaves there is the residue the next one
+        // finds, whichever thread that turns out to be.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let planted = runtime.block_on(SqliteMemoryStore::run_blocking(
+            Arc::clone(&store.conn),
+            move |_conn, _abandoned| {
+                restore_lock_wait(Some(expired));
+                Ok(())
+            },
+        ));
+        assert!(
+            planted.is_ok(),
+            "the residue is planted on the worker thread: {planted:?}"
+        );
+        let seen = runtime.block_on(SqliteMemoryStore::run_blocking(
+            Arc::clone(&store.conn),
+            |_conn, _abandoned| Ok(LOCK_DEADLINE.with(std::cell::Cell::get)),
+        ));
+        assert_eq!(
+            seen.expect("the second operation runs"),
+            None,
+            "an operation that takes the connection begins with no deadline of the last one's"
+        );
+
+        assert!(
+            keep_waiting(0),
+            "so a wait that starts afresh is given a fallback of its own rather than an expired one"
+        );
+        let fresh = LOCK_DEADLINE
+            .with(std::cell::Cell::get)
+            .expect("the handler stored its fallback");
+        let until = fresh.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            until <= WRITE_BUSY_TIMEOUT
+                && until > WRITE_BUSY_TIMEOUT.saturating_sub(Duration::from_secs(1)),
+            "bounded by the write timeout again, from this retry: {until:?}"
+        );
+        restore_lock_wait(None);
+        drop(runtime);
     }
 }

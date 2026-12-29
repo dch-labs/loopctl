@@ -1338,8 +1338,13 @@ fn refuse_uncarried(
 /// folding. Unused fields (`system`, `tools`) are omitted rather than
 /// sent empty — Anthropic's schema rejects an empty `tools` array, so
 /// the default no-tools request must not carry one. Messages with no
-/// parts are dropped: they would serialize to an empty content array
-/// the API rejects. The output budget comes from the client's
+/// parts, and messages that convert to no content — an assistant turn
+/// made only of provider events, which this path drops — are left out:
+/// an empty content array or string is one the API rejects. Provider
+/// events are never carried on this path whatever their source: Converse
+/// has no shape for a server-tool block, and a history written by the
+/// Messages API must not put one here. The output budget comes from the
+/// client's
 /// [`max_tokens`](BedrockClientBuilder::max_tokens) setting — models
 /// whose own cap is lower (Claude 3 Haiku and Sonnet at 4096) reject a
 /// budget above it, so configure it per client for those.
@@ -1349,7 +1354,15 @@ fn anthropic_body(request: &StreamRequest, max_tokens: u32) -> serde_json::Value
     let converted: Vec<serde_json::Value> = messages
         .iter()
         .filter(|m| !m.parts.is_empty())
-        .map(|m| crate::provider::anthropic::convert_message(m, false, None))
+        .map(|m| {
+            crate::provider::anthropic::convert_message(
+                m,
+                false,
+                None,
+                crate::provider::anthropic::ProviderEvents::Drop,
+            )
+        })
+        .filter(|converted| !crate::provider::anthropic::content_is_empty(converted))
         .collect();
     let mut body = serde_json::json!({
         "anthropic_version": "bedrock-2023-05-31",
@@ -1393,6 +1406,7 @@ fn converse_body(request: &StreamRequest, max_tokens: u32) -> serde_json::Value 
         .iter()
         .filter(|m| !m.parts.is_empty())
         .map(|m| converse_message(m))
+        .filter(|converted| !crate::provider::anthropic::content_is_empty(converted))
         .collect();
     let mut body = serde_json::json!({
         "messages": converted,
@@ -1441,7 +1455,9 @@ fn converse_body(request: &StreamRequest, max_tokens: u32) -> serde_json::Value 
 /// stream emitter reads is flat — `text`/`signature`/`redactedContent`
 /// — but that flatness belongs to `ReasoningContentBlockDelta`, not to
 /// the block; the two must not be confused.) Image parts are not
-/// supported on this path, matching the sibling providers.
+/// supported on this path, matching the sibling providers, and a provider
+/// event is dropped: this wire forwards no provider tool, so it carries
+/// none of their blocks back either.
 fn converse_message(message: &crate::message::Message) -> serde_json::Value {
     let role = if message.role == crate::message::Role::Assistant {
         "assistant"
@@ -1503,7 +1519,8 @@ fn converse_message(message: &crate::message::Message) -> serde_json::Value {
                     super::record_reasoning_skip();
                 }
             }
-            crate::message::MessagePart::Image { .. }
+            crate::message::MessagePart::ProviderEvent { .. }
+            | crate::message::MessagePart::Image { .. }
             | crate::message::MessagePart::Document { .. } => {}
         }
     }
@@ -3378,6 +3395,82 @@ mod tests {
             serde_json::json!([{ "text": "sys" }]),
             "converse puts system as a list of text blocks"
         );
+    }
+
+    #[test]
+    fn the_anthropic_path_drops_every_provider_event_and_the_message_it_empties() {
+        // A history written by the Messages API carries server-tool blocks as
+        // provider events. Converse has no shape for one, and the Anthropic
+        // path through Bedrock has no contract to replay one, so no event
+        // reaches the wire whatever its source — and an assistant turn made
+        // only of events is not sent as an empty message either.
+        let event = |provider: &str, kind: &str| {
+            crate::message::MessagePart::provider_event(
+                provider,
+                kind,
+                serde_json::json!({ "type": kind, "id": "srvtoolu_1", "input": { "query": "rust" } }),
+            )
+        };
+        let only_events = Message::new(
+            crate::message::Role::Assistant,
+            vec![
+                event("anthropic", "server_tool_use"),
+                event("anthropic", "web_search_tool_result"),
+                event("openai", "url_citation"),
+            ],
+        );
+        let text_and_event = Message::new(
+            crate::message::Role::Assistant,
+            vec![
+                event("anthropic", "server_tool_use"),
+                MessagePart::text("the answer"),
+            ],
+        );
+        let request = StreamRequest {
+            messages: vec![Message::user("what is rust?"), only_events, text_and_event],
+            system: None,
+            tools: None,
+        };
+        let body = anthropic_body(&request, BUDGET);
+        let wire = body["messages"].as_array().expect("messages is an array");
+        assert_eq!(
+            wire.len(),
+            2,
+            "the event-only turn is not sent at all: {wire:?}"
+        );
+        assert_eq!(wire[0]["content"], "what is rust?");
+        assert_eq!(
+            wire[1],
+            serde_json::json!({ "role": "assistant", "content": "the answer" }),
+            "the text beside an event survives, and the event does not"
+        );
+        assert!(
+            !body.to_string().contains("srvtoolu_1"),
+            "no server-tool block from history reaches Bedrock's Anthropic path"
+        );
+    }
+
+    #[test]
+    fn the_converse_path_drops_a_turn_made_only_of_provider_events() {
+        let request = StreamRequest {
+            messages: vec![
+                Message::user("what is rust?"),
+                Message::new(
+                    crate::message::Role::Assistant,
+                    vec![crate::message::MessagePart::provider_event(
+                        "anthropic",
+                        "server_tool_use",
+                        serde_json::json!({ "type": "server_tool_use", "id": "srvtoolu_1" }),
+                    )],
+                ),
+            ],
+            system: None,
+            tools: None,
+        };
+        let body = converse_body(&request, BUDGET);
+        let wire = body["messages"].as_array().expect("messages is an array");
+        assert_eq!(wire.len(), 1, "the event-only turn is not sent: {wire:?}");
+        assert_eq!(wire[0]["content"][0]["text"], "what is rust?");
     }
 
     #[test]

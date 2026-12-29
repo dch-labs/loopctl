@@ -384,11 +384,11 @@ async fn test_replay_miss_names_the_request_and_the_kind() {
 
     let real_key = expect_miss(
         replay.send(chat_request("{}")).await,
-        "a request carrying the real key is no route: the recording never held it",
+        "a request carrying the real key misses: the recording holds the scrub dummy",
     );
     let text = real_key.to_string();
     assert!(
-        text.contains("no route") && text.contains("key=…") && !text.contains("AIzaRealKey"),
+        text.contains("query mismatch") && text.contains("key=…") && !text.contains("AIzaRealKey"),
         "whichever way a request misses, no query value reaches the message: {text}"
     );
 
@@ -1011,9 +1011,13 @@ async fn test_a_miss_message_elides_every_query_value_whatever_its_name() {
                 "{}",
             ))
             .await,
-        "a recorded pair carried with another value is no route",
+        "a recorded sensitive pair carried with the host's real key is a query mismatch",
     );
     let text = miss.to_string();
+    assert!(
+        text.contains("(query mismatch)") && text.contains("\"key\" query pair differs"),
+        "the miss names the pair the host has to change, and the kind says why: {text}"
+    );
     assert!(
         text.contains("?alt=…&key=…&note=…&%2561pi_key=…") && !text.contains("alt=sse"),
         "every pair is named, in order, with its value elided: {text}"
@@ -1024,6 +1028,121 @@ async fn test_a_miss_message_elides_every_query_value_whatever_its_name() {
             "no query value reaches the message, not even {value:?}: {text}"
         );
     }
+}
+
+#[tokio::test]
+async fn test_a_real_credential_in_a_scrubbed_pair_misses_by_name_and_the_dummy_replays() {
+    // The scrub replaces a sensitive pair's value with the dummy before a
+    // cassette is written, so a replay client must send the dummy there, not
+    // its real key. A host that sends the real key used to get "no route"
+    // with nothing pointing at the convention; the miss now names the pair.
+    let directory = scratch();
+    let path = directory.path().join("openai").join("dummy.yaml");
+    let recorder = Recorder::new("openai");
+    recorder
+        .record(
+            &chat_request("{}"),
+            200,
+            &[Header::new("content-type", "text/event-stream")],
+            b"ok",
+        )
+        .expect("the recording holds the scrubbed key");
+    recorder.write(&path).expect("a clean cassette writes");
+    let cassette = CassetteFile::read(&path).expect("the cassette reads back");
+    assert!(
+        cassette.interactions[0]
+            .when
+            .query_param
+            .as_deref()
+            .is_some_and(|pairs| pairs
+                .iter()
+                .any(|pair| pair.name == "key" && pair.value == CASSETTE_KEY)),
+        "the fixture holds the dummy, which is the convention the miss has to teach"
+    );
+    let replay = ReplayTransport::from_path(&path).expect("the cassette reads back");
+
+    let miss = expect_miss(
+        replay
+            .send(post(
+                "https://api.openai.com/v1/chat/completions?key=sk-RealKey0123456789&alt=sse",
+                &[("content-type", "application/json"), ("accept", "*/*")],
+                "{}",
+            ))
+            .await,
+        "the real key where the cassette holds the dummy misses",
+    );
+    let text = miss.to_string();
+    assert!(
+        text.contains("cassette miss (query mismatch)")
+            && text.contains("\"key\" query pair differs"),
+        "the miss is the dedicated kind naming the pair: {text}"
+    );
+    assert!(
+        text.contains("replay clients send the dummy in that pair") && !text.contains("sk-RealKey"),
+        "and it states the convention without the credential: {text}"
+    );
+
+    let mut served = replay
+        .send(replay_request("{}"))
+        .await
+        .expect("the dummy the replay client sends is what the cassette holds");
+    assert_eq!(served.status, 200, "and the exchange replays");
+    read_body(&mut served).await;
+
+    let other = expect_miss(
+        replay
+            .send(post(
+                "https://api.openai.com/v1/chat/completions?key=cassette-key&model=other",
+                &[
+                    ("authorization", "Bearer anything"),
+                    ("content-type", "application/json"),
+                    ("accept", "*/*"),
+                ],
+                "{}",
+            ))
+            .await,
+        "a recorded non-sensitive pair carried with another value is still no route",
+    );
+    assert!(
+        !other.to_string().contains("query mismatch") && other.to_string().contains("no route"),
+        "a pair the scrub never touches is a different request, not a credential in the wrong spelling: {other}"
+    );
+
+    let edited = directory.path().join("openai").join("edited.yaml");
+    let mut hand_edited = CassetteFile::read(&path).expect("the cassette reads back");
+    for pair in hand_edited.interactions[0]
+        .when
+        .query_param
+        .iter_mut()
+        .flatten()
+    {
+        if pair.name == "key" {
+            pair.value = "a-value-the-scrub-never-writes".to_string();
+        }
+    }
+    hand_edited.to_yaml().expect("serializes");
+    std::fs::write(&edited, hand_edited.to_yaml().expect("serializes"))
+        .expect("the hand-edited cassette writes");
+    let edited_replay = ReplayTransport::from_path(&edited).expect("the cassette reads back");
+    let not_dummy = expect_miss(
+        edited_replay
+            .send(post(
+                "https://api.openai.com/v1/chat/completions?key=cassette-key&alt=sse",
+                &[
+                    ("authorization", "Bearer anything"),
+                    ("content-type", "application/json"),
+                    ("accept", "*/*"),
+                ],
+                "{}",
+            ))
+            .await,
+        "the dummy against a recording that holds some other value misses",
+    );
+    assert!(
+        not_dummy.to_string().contains("no route")
+            && !not_dummy.to_string().contains("query mismatch"),
+        "only a recording that holds the dummy teaches the dummy: a sensitive name with any other value is a different request: {not_dummy}"
+    );
 }
 
 #[tokio::test]
@@ -1347,6 +1466,7 @@ async fn test_from_env_is_off_by_default_and_replay_without_inner() {
         ("replay", Some("replay")),
         ("record", Some("record")),
         ("record-capped", Some("record")),
+        ("record-default-capped", Some("record")),
         ("replay-strict-origin", Some("replay")),
     ] {
         let mut child = std::process::Command::new(
@@ -1456,6 +1576,36 @@ async fn from_env_case(case: &str) {
             assert!(
                 !live.exists(),
                 "the response passed the cap, so the automatic recorder published nothing"
+            );
+        }
+        "record-default-capped" => {
+            // A host that turned the switch on and set no cap records under
+            // the switch's default. The default is generous, so the proof
+            // that it reached the transport is the explicit cap beside it:
+            // the same code path resolves the one the host set, and this
+            // case pins that an ordinary response records whole under the
+            // default rather than being refused as past it.
+            let live = directory.path().join("openai").join("default-capped.yaml");
+            let transport = Cassette::from_env_with(
+                &live,
+                Some(sse_carrier(sse_chunks())),
+                CassetteOptions::default(),
+            )
+            .expect("record wraps the inner transport")
+            .expect("and yields one");
+            let mut response = transport
+                .send(chat_request("{}"))
+                .await
+                .expect("the inner carrier answers");
+            read_body(&mut response).await;
+            drop(response);
+            drop(transport);
+            let published = CassetteFile::read(&live)
+                .expect("an ordinary response records under the default cap");
+            assert_eq!(
+                published.interactions.len(),
+                1,
+                "the default is a bound, not a refusal of everything"
             );
         }
         "replay-strict-origin" => {
@@ -1754,7 +1904,10 @@ async fn test_a_session_whose_every_exchange_was_refused_retires_the_earlier_cas
     // recorder used to publish nothing and leave the path alone — so the
     // earlier cassette replayed as this run's. A session that reached the
     // provider and captured nothing usable retires it like any failed
-    // publication.
+    // publication. A binary body is not a secret, so the retirement moves
+    // the earlier cassette aside instead of deleting it, and the refused
+    // session's account lands beside it: the path is cleared, replay
+    // misses, and the operator can still read both.
     let directory = scratch();
     let path = directory.path().join("openai").join("all_refused.yaml");
     let earlier = Recorder::new("openai");
@@ -1783,6 +1936,40 @@ async fn test_a_session_whose_every_exchange_was_refused_retires_the_earlier_cas
     assert!(
         !path.exists(),
         "the earlier cassette is not left to replay as a run that captured nothing usable"
+    );
+    let artifacts: Vec<std::path::PathBuf> =
+        std::fs::read_dir(path.parent().expect("the directory"))
+            .expect("the directory lists")
+            .map(|entry| entry.expect("each entry reads").path())
+            .filter(|candidate| candidate.to_string_lossy().contains("all_refused."))
+            .collect();
+    let stale = artifacts
+        .iter()
+        .find(|candidate| candidate.to_string_lossy().contains(".stale."))
+        .expect("the earlier cassette survives under a stale name stamped for the attempt");
+    let kept = CassetteFile::read(stale).expect("the stale copy is the cassette");
+    assert_eq!(
+        kept.interactions.len(),
+        1,
+        "yesterday's fixture is not lost to a transient, non-secret refusal"
+    );
+    let account_path = artifacts
+        .iter()
+        .find(|candidate| candidate.to_string_lossy().contains(".refused."))
+        .expect("the refused account sits beside it, stamped for the same attempt");
+    let refused = CassetteFile::read(account_path)
+        .expect_err("the account is marked as one, and no reader takes it for a cassette");
+    assert!(
+        matches!(
+            &refused,
+            loopctl::cassette::CassetteError::IncompleteCapture { refused: 1 }
+        ),
+        "refused by name, with the count it was written for: {refused:?}"
+    );
+    let text = std::fs::read_to_string(account_path).expect("the account reads");
+    assert!(
+        text.contains("interactions: []"),
+        "every exchange was refused, so the account records nothing — but it exists: {text}"
     );
 }
 
@@ -2918,6 +3105,57 @@ async fn test_an_unpolled_replay_answer_is_not_spent() {
     let exhausted = expect_miss(
         sequential.send(replay_request("{}")).await,
         "the sequence is spent, so the next identical request misses",
+    );
+    assert!(
+        exhausted.to_string().contains("already been served"),
+        "the miss names the spent sequence: {exhausted}"
+    );
+}
+
+#[tokio::test]
+async fn test_a_sequential_answer_whose_body_is_dropped_unread_stays_spent() {
+    let directory = scratch();
+    let path = directory.path().join("openai").join("two-answers.yaml");
+    let recorder = Recorder::new("openai");
+    let json = [Header::new("content-type", "application/json")];
+    recorder
+        .record(
+            &chat_request("{}"),
+            429,
+            &json,
+            br#"{"error":"rate limited"}"#,
+        )
+        .expect("the first exchange records");
+    recorder
+        .record(&chat_request("{}"), 200, &json, br#"{"ok":true}"#)
+        .expect("the second exchange records");
+    recorder.write(&path).expect("the cassette writes");
+    let sequential = ReplayTransport::from_path(&path)
+        .expect("the cassette reads back")
+        .with_policy(ReplayPolicy::Sequential);
+
+    // Taken is final: the send was polled, so the lookup ran and the first
+    // answer was taken, and dropping the response without reading its body
+    // cannot put it back — the recording made one answer per attempt, and
+    // a retry layer consumes exactly that many, read or not.
+    let unread = sequential
+        .send(replay_request("{}"))
+        .await
+        .expect("the first send serves");
+    assert_eq!(unread.status, 429);
+    drop(unread);
+    let mut second = sequential
+        .send(replay_request("{}"))
+        .await
+        .expect("the next identical request walks on to the second answer");
+    assert_eq!(
+        second.status, 200,
+        "the unread first answer is not served again"
+    );
+    read_body(&mut second).await;
+    let exhausted = expect_miss(
+        sequential.send(replay_request("{}")).await,
+        "two attempts spent two answers, read or not",
     );
     assert!(
         exhausted.to_string().contains("already been served"),

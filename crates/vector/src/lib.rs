@@ -9,6 +9,7 @@
 //! |---|---|---|
 //! | [`LinearVectorIndex`](https://docs.rs/loopctl/latest/loopctl/memory/vector/struct.LinearVectorIndex.html) | in-process, exact | The loopctl default: brute-force cosine, zero services, always right. |
 //! | [`HnswIndex`](https://docs.rs/loopctl-hnsw) | in-process, ANN | Millions of vectors in RAM at ~90%+ recall; the `loopctl-hnsw` companion. |
+//! | [`SqliteVectorIndex`](https://docs.rs/loopctl-sqlite/latest/loopctl_sqlite/vector/struct.SqliteVectorIndex.html) | one file, exact | Vectors and ids in a local SQLite database through the embedded `sqlite-vec` extension — durable across restarts, no service, exact cosine; the `loopctl-sqlite` companion's `sqlite-vec` feature. |
 //! | [`QdrantIndex`](https://docs.rs/loopctl-vector/latest/loopctl_vector/qdrant/struct.QdrantIndex.html) | server | The dedicated vector DB — memory shared across sessions and hosts, self-hosted or cloud. |
 //! | [`PgVectorIndex`](https://docs.rs/loopctl-vector/latest/loopctl_vector/pgvector/struct.PgVectorIndex.html) | your Postgres | One table in the database most teams already run and back up; zero new infrastructure. |
 //!
@@ -257,8 +258,13 @@ struct RemoteCount {
     /// answer is this figure plus this client's own deltas.
     base: std::sync::atomic::AtomicUsize,
 
-    /// Ids this client has added and not removed, plus ids it removed
-    /// without ever adding them (foreign removes), each tagged.
+    /// The client's per-id bookkeeping under one lock: every id this client
+    /// touched, tagged with the state its last change left it in.
+    ///
+    /// Holds the ids this client added and has not removed, and the ids it
+    /// removed without ever adding them (foreign removes) — the [`Known`]
+    /// tag decides whether the next change under an id moves the count. Ids
+    /// the client never touched never enter the map.
     known: std::sync::Mutex<std::collections::HashMap<Uuid, Known>>,
 }
 
@@ -275,8 +281,11 @@ enum Known {
     /// A later `add` under the same id is a replace — no delta.
     Added,
 
-    /// Absent — this client removed it (or never added it); re-adding
-    /// counts anew.
+    /// Absent as far as this client knows: it removed the id, or it removed
+    /// a row it never added (a foreign remove).
+    ///
+    /// A later `add` under the id counts anew, and a repeated `remove` is
+    /// the no-op the trait promises — the tag is what decides both.
     Removed,
 }
 

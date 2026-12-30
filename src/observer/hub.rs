@@ -653,6 +653,7 @@ mod tests {
         hub.on_attempt_reset(&AttemptResetContext {
             turn: 0,
             attempt: 2,
+            cause: crate::observer::AttemptResetCause::Transport,
         });
         hub.on_text_delta(&TextDeltaContext {
             turn: 0,

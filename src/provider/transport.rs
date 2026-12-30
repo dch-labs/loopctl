@@ -19,7 +19,7 @@
 
 use futures::StreamExt;
 
-use crate::api::error::ApiError;
+use crate::api::error::{ApiError, TIMED_OUT_PREFIX};
 use crate::transport::{
     BoxSendFuture, Header, HttpTransport, Method, TransportRequest, TransportResponse,
 };
@@ -124,21 +124,6 @@ fn apply_header(builder: reqwest::RequestBuilder, header: &Header) -> reqwest::R
     builder.header(header.name.as_str(), header.value.as_str())
 }
 
-/// How a transport failure that was the request's deadline names itself.
-///
-/// The one transport failure a caller may need to tell from the rest — the
-/// context probe labels its failures `timeout` or `http` — rides in the
-/// message, since [`ApiError::http`] carries nothing else; the prefix is
-/// this crate's own, so it does not depend on how the carrier words a
-/// timeout.
-pub(super) const TIMED_OUT_PREFIX: &str = "request timed out";
-
-/// Whether a transport failure is the request's own deadline elapsing.
-#[cfg_attr(not(feature = "openai"), allow(dead_code))]
-pub(super) fn is_timeout(error: &ApiError) -> bool {
-    matches!(error, ApiError::Http(message, _) if message.starts_with(TIMED_OUT_PREFIX))
-}
-
 /// The carrier's failure as the plain text the wire produced.
 ///
 /// The error enum's `Display` prefixes every variant (`HTTP error: …`),
@@ -199,8 +184,12 @@ fn transport_failure(error: &reqwest::Error) -> ApiError {
 /// received value travels with it. The headers are listed in the order the
 /// header map holds them — a name's values together, not where each sat on
 /// the wire — so the wire's own sequence is not kept. A chunk that fails
-/// to read surfaces as the transport-level [`ApiError::http`] its item
-/// carries.
+/// to read is classified the way a failed send is: the carrier's own
+/// words, with the crate's timeout prefix in front when the request's
+/// deadline is what elapsed, and logged as a transport failure the way a
+/// send's is — so a deadline that fires while the body streams reads
+/// `request timed out: …` and answers [`ApiError::is_timeout`], where the raw
+/// decode error named neither.
 fn split_response(response: reqwest::Response) -> TransportResponse {
     let status = response.status().as_u16();
     let headers = response
@@ -209,9 +198,11 @@ fn split_response(response: reqwest::Response) -> TransportResponse {
         .filter_map(|(name, value)| seam_header(name.as_str(), value))
         .collect();
     let body = response.bytes_stream().map(|chunk| {
-        chunk
-            .map(|bytes| bytes.to_vec())
-            .map_err(|error| ApiError::http(error.to_string()))
+        chunk.map(|bytes| bytes.to_vec()).map_err(|error| {
+            let failure = transport_failure(&error);
+            log_transport_failure(&failure.to_string());
+            failure
+        })
     });
     TransportResponse {
         status,
@@ -523,7 +514,7 @@ mod tests {
         assert!(matches!(error, ApiError::Http(..)), "{error}");
         assert_eq!(error.http_status(), None, "no answer means no status");
         assert!(
-            !is_timeout(&error),
+            !error.is_timeout(),
             "a refused connection is not the deadline: {error}"
         );
         assert_eq!(
@@ -564,10 +555,66 @@ mod tests {
             .expect("the deadline fires");
         hold.abort();
         assert!(matches!(error, ApiError::Http(..)), "{error}");
-        assert!(is_timeout(&error), "the deadline names itself: {error}");
+        assert!(error.is_timeout(), "the deadline names itself: {error}");
         assert!(
             error.to_string().contains("timed out"),
             "reqwest names the timeout: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_deadline_that_fires_while_the_body_streams_names_the_timeout() {
+        // The carrier's total timeout covers the body as well as the send,
+        // and reqwest reports a timeout that fires there as a decode failure
+        // whose own words say nothing about a deadline. The body's errors go
+        // through the same classification the send's do, so a deadline that
+        // fires mid-stream reads `request timed out: …` and answers
+        // `is_timeout` rather than passing for a corrupt body.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            drop(sock.read(&mut buf).await);
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            sock.write_all(b"data: one\n\n").await.unwrap();
+            sock.flush().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let response = ReqwestTransport::new(reqwest::Client::new())
+            .send(TransportRequest {
+                method: Method::Post,
+                url: format!("http://{addr}/v1/messages"),
+                headers: Vec::new(),
+                body: b"{}".to_vec(),
+                deadline: Some(Duration::from_millis(100)),
+            })
+            .await
+            .expect("the response head arrives before the deadline fires");
+        let mut body = response.body;
+        let mut failure = None;
+        while let Some(item) = body.next().await {
+            if let Err(error) = item {
+                failure = Some(error);
+                break;
+            }
+        }
+        hold.abort();
+        let error = failure.expect("the held-open body fails at the deadline");
+        assert!(
+            matches!(
+                &error,
+                ApiError::Http(message, _) if message.starts_with("request timed out")
+            ),
+            "the body's deadline names itself the way a send's does: {error}"
+        );
+        assert!(
+            error.is_timeout(),
+            "and answers the timeout question the probe asks: {error}"
         );
     }
 }

@@ -564,6 +564,16 @@ pub const MAX_REQUEST_ID_CHARS: usize = 256;
 /// before they can reach error text or an accessor.
 pub const MAX_RATE_LIMIT_VALUE_CHARS: usize = 128;
 
+/// How a transport failure that was the request's own deadline names itself.
+///
+/// [`ApiError::is_timeout`] reads it, and the reqwest carrier writes it in
+/// front of the carrier's own words when
+/// [`TransportRequest::deadline`](crate::transport::TransportRequest::deadline)
+/// is what elapsed — in the send and while the body is still streaming
+/// alike. The prefix is this crate's own, so the answer does not depend on
+/// how a carrier words a timeout.
+pub(crate) const TIMED_OUT_PREFIX: &str = "request timed out";
+
 /// Bound one header value for storage: trimmed, empty-reads-as-`None`,
 /// cut at `max` **characters** on a `char` boundary.
 ///
@@ -992,6 +1002,30 @@ impl ApiError {
                     | ErrorCode::HttpResponseError
             ),
         }
+    }
+
+    /// Whether this failure is the request's own deadline elapsing.
+    ///
+    /// Answers `true` for an [`Http`](Self::Http) failure carrying the
+    /// crate's own `request timed out` prefix — the failure the reqwest
+    /// carrier builds when a request's
+    /// [`deadline`](crate::transport::TransportRequest::deadline) cuts an
+    /// exchange, whether the send never answered or the body was still
+    /// streaming — and `false` for every other failure. A host that puts a
+    /// deadline on a streaming request reads it to tell a retry that will
+    /// die at the same mark from one that may yet succeed.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use loopctl::api::error::ApiError;
+    /// let cut = ApiError::http("request timed out: decode failed");
+    /// assert!(cut.is_timeout());
+    /// assert!(!ApiError::http("connection refused").is_timeout());
+    /// ```
+    #[must_use]
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Http(msg, _) if msg.starts_with(TIMED_OUT_PREFIX))
     }
 
     /// `true` for rate-limit-class errors.

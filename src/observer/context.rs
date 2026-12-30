@@ -821,11 +821,63 @@ pub struct ThinkingDeltaContext {
     pub delta: String,
 }
 
+/// Why the stream handler is starting a new attempt.
+///
+/// Carried on [`AttemptResetContext::cause`] so an observer can tell what
+/// ended the attempt a reset discards: the transport ladder re-sending
+/// after a failure that is not the request's own deadline, a stream that
+/// ended without its terminal event, the rate-limit ladder re-sending after
+/// a 429/503/529 answer, or the request's own deadline elapsing — which
+/// cuts a healthy stream at the same mark on every retry.
+///
+/// # Examples
+///
+/// ```
+/// use loopctl::observer::AttemptResetCause;
+///
+/// let cause = AttemptResetCause::RequestDeadline;
+/// assert_ne!(cause, AttemptResetCause::Transport);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AttemptResetCause {
+    /// The transport ladder is re-sending after a failure that is not the
+    /// request's own deadline.
+    ///
+    /// A carrier error — the "connection lost" a host reads it as — a
+    /// stream event that would not accumulate, or the handler's own
+    /// per-event timeout elapsing.
+    Transport,
+
+    /// The stream ended without the provider's terminal event.
+    ///
+    /// The `MessageStop` never arrived, so what did arrive may be a
+    /// cut-off answer; the retry replays the whole stream.
+    Truncated,
+
+    /// The rate-limit ladder is re-sending after a 429, 503 or 529 answer.
+    ///
+    /// The re-send honours the server's `Retry-After` where one came and
+    /// draws on [`RateLimitConfig`](crate::stream::RateLimitConfig)'s budget
+    /// rather than the transport ladder's.
+    RateLimited,
+
+    /// The request's own deadline elapsed.
+    ///
+    /// The carrier reported the failure as
+    /// [`ApiError::is_timeout`](crate::api::error::ApiError::is_timeout):
+    /// the attempt died at a deadline the next attempt would carry too, and
+    /// a turn whose every attempt died this way skips the non-streaming
+    /// fallback rather than spending one more deadline on it.
+    RequestDeadline,
+}
+
 /// Context for [`LoopObserver::on_attempt_reset`](crate::observer::LoopObserver::on_attempt_reset).
 ///
 /// Fired once before the first event of each retried stream attempt — never
 /// before the first attempt — telling delta-buffering observers to discard
-/// the failed attempt's partial text/thinking for the same turn. The cue
+/// the failed attempt's partial text/thinking for the same turn, and
+/// carrying the [`cause`](Self::cause) the handler is re-sending for. The cue
 /// covers retries only: it never fires after a final stream failure or for
 /// a non-streaming fallback, which surface through `on_stream_failure` /
 /// `on_response` instead.
@@ -833,11 +885,16 @@ pub struct ThinkingDeltaContext {
 /// # Examples
 ///
 /// ```
-/// use loopctl::observer::AttemptResetContext;
+/// use loopctl::observer::{AttemptResetCause, AttemptResetContext};
 ///
-/// let ctx = AttemptResetContext { turn: 0, attempt: 2 };
+/// let ctx = AttemptResetContext {
+///     turn: 0,
+///     attempt: 2,
+///     cause: AttemptResetCause::Transport,
+/// };
 /// assert_eq!(ctx.turn, 0);
 /// assert_eq!(ctx.attempt, 2);
+/// assert_eq!(ctx.cause, AttemptResetCause::Transport);
 /// ```
 #[derive(Debug, Clone)]
 pub struct AttemptResetContext {
@@ -853,6 +910,13 @@ pub struct AttemptResetContext {
     /// `2`. A turn's resets are consecutive from the handler's retry
     /// ladder.
     pub attempt: usize,
+
+    /// What ended the attempt this reset discards.
+    ///
+    /// The handler's own reason for re-sending — see
+    /// [`AttemptResetCause`] — so an observer can word the reset it shows
+    /// from what happened rather than assuming a lost connection.
+    pub cause: AttemptResetCause,
 }
 
 /// Context for [`LoopObserver::on_gate_decision`](crate::observer::LoopObserver::on_gate_decision).

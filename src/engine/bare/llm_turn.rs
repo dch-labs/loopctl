@@ -717,12 +717,12 @@ impl<C: ApiClient> BareLoop<C> {
                         self.dispatch_stream_event(&ev, &mut accumulator, &mut stop_reason)?;
                     partial_text_bytes = partial_text_bytes.saturating_add(dispatched);
                 }
-                HandlerEvent::AttemptReset => {
+                HandlerEvent::AttemptReset { cause } => {
                     accumulator = StreamAccumulator::new();
                     stop_reason = StreamStopReason::EndTurn;
                     attempt = attempt.saturating_add(1);
                     partial_text_bytes = 0;
-                    self.notify_attempt_reset(attempt);
+                    self.notify_attempt_reset(attempt, cause);
                 }
                 HandlerEvent::Fallback {
                     message,

@@ -693,7 +693,7 @@ impl OpenAiClient {
                 None
             }
             Err(error) => {
-                let kind = if super::transport::is_timeout(&error) {
+                let kind = if error.is_timeout() {
                     "timeout"
                 } else {
                     "http"

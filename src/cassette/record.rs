@@ -251,7 +251,13 @@ fn staging_name(target: &Path) -> PathBuf {
 /// staging entry is removed once the link is in place, best effort: a
 /// filesystem that refuses the removal leaves a complete copy beside the
 /// account, which is a name the allocator counts as taken and nothing a
-/// reader mistakes for a cassette. Answers whether the account is published.
+/// reader mistakes for a cassette. A filesystem that cannot hard-link at all
+/// fails the link as a taken name does: removal of the staging entry is
+/// attempted, best effort, so a filesystem that refuses that removal too
+/// leaves the complete `<account>.partial` behind — a name the allocator
+/// counts as taken and nothing a reader mistakes for a cassette. No account
+/// is published either way, and the refusal stands alone. Answers whether
+/// the account is published.
 fn publish_account(target: &Path, yaml: &[u8]) -> bool {
     let staging = staging_name(target);
     let Ok(account) = OpenOptions::new()
@@ -276,10 +282,10 @@ fn publish_account(target: &Path, yaml: &[u8]) -> bool {
 ///
 /// The second half of publishing an account: the staging name is taken first,
 /// by an exclusive create, and this is what follows it. A write that fails
-/// partway — the disk filling, the file past a limit — takes the staging
-/// entry with it before answering `false`, so a refusal never leaves a
-/// half-written account for the notice to disown and the next attempt to
-/// count as taken. Answers whether the account is whole.
+/// partway — the disk filling, the file past a limit — removes the staging
+/// entry where the filesystem lets it before answering `false`, so a refusal
+/// never leaves a half-written account for the notice to disown and the next
+/// attempt to count as taken. Answers whether the account is whole.
 fn finish_account(mut account: std::fs::File, staging: &Path, yaml: &[u8]) -> bool {
     if account.write_all(yaml).is_ok() {
         return true;

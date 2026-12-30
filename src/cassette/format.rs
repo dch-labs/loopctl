@@ -349,10 +349,11 @@ pub enum CassetteError {
     /// session. The account a refused publication is recorded in carries the
     /// count in its `refusals` field, and this reader refuses a file that
     /// carries the field with this variant — the count it holds, zero
-    /// included — while a reader that predates the field refuses the file as
-    /// one naming a field the format does not define. Either way a host
-    /// pointing replay at an account is told what the file is rather than
-    /// missing an exchange only when a request goes looking for it.
+    /// included — so a host pointing replay at an account is told what the
+    /// file is rather than missing an exchange only when a request goes
+    /// looking for it. A reader that predates the field refuses the file too,
+    /// as one naming a field the format does not define, and its error does
+    /// not say that the file is the account of a refused publication.
     IncompleteCapture {
         /// The exchanges the recorder refused or lost during this capture.
         ///

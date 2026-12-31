@@ -676,6 +676,74 @@ async fn metadata_beside_an_ordinary_vectors_table_is_refused() {
 }
 
 #[tokio::test]
+async fn a_missing_unscored_table_is_refused_before_the_journal_mode_changes() {
+    // The third table a count reads: a file carrying valid metadata and a
+    // valid `vec0` table but no unscored table is damaged, and the refusal
+    // comes by name — before the open's one persistent change, so a
+    // rollback-journal file stays one.
+    let dir = temp_dir("no-unscored");
+    let path = dir.db();
+    {
+        let index = SqliteVectorIndex::open(&path, 2).unwrap();
+        index
+            .add(Uuid::from_u128(1), Embedding::from_slice(&[1.0, 0.0]))
+            .await
+            .unwrap();
+    }
+    let saboteur = rusqlite::Connection::open(&path).unwrap();
+    saboteur
+        .execute_batch("DROP TABLE vector_index_unscored; PRAGMA journal_mode=DELETE")
+        .unwrap();
+    drop(saboteur);
+    let refusal = SqliteVectorIndex::open(&path, 2);
+    assert!(
+        matches!(
+            &refusal,
+            Err(SqliteMemoryError::IncompatibleIndex(message))
+                if message.contains("vector_index_unscored")
+        ),
+        "a file missing its unscored table is refused by name: {:?}",
+        refusal.err()
+    );
+    assert_eq!(
+        journal_mode(&path),
+        "delete",
+        "and the refused open left the file's journal mode alone"
+    );
+}
+
+#[tokio::test]
+async fn an_unscored_table_that_is_not_this_builds_is_refused() {
+    let dir = temp_dir("wrong-unscored");
+    let path = dir.db();
+    {
+        let index = SqliteVectorIndex::open(&path, 2).unwrap();
+        index
+            .add(Uuid::from_u128(1), Embedding::from_slice(&[1.0, 0.0]))
+            .await
+            .unwrap();
+    }
+    let saboteur = rusqlite::Connection::open(&path).unwrap();
+    saboteur
+        .execute_batch(
+            "DROP TABLE vector_index_unscored;\
+             CREATE TABLE vector_index_unscored (id TEXT, note TEXT)",
+        )
+        .unwrap();
+    drop(saboteur);
+    let refusal = SqliteVectorIndex::open(&path, 2);
+    assert!(
+        matches!(
+            &refusal,
+            Err(SqliteMemoryError::IncompatibleIndex(message))
+                if message.contains("vector_index_unscored")
+        ),
+        "an unscored table of another shape is refused by name: {:?}",
+        refusal.err()
+    );
+}
+
+#[tokio::test]
 async fn an_untouched_file_is_provisioned_once_and_both_handles_share_it() {
     let dir = temp_dir("idempotent");
     let path = dir.db();

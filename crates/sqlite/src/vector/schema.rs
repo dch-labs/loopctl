@@ -131,7 +131,13 @@ pub const INSERT_UNSCORED: &str = "INSERT OR IGNORE INTO vector_index_unscored(i
 /// The two sub-selects are the whole answer for
 /// [`len`](loopctl::memory::vector::VectorIndex::len): an id lives in exactly
 /// one of them, so the sum is the number of distinct ids the index holds.
-pub const COUNT_ROWS: &str = "SELECT (SELECT COUNT(*) FROM vector_index_vectors) \
+/// The vector half counts the extension's own rowid shadow table — one row
+/// per stored vector — rather than the `vec0` virtual table, whose
+/// `COUNT(*)` steps every row through the module with no count shortcut:
+/// counting that way inside each write transaction would make N one-row
+/// writes cost O(N²). The shadow table's name is the extension's, so the
+/// unit suite pins the two counts equal.
+pub const COUNT_ROWS: &str = "SELECT (SELECT COUNT(*) FROM vector_index_vectors_rowids) \
      + (SELECT COUNT(*) FROM vector_index_unscored)";
 
 /// The extension's KNN operator over the vector table.
@@ -196,6 +202,15 @@ fn stored_vectors_table(dim: usize) -> String {
     create_vectors_table(dim).replacen(" IF NOT EXISTS", "", 1)
 }
 
+/// The `sqlite_master` text [`create_unscored_table`] leaves.
+///
+/// The same normalisation [`stored_vectors_table`] does for the vector
+/// table: SQLite stores the statement without its `IF NOT EXISTS` clause.
+#[must_use]
+fn stored_unscored_table() -> String {
+    create_unscored_table().replacen(" IF NOT EXISTS", "", 1)
+}
+
 /// Provision the schema for a `dim`-dimensional index, or validate one that
 /// is already there.
 ///
@@ -204,10 +219,10 @@ fn stored_vectors_table(dim: usize) -> String {
 /// gets the three tables and the three metadata rows; a file with a
 /// validated index takes no writes at all; a file whose index disagrees with
 /// the requested dimension — or carries another schema version, another
-/// metric, half of the pair, or a vector table that is not the `vec0` table
-/// this build writes — is refused with [`SqliteMemoryError::IncompatibleIndex`]
-/// and left exactly as it was, because nothing is written before the
-/// decision.
+/// metric, half of the pair, a vector table that is not the `vec0` table
+/// this build writes, or an unscored table that is not this build's — is
+/// refused with [`SqliteMemoryError::IncompatibleIndex`] and left exactly as
+/// it was, because nothing is written before the decision.
 ///
 /// # Errors
 ///
@@ -220,7 +235,8 @@ pub fn provision(conn: &mut Connection, dim: usize) -> Result<(), SqliteMemoryEr
     check_dimension(dim)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let stored = read_meta(&tx)?;
-    let table = vectors_table_ddl(&tx)?;
+    let table = table_ddl(&tx, VECTORS_TABLE)?;
+    let unscored = table_ddl(&tx, UNSCORED_TABLE)?;
     match (stored.is_empty(), table.is_some()) {
         (true, false) => {
             write_schema(&tx, dim)?;
@@ -229,6 +245,7 @@ pub fn provision(conn: &mut Connection, dim: usize) -> Result<(), SqliteMemoryEr
         (false, true) => {
             check_meta(&stored, dim)?;
             check_vectors_table(table.as_deref().unwrap_or_default(), dim)?;
+            check_unscored_table(unscored.as_deref())?;
             tx.commit().map_err(SqliteMemoryError::from)
         }
         (true, true) => {
@@ -292,18 +309,19 @@ fn read_meta(conn: &Connection) -> Result<BTreeMap<String, String>, SqliteMemory
     Ok(meta)
 }
 
-/// The vector table's own DDL text, or `None` when the table is not there.
+/// One table's own DDL text from `sqlite_master`, or `None` when the table
+/// is not there.
 ///
-/// Read from `sqlite_master` so the decision to provision is taken before
-/// anything is created.
+/// Read so the decision to provision — or to adopt what is already there —
+/// is taken before anything is created or changed.
 ///
 /// # Errors
 ///
 /// `sqlite_master` cannot be read.
-fn vectors_table_ddl(conn: &Connection) -> Result<Option<String>, SqliteMemoryError> {
+fn table_ddl(conn: &Connection, table: &str) -> Result<Option<String>, SqliteMemoryError> {
     conn.query_row(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
-        params![VECTORS_TABLE],
+        params![table],
         |row| row.get::<_, Option<String>>(0),
     )
     .optional()
@@ -380,6 +398,31 @@ fn check_vectors_table(ddl: &str, dim: usize) -> Result<(), SqliteMemoryError> {
         "the {VECTORS_TABLE} table is not the vec0 table a {dim}-dimensional {METRIC} index \
          writes: {ddl}"
     )))
+}
+
+/// Refuse a `vector_index_unscored` table that is not the table this build
+/// writes.
+///
+/// The third table every count reads: a file without it passes the metadata
+/// and vector-table checks, and would then switch to `WAL` and fail its own
+/// count with a raw SQLite error — a damaged file, refused by name here
+/// instead, before the journal mode moves.
+///
+/// # Errors
+///
+/// [`SqliteMemoryError::IncompatibleIndex`] when the table is missing or its
+/// stored definition is not the one [`create_unscored_table`] leaves.
+fn check_unscored_table(ddl: Option<&str>) -> Result<(), SqliteMemoryError> {
+    match ddl {
+        Some(text) if text == stored_unscored_table() => Ok(()),
+        Some(text) => Err(SqliteMemoryError::IncompatibleIndex(format!(
+            "the {UNSCORED_TABLE} table is not the table a {METRIC} index writes: {text}"
+        ))),
+        None => Err(SqliteMemoryError::IncompatibleIndex(format!(
+            "the index's metadata and {VECTORS_TABLE} table are present and its \
+             {UNSCORED_TABLE} table is missing"
+        ))),
+    }
 }
 
 /// One metadata value, refused when the key is absent.

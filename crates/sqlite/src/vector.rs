@@ -1051,4 +1051,65 @@ mod tests {
             "the switch restores the budget it trimmed per attempt"
         );
     }
+
+    #[tokio::test]
+    async fn count_rows_agrees_with_the_vec0_tables_own_count() {
+        use super::SqliteVectorIndex;
+        use super::schema::COUNT_ROWS;
+        use loopctl::memory::vector::Embedding;
+
+        let db = ScratchDb::new("count-agrees");
+        let index = SqliteVectorIndex::open(&db.0, 2).unwrap();
+        let first = Uuid::from_u128(1);
+        let second = Uuid::from_u128(2);
+        let third = Uuid::from_u128(3);
+        index
+            .add(first, Embedding::from_slice(&[1.0, 0.0]))
+            .await
+            .unwrap();
+        index
+            .add(second, Embedding::from_slice(&[0.0, 0.0]))
+            .await
+            .unwrap();
+        index
+            .add(third, Embedding::from_slice(&[0.5, 0.5]))
+            .await
+            .unwrap();
+        index
+            .add(first, Embedding::from_slice(&[0.0, 1.0]))
+            .await
+            .unwrap();
+        index
+            .add(second, Embedding::from_slice(&[1.0, 1.0]))
+            .await
+            .unwrap();
+        index
+            .add(third, Embedding::from_slice(&[0.0, 0.0]))
+            .await
+            .unwrap();
+        index.remove(first).await.unwrap();
+
+        let conn = rusqlite::Connection::open(&db.0).unwrap();
+        super::install_extension(&conn).expect("the extension registers on the probe's connection");
+        let shared: i64 = conn.query_row(COUNT_ROWS, [], |row| row.get(0)).unwrap();
+        let direct: i64 = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM vector_index_vectors) \
+                 + (SELECT COUNT(*) FROM vector_index_unscored)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            COUNT_ROWS.contains("vector_index_vectors_rowids"),
+            "the count stays on the extension's rowid shadow table rather than \
+             stepping the vec0 table: {COUNT_ROWS}"
+        );
+        assert_eq!(
+            shared, direct,
+            "the shadow table's count agrees with COUNT(*) over the vec0 table"
+        );
+        assert_eq!(shared, 2, "one scored id and one unscored id are left");
+        assert_eq!(index.len(), 2, "and the index answers the same count");
+    }
 }

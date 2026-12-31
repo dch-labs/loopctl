@@ -340,6 +340,7 @@ mod contracts {
                 total_stream_timeout: Duration::from_secs(30),
                 max_consecutive_timeouts: 3,
                 fallback_to_non_streaming: false,
+                fallback_shares_request_deadline: false,
             });
         let cancel = Arc::new(CancelSignal::new());
         let request = StreamRequest::new(vec![]);
@@ -626,6 +627,7 @@ mod contracts {
                 total_stream_timeout: Duration::from_secs(30),
                 max_consecutive_timeouts: 3,
                 fallback_to_non_streaming: true,
+                fallback_shares_request_deadline: false,
             });
         let cancel = Arc::new(CancelSignal::new());
         let request = StreamRequest::new(vec![]);

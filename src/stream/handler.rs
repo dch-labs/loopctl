@@ -112,6 +112,20 @@ pub struct StreamTimeoutConfig {
     /// When `true`, the handler will attempt a non-streaming request as a
     /// last resort. When `false`, the handler returns an error instead.
     pub fallback_to_non_streaming: bool,
+
+    /// Whether the non-streaming fallback carries the same request deadline
+    /// the streaming attempts did.
+    ///
+    /// The handler cannot know: a request's
+    /// [`deadline`](crate::transport::TransportRequest::deadline) is set per
+    /// request by whatever transport sends it, and a host may put one on
+    /// streaming requests alone. The rule that fails a turn once
+    /// every attempt died by the request's own deadline — skipping the
+    /// fallback that would carry the same deadline — therefore fires only
+    /// when the host declares here that its transport applies the same
+    /// deadline to the non-streaming request; left `false` (the default),
+    /// the configured fallback runs and answers for itself.
+    pub fallback_shares_request_deadline: bool,
 }
 
 impl Default for StreamTimeoutConfig {
@@ -122,6 +136,7 @@ impl Default for StreamTimeoutConfig {
             total_stream_timeout: Duration::from_mins(5),
             max_consecutive_timeouts: 10,
             fallback_to_non_streaming: true,
+            fallback_shares_request_deadline: false,
         }
     }
 }
@@ -1794,9 +1809,9 @@ impl StreamHandler {
                 initial_event_timeout: NEVER_TIME_OUT,
                 per_event_timeout: NEVER_TIME_OUT,
                 total_stream_timeout: NEVER_TIME_OUT,
-                // validate() rejects 0; value is irrelevant since timeouts never fire.
                 max_consecutive_timeouts: 1,
                 fallback_to_non_streaming: false,
+                fallback_shares_request_deadline: false,
             },
             retry_config: StreamRetryConfig {
                 max_retries: 0,
@@ -2523,13 +2538,18 @@ impl StreamHandler {
     /// For other retryable errors, checks whether the transport-retry budget
     /// is exhausted:
     ///
-    /// - **Exhausted, every attempt dead by the request's own deadline** →
-    ///   [`ErrorAction::Fail`]: `deadline_expiries` counts the attempts whose
-    ///   failure answered [`ApiError::is_timeout`], and when it equals the
-    ///   attempts the turn has made — both ladders' retries and the attempt
-    ///   that just failed — the fallback would carry the same deadline and
-    ///   cannot outlive the attempts it replaces, so the turn fails naming the
-    ///   deadline rather than spending one more budget on it.
+    /// - **Exhausted, every attempt dead by the request's own deadline, the
+    ///   fallback declared to share it** → [`ErrorAction::Fail`]:
+    ///   `deadline_expiries` counts the attempts whose failure answered
+    ///   [`ApiError::is_timeout`], and when it equals the attempts the turn
+    ///   has made — both ladders' retries and the attempt that just failed —
+    ///   and [`StreamTimeoutConfig`]'s `fallback_shares_request_deadline`
+    ///   flag says the non-streaming request carries the same deadline, the
+    ///   fallback cannot outlive the attempts it replaces, so the turn fails
+    ///   naming the deadline rather than spending one more budget on it. The
+    ///   declaration is off by default: the handler cannot know what deadline
+    ///   a host's transport puts on the fallback request, so without it the
+    ///   fallback runs.
     /// - **Exhausted + fallback enabled** → [`ErrorAction::TryFallback`]:
     ///   the non-streaming path gets one last chance, carrying the stream
     ///   outcome for diagnostics if it also fails.
@@ -2570,7 +2590,9 @@ impl StreamHandler {
             let attempts_so_far = transport_attempts
                 .saturating_add(rate_limit_retries)
                 .saturating_add(1);
-            if deadline_expiries == attempts_so_far {
+            if self.timeout_config.fallback_shares_request_deadline
+                && deadline_expiries == attempts_so_far
+            {
                 return ErrorAction::Fail(StreamHandlerError::StreamFailed(
                     StreamOutcome::InitFailed {
                         attempts: attempts_so_far,
@@ -3139,6 +3161,7 @@ mod tests {
             total_stream_timeout: Duration::from_mins(5),
             max_consecutive_timeouts: 5,
             fallback_to_non_streaming: false,
+            fallback_shares_request_deadline: false,
         };
         assert_eq!(config.initial_event_timeout, Duration::from_secs(30));
         assert!(!config.fallback_to_non_streaming);
@@ -4293,6 +4316,7 @@ mod tests {
                 total_stream_timeout: Duration::from_secs(10),
                 max_consecutive_timeouts: 10,
                 fallback_to_non_streaming: false,
+                fallback_shares_request_deadline: false,
             })
             .with_retry_config(StreamRetryConfig {
                 max_retries: 0,
@@ -7245,6 +7269,7 @@ mod tests {
             total_stream_timeout: Duration::from_secs(60),
             max_consecutive_timeouts: 3,
             fallback_to_non_streaming: false,
+            fallback_shares_request_deadline: false,
         });
         let cancel = Arc::new(CancelSignal::new());
         let request = crate::api::StreamRequest::new(vec![]);
@@ -7683,7 +7708,9 @@ mod tests {
     }
 
     /// A handler whose transport ladder spends `max_retries` retries at a
-    /// millisecond each, with the non-streaming fallback as asked.
+    /// millisecond each, with the non-streaming fallback as asked and the
+    /// host's declaration that the fallback carries the streaming request's
+    /// deadline.
     fn scripted_handler(max_retries: u32, fallback: bool) -> StreamHandler {
         let handler = StreamHandler::new()
             .with_retry_config(StreamRetryConfig {
@@ -7694,6 +7721,7 @@ mod tests {
             })
             .with_timeout_config(StreamTimeoutConfig {
                 fallback_to_non_streaming: fallback,
+                fallback_shares_request_deadline: fallback,
                 ..Default::default()
             });
         assert_eq!(
@@ -7753,6 +7781,49 @@ mod tests {
             ),
             "and it names the deadline every attempt died by: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_ladder_that_only_hit_the_request_deadline_falls_back_undeclared() {
+        // The handler cannot know what deadline a host's transport puts on
+        // the fallback request: without the host's declaration that the
+        // fallback carries the same deadline, a ladder that died by the
+        // deadline runs the configured fallback like any other.
+        let client = ScriptedRetryMock::new(vec![ScriptedAttempt::RequestDeadline; 4]);
+        let handler = StreamHandler::new()
+            .with_retry_config(StreamRetryConfig {
+                max_retries: 3,
+                base_delay_ms: 1,
+                max_delay_ms: 1,
+                jitter_factor: 0.0,
+            })
+            .with_timeout_config(StreamTimeoutConfig {
+                fallback_to_non_streaming: true,
+                ..Default::default()
+            });
+        let cancel = Arc::new(CancelSignal::new());
+        let request = crate::api::StreamRequest::new(vec![]);
+        let mut stream = handler.stream_turn(
+            &client,
+            &request,
+            crate::structured::RequestOptions::default(),
+            &cancel,
+        );
+        let mut fallback_message = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(HandlerEvent::Fallback { message, .. }) => fallback_message = Some(message),
+                Ok(_) => {}
+                Err(error) => panic!("an undeclared ladder must not fail the turn: {error}"),
+            }
+        }
+        assert_eq!(
+            fallback_message
+                .expect("the fallback runs when the host declared no shared deadline")
+                .text_content(),
+            "fallback ok"
+        );
+        assert_eq!(client.fallback_calls(), 1, "the fallback ran exactly once");
     }
 
     #[tokio::test]
@@ -8087,6 +8158,7 @@ mod tests {
                 total_stream_timeout: Duration::from_secs(60),
                 max_consecutive_timeouts: 3,
                 fallback_to_non_streaming: true,
+                fallback_shares_request_deadline: false,
             });
         let cancel = Arc::new(CancelSignal::new());
         let err = terminal_error(&handler, &client, &cancel).await;
@@ -8127,6 +8199,7 @@ mod tests {
                 total_stream_timeout: Duration::from_secs(60),
                 max_consecutive_timeouts: 3,
                 fallback_to_non_streaming: false,
+                fallback_shares_request_deadline: false,
             });
         let cancel = Arc::new(CancelSignal::new());
         let err = terminal_error(&handler, &client, &cancel).await;
@@ -8161,6 +8234,7 @@ mod tests {
                 total_stream_timeout: Duration::from_secs(60),
                 max_consecutive_timeouts: 3,
                 fallback_to_non_streaming: true,
+                fallback_shares_request_deadline: false,
             });
         let cancel = Arc::new(CancelSignal::new());
         let err = terminal_error(&handler, &client, &cancel).await;
@@ -8299,6 +8373,7 @@ mod tests {
             total_stream_timeout: Duration::from_millis(400),
             max_consecutive_timeouts: 10,
             fallback_to_non_streaming: true,
+            fallback_shares_request_deadline: false,
         });
         let cancel = Arc::new(CancelSignal::new());
         let request = crate::api::StreamRequest::new(vec![]);
@@ -8397,6 +8472,7 @@ mod tests {
                 total_stream_timeout: Duration::from_millis(400),
                 max_consecutive_timeouts: 10,
                 fallback_to_non_streaming: false,
+                fallback_shares_request_deadline: false,
             })
             .with_retry_config(StreamRetryConfig {
                 max_retries: 3,
@@ -8499,6 +8575,7 @@ mod tests {
             total_stream_timeout: Duration::from_millis(400),
             max_consecutive_timeouts: 10,
             fallback_to_non_streaming: true,
+            fallback_shares_request_deadline: false,
         });
         let cancel = Arc::new(CancelSignal::new());
         let client = StallWithHangingFallbackMock {
@@ -8594,6 +8671,7 @@ mod tests {
                 total_stream_timeout: Duration::from_millis(150),
                 max_consecutive_timeouts: 3,
                 fallback_to_non_streaming: true,
+                fallback_shares_request_deadline: false,
             })
             .with_retry_config(StreamRetryConfig {
                 max_retries: 1,
@@ -8681,6 +8759,7 @@ mod tests {
                 total_stream_timeout: Duration::from_secs(60),
                 max_consecutive_timeouts: 2,
                 fallback_to_non_streaming: false,
+                fallback_shares_request_deadline: false,
             })
             .with_retry_config(StreamRetryConfig {
                 max_retries: 1,
@@ -8810,6 +8889,7 @@ mod tests {
             total_stream_timeout: Duration::from_secs(2),
             max_consecutive_timeouts: 3,
             fallback_to_non_streaming: false,
+            fallback_shares_request_deadline: false,
         });
         let cancel = Arc::new(CancelSignal::new());
         let request = crate::api::StreamRequest::new(vec![]);
@@ -8883,6 +8963,7 @@ mod tests {
                 total_stream_timeout: Duration::from_secs(60),
                 max_consecutive_timeouts: 3,
                 fallback_to_non_streaming: true,
+                fallback_shares_request_deadline: false,
             });
         let cancel = Arc::new(CancelSignal::new());
         let cancel_for_task = Arc::clone(&cancel);
@@ -8960,6 +9041,7 @@ mod tests {
             total_stream_timeout: Duration::from_millis(500),
             max_consecutive_timeouts: 10,
             fallback_to_non_streaming: false,
+            fallback_shares_request_deadline: false,
         });
         let cancel = Arc::new(CancelSignal::new());
         let req = crate::api::StreamRequest::new(vec![]);
@@ -9064,6 +9146,7 @@ mod tests {
                 total_stream_timeout: Duration::from_secs(2),
                 max_consecutive_timeouts: 10,
                 fallback_to_non_streaming: false,
+                fallback_shares_request_deadline: false,
             })
             .with_retry_config(StreamRetryConfig {
                 max_retries: 1,

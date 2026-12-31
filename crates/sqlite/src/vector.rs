@@ -685,27 +685,66 @@ fn delete(conn: &mut Connection, id: &str, count: &AtomicUsize) -> Result<(), Sq
 /// upgraded to a write lock — the upgrade is deadlock-prone, so the answer is
 /// `SQLITE_BUSY` at once while another connection holds a write reservation
 /// on the file — and the journal-mode pragma is exactly such an upgrade on a
-/// first open. The budget is spent here instead: the pragma is retried until
-/// it lands or [`BUSY_TIMEOUT`] passes, and the last refusal comes back as
-/// [`SqliteMemoryError::Busy`] like any other budget the lock outlasted.
+/// first open. The budget is spent here instead, one retry at a time: see
+/// [`switch_to_wal_within`], which every call delegates to with
+/// [`BUSY_TIMEOUT`] and whose restore leaves the connection's own busy
+/// timeout in place for what `configure` runs after it.
 ///
 /// # Errors
 ///
 /// [`SqliteMemoryError::Busy`] when the budget ends under a competing
 /// connection's lock, or whatever other failure the pragma reports.
 fn switch_to_wal(conn: &Connection) -> Result<(), SqliteMemoryError> {
-    let deadline = Instant::now().checked_add(BUSY_TIMEOUT);
-    loop {
-        match conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0)) {
-            Ok(_) => return Ok(()),
-            Err(error)
-                if is_contention(&error) && deadline.is_some_and(|end| Instant::now() < end) =>
-            {
-                std::thread::sleep(WAL_RETRY_GAP);
+    switch_to_wal_within(conn, BUSY_TIMEOUT)
+}
+
+/// Put the database in WAL mode within `budget`, each attempt waiting no
+/// longer than what is left of it.
+///
+/// The connection's busy timeout is set to the remaining budget before every
+/// attempt: a statement that starts a moment before the deadline would
+/// otherwise wait the connection's whole [`BUSY_TIMEOUT`] in SQLite's busy
+/// handler and double the wait this budget promises. Once nothing is left,
+/// the last contention refusal — or an explicit [`SqliteMemoryError::Busy`]
+/// when none was recorded — comes back as the answer, and the connection's
+/// busy timeout is [`BUSY_TIMEOUT`] again on every return, since its caller
+/// reuses the connection.
+///
+/// # Errors
+///
+/// [`SqliteMemoryError::Busy`] when the budget ends under a competing
+/// connection's lock, or whatever other failure the pragma reports.
+fn switch_to_wal_within(conn: &Connection, budget: Duration) -> Result<(), SqliteMemoryError> {
+    let outcome = (|| -> Result<(), SqliteMemoryError> {
+        let deadline = Instant::now().checked_add(budget);
+        let mut last: Option<rusqlite::Error> = None;
+        loop {
+            let left = deadline.map_or(Duration::ZERO, |end| {
+                end.saturating_duration_since(Instant::now())
+            });
+            if left.is_zero() {
+                return Err(last.map_or_else(
+                    || {
+                        SqliteMemoryError::Busy(
+                            "the journal-mode switch outlasted the busy budget".to_string(),
+                        )
+                    },
+                    SqliteMemoryError::from,
+                ));
             }
-            Err(error) => return Err(error.into()),
+            conn.busy_timeout(left)?;
+            match conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0)) {
+                Ok(_) => return Ok(()),
+                Err(error) if is_contention(&error) => {
+                    last = Some(error);
+                    std::thread::sleep(WAL_RETRY_GAP.min(left));
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
-    }
+    })();
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    outcome
 }
 
 /// Whether SQLite refused a statement because another connection held the
@@ -910,5 +949,95 @@ mod tests {
             index.extension_version()
         );
         assert_eq!(index.len(), 0, "a fresh index holds nothing");
+    }
+
+    /// One scratch database file this test owns, removed with its `WAL`
+    /// sidecars when the guard drops.
+    struct ScratchDb(std::path::PathBuf);
+
+    impl ScratchDb {
+        /// A fresh path for `tag`, cleared of whatever an earlier run left.
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "loopctl-sqlite-wal-{}-{tag}.db",
+                std::process::id()
+            ));
+            let _unused = Self::remove(&path);
+            Self(path)
+        }
+
+        /// Remove the file and the two `WAL` sidecars SQLite leaves beside
+        /// it.
+        fn remove(path: &std::path::Path) -> std::io::Result<()> {
+            for suffix in ["", "-wal", "-shm"] {
+                let target = format!("{}{suffix}", path.display());
+                match std::fs::remove_file(&target) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for ScratchDb {
+        fn drop(&mut self) {
+            let _unused = Self::remove(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_journal_switch_within_a_budget_waits_no_longer_than_it_and_restores_the_busy_timeout() {
+        use super::{BUSY_TIMEOUT, switch_to_wal_within};
+        use std::time::{Duration, Instant};
+
+        let db = ScratchDb::new("budget");
+        let holder = rusqlite::Connection::open(&db.0).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let conn = rusqlite::Connection::open(&db.0).unwrap();
+        conn.busy_timeout(BUSY_TIMEOUT).unwrap();
+
+        let started = Instant::now();
+        let refusal = switch_to_wal_within(&conn, Duration::from_millis(100));
+        let waited = started.elapsed();
+        holder.execute_batch("ROLLBACK").unwrap();
+
+        assert!(
+            matches!(&refusal, Err(crate::SqliteMemoryError::Busy(_))),
+            "the budget ends under the held lock: {:?}",
+            refusal.err()
+        );
+        assert!(
+            waited < Duration::from_secs(1),
+            "an attempt waits only the remainder of the budget — the connection's whole \
+             busy timeout would be five seconds: {waited:?}"
+        );
+        let restored: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            restored,
+            i64::try_from(BUSY_TIMEOUT.as_millis()).unwrap(),
+            "and the busy timeout is the connection's own again for what configure runs next"
+        );
+    }
+
+    #[test]
+    fn a_journal_switch_leaves_the_connection_on_the_full_busy_timeout() {
+        use super::{BUSY_TIMEOUT, switch_to_wal};
+
+        let db = ScratchDb::new("restore");
+        let conn = rusqlite::Connection::open(&db.0).unwrap();
+        conn.busy_timeout(BUSY_TIMEOUT).unwrap();
+        switch_to_wal(&conn).expect("a fresh file switches to WAL");
+        let restored: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            restored,
+            i64::try_from(BUSY_TIMEOUT.as_millis()).unwrap(),
+            "the switch restores the budget it trimmed per attempt"
+        );
     }
 }

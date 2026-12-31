@@ -298,7 +298,10 @@ pub(super) const MAX_RESPONSE_BODY: usize = 10 * 1024 * 1024;
 ///
 /// Returns [`ApiError`] when the body exceeds [`MAX_RESPONSE_BODY`] (either
 /// via the header pre-check or the streaming cap), or on a transport error
-/// reading the body.
+/// reading the body: a chunk failure the request's own deadline cut comes
+/// back as it arrived — the `request timed out` prefix intact, so
+/// [`ApiError::is_timeout`] answers the same before and after the headers
+/// — and any other failure is wrapped with the reading context.
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
 pub(super) async fn read_bounded_body(
     response: TransportResponse,
@@ -314,10 +317,14 @@ pub(super) async fn read_bounded_body(
     let mut buf: Vec<u8> = Vec::new();
     while let Some(chunk) = response.body.next().await {
         let chunk = chunk.map_err(|e| {
-            ApiError::http(format!(
-                "error reading response body: {}",
-                transport::failure_text(&e)
-            ))
+            if e.is_timeout() {
+                e
+            } else {
+                ApiError::http(format!(
+                    "error reading response body: {}",
+                    transport::failure_text(&e)
+                ))
+            }
         })?;
         buf.extend_from_slice(&chunk);
         if buf.len() > MAX_RESPONSE_BODY {
@@ -3238,6 +3245,45 @@ mod tests {
         let bytes = read_bounded_body(resp).await.expect("small body must pass");
         assert_eq!(bytes.as_ref(), body.as_slice());
         handle.await.unwrap();
+    }
+
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
+    #[tokio::test]
+    async fn read_bounded_body_keeps_the_deadlines_prefix_and_wraps_the_rest() {
+        // A chunk the request's own deadline cut carries the `request timed
+        // out` prefix; wrapping it in reading context would hide it from
+        // `is_timeout`, so the deadline's own error comes back as it
+        // arrived while every other failure keeps the reading context.
+        let cut = TransportResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: Box::pin(futures::stream::iter(vec![Err(ApiError::http(format!(
+                "{}: carrier stalled",
+                crate::api::error::TIMED_OUT_PREFIX
+            )))])),
+        };
+        let error = read_bounded_body(cut)
+            .await
+            .expect_err("a deadline-cut body fails");
+        assert!(
+            error.is_timeout(),
+            "the deadline's own error comes back as it arrived: {error}"
+        );
+
+        let plain = TransportResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: Box::pin(futures::stream::iter(vec![Err(ApiError::http(
+                "connection reset",
+            ))])),
+        };
+        let error = read_bounded_body(plain)
+            .await
+            .expect_err("a failed body read fails");
+        assert!(
+            !error.is_timeout() && error.to_string().contains("error reading response body"),
+            "every other chunk failure keeps the reading context: {error}"
+        );
     }
 
     #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]

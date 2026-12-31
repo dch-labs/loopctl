@@ -7818,6 +7818,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_ladder_that_died_on_transport_failures_keeps_the_fallback() {
+        // Only a deadline the request named skips the fallback: a ladder of
+        // carrier failures — a read timeout among them, which the carrier
+        // no longer names as the deadline — still spends its last chance on
+        // the non-streaming request.
+        let client = ScriptedRetryMock::new(vec![ScriptedAttempt::Transport; 4]);
+        let handler = scripted_handler(3, true);
+        let cancel = Arc::new(CancelSignal::new());
+        let request = crate::api::StreamRequest::new(vec![]);
+        let mut stream = handler.stream_turn(
+            &client,
+            &request,
+            crate::structured::RequestOptions::default(),
+            &cancel,
+        );
+        let mut fallback_message = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(HandlerEvent::Fallback { message, .. }) => fallback_message = Some(message),
+                Ok(_) => {}
+                Err(error) => panic!("a transport ladder must not fail the turn: {error}"),
+            }
+        }
+        assert_eq!(
+            fallback_message
+                .expect("the non-streaming fallback must serve a transport ladder")
+                .text_content(),
+            "fallback ok"
+        );
+        assert_eq!(client.fallback_calls(), 1, "the fallback ran exactly once");
+    }
+
+    #[tokio::test]
     async fn each_retry_path_names_its_attempt_reset_cause() {
         // An observer learns why the handler re-sent from the reset's own
         // cause, so each retry path has to name its own: a carrier error, one

@@ -24,7 +24,7 @@ default = []
 sqlite-vec = ["dep:sqlite-vec", "loopctl/vector_index"]
 
 [dev-dependencies]
-loopctl = { path = "../..", version = "=0.7.0", features = ["file_memory", "vector_memory", "testing"] }
+loopctl = { path = "../..", version = "=0.7.0", features = ["file_memory", "metrics", "vector_memory", "testing"] }
 loopctl-vector = { path = "../vector", features = ["testing"] }
 tracing-subscriber = { version = "0.3.22", default-features = false, features = ["registry", "std"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
@@ -32,6 +32,10 @@ tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros"] }
 
 [[test]]
 name = "vector_index"
+required-features = ["sqlite-vec"]
+
+[[test]]
+name = "vector_index_metrics"
 required-features = ["sqlite-vec"]
 
 [[example]]

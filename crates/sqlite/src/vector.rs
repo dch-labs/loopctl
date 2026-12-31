@@ -217,6 +217,12 @@ use crate::vector::schema::{
 /// boundary — rather than an unbounded wait.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
+/// How long one retry of the journal-mode switch waits before trying again.
+///
+/// Short enough that a released lock is taken up almost at once, long enough
+/// that the wait does not spin a core for the whole budget.
+const WAL_RETRY_GAP: Duration = Duration::from_millis(10);
+
 /// The largest `k` `sqlite-vec`'s KNN operator accepts.
 ///
 /// `SQLITE_VEC_VEC0_K_MAX` in the extension's source: `k` above it is an
@@ -344,7 +350,7 @@ impl SqliteVectorIndex {
     /// Any pragma, extension initialization, provisioning or count failure.
     fn configure(mut conn: Connection, dim: usize) -> Result<Self, SqliteMemoryError> {
         conn.busy_timeout(BUSY_TIMEOUT)?;
-        conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))?;
+        switch_to_wal(&conn)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         let extension = install_extension(&conn)?;
         schema::provision(&mut conn, dim)?;
@@ -409,7 +415,6 @@ impl SqliteVectorIndex {
     /// UUID or a stored vector whose blob is not `dim` components.
     fn search_rows(
         conn: &mut Connection,
-        query: &[f32],
         prepared: Option<&Prepared>,
         k: usize,
         dim: usize,
@@ -417,7 +422,7 @@ impl SqliteVectorIndex {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let mut matches = match prepared {
             Some(vector) => {
-                let mut candidates = ranked_candidates(&tx, query, vector, k, dim)?;
+                let mut candidates = ranked_candidates(&tx, vector, k, dim)?;
                 candidates.extend(id_only_matches(&tx, SELECT_UNSCORED_IDS, k)?);
                 candidates
             }
@@ -523,7 +528,7 @@ impl VectorIndex for SqliteVectorIndex {
             }
             let prepared = Prepared::new(&components);
             let matches = Self::run_blocking(conn, move |conn| {
-                SqliteVectorIndex::search_rows(conn, &components, prepared.as_ref(), k, dim)
+                SqliteVectorIndex::search_rows(conn, prepared.as_ref(), k, dim)
             })
             .await?;
             emit_search_metric(k, &matches, started);
@@ -673,6 +678,53 @@ fn delete(conn: &mut Connection, id: &str, count: &AtomicUsize) -> Result<(), Sq
     Ok(())
 }
 
+/// Put the database in WAL mode, retrying a refused lock upgrade within the
+/// busy budget.
+///
+/// SQLite skips the connection's busy handler when a read lock has to be
+/// upgraded to a write lock — the upgrade is deadlock-prone, so the answer is
+/// `SQLITE_BUSY` at once while another connection holds a write reservation
+/// on the file — and the journal-mode pragma is exactly such an upgrade on a
+/// first open. The budget is spent here instead: the pragma is retried until
+/// it lands or [`BUSY_TIMEOUT`] passes, and the last refusal comes back as
+/// [`SqliteMemoryError::Busy`] like any other budget the lock outlasted.
+///
+/// # Errors
+///
+/// [`SqliteMemoryError::Busy`] when the budget ends under a competing
+/// connection's lock, or whatever other failure the pragma reports.
+fn switch_to_wal(conn: &Connection) -> Result<(), SqliteMemoryError> {
+    let deadline = Instant::now().checked_add(BUSY_TIMEOUT);
+    loop {
+        match conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0)) {
+            Ok(_) => return Ok(()),
+            Err(error)
+                if is_contention(&error) && deadline.is_some_and(|end| Instant::now() < end) =>
+            {
+                std::thread::sleep(WAL_RETRY_GAP);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// Whether SQLite refused a statement because another connection held the
+/// lock.
+///
+/// The two codes the crate's error conversion maps to
+/// [`SqliteMemoryError::Busy`], read off the failure itself so a retry loop
+/// and the error mapping agree on what contention is.
+fn is_contention(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(cause, _)
+            if matches!(
+                cause.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
 /// Count the stored ids in the database.
 ///
 /// # Errors
@@ -687,16 +739,16 @@ fn count_rows(conn: &Connection) -> Result<usize, SqliteMemoryError> {
 ///
 /// Picks the operator by `k`: the extension's KNN query up to its ceiling,
 /// the exact ranked scalar scan above it. Both return at most `k` rows, each
-/// with the stored vector, which is rescored here with
-/// [`cosine_similarity`] so the score the caller sees is the reference
-/// index's own.
+/// with the stored vector, which is rescored here — the query as [`Prepared`]
+/// rescaled it against the vector as stored, both in one scale — so the
+/// score the caller sees is the reference index's own, and a query of huge
+/// or tiny magnitude still scores `1.0` against itself.
 ///
 /// # Errors
 ///
 /// The query fails, or a returned row is not a UUID-carrying `dim`-vector.
 fn ranked_candidates(
     conn: &Connection,
-    query: &[f32],
     prepared: &Prepared,
     k: usize,
     dim: usize,
@@ -716,7 +768,7 @@ fn ranked_candidates(
         let (id_text, blob) = row?;
         matches.push(VectorMatch {
             id: parse_id(&id_text)?,
-            score: score(query, &blob, dim)?,
+            score: score(prepared.components(), &blob, dim)?,
         });
     }
     Ok(matches)
@@ -781,13 +833,16 @@ fn parse_id(text: &str) -> Result<Uuid, SqliteMemoryError> {
 /// One event per successful call, the degenerate successes (`k = 0`, an
 /// empty index) included, so the event stream matches
 /// [`LinearVectorIndex`](loopctl::memory::vector::LinearVectorIndex)'s
-/// one-event-per-success contract.
+/// one-event-per-success contract. The shape is the reference emitter's
+/// own: the descriptor declares no labels, so the event carries none, and
+/// its one scalar is the explicit `value` the catalog reads the histogram
+/// sample from — the remaining numerics ride as diagnostics.
 fn emit_search_metric(k: usize, matches: &[VectorMatch], started: Instant) {
     let top_score = matches.first().map_or(0.0, |hit| hit.score);
     tracing::debug!(
         target: "loopctl::metrics",
         metric = "loopctl.vector.index.search",
-        provider = "sqlite",
+        value = %started.elapsed().as_millis(),
         k,
         returned = matches.len(),
         top_score = %top_score,

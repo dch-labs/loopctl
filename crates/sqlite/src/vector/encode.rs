@@ -81,6 +81,16 @@ impl Prepared {
             .flat_map(|component| component.to_le_bytes())
             .collect()
     }
+
+    /// The rescaled components, each in `-1.0..=1.0`.
+    ///
+    /// The form the rescoring path compares stored vectors against, so both
+    /// operands of `cosine_similarity` sit in one scale; [`blob`](Self::blob)
+    /// is the same numbers as the little-endian bytes the extension reads.
+    #[must_use]
+    pub fn components(&self) -> &[f32] {
+        &self.components
+    }
 }
 
 /// Decode a stored blob back into `dim` components.
@@ -110,13 +120,16 @@ pub fn decode(blob: &[u8], dim: usize) -> Result<Vec<f32>, SqliteMemoryError> {
         .collect())
 }
 
-/// Score a candidate's stored blob against the caller's query vector.
+/// Score a candidate's stored blob against the prepared query vector.
 ///
 /// Uses `cosine_similarity` — the very function
 /// [`LinearVectorIndex`](loopctl::memory::vector::LinearVectorIndex) scores
-/// with — over the query as the caller passed it and the vector as stored,
-/// so scores agree with the reference index to within the rounding the
-/// store-time rescaling introduces (documented on
+/// with — over the query as [`Prepared`] rescaled it and the vector as
+/// stored, so both operands sit in the same `-1.0..=1.0` range: a query of
+/// huge or tiny magnitude cannot underflow the scoring the way the caller's
+/// raw slice did, while every ordinary query is the cosine the reference
+/// index computes. Scores agree with the reference index to within the
+/// rounding the rescaling introduces (documented on
 /// [`SqliteVectorIndex`](crate::SqliteVectorIndex) as `1e-6`).
 ///
 /// # Errors

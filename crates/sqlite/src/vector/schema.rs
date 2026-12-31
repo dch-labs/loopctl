@@ -192,6 +192,17 @@ pub fn create_vectors_table(dim: usize) -> String {
     )
 }
 
+/// The `sqlite_master` text [`create_vectors_table`] leaves for `dim`.
+///
+/// SQLite stores the statement without its `IF NOT EXISTS` clause and with
+/// the spacing as written, so this is the one `sql` value a table this build
+/// created carries — what [`check_vectors_table`] compares an adopted table's
+/// definition against.
+#[must_use]
+fn stored_vectors_table(dim: usize) -> String {
+    create_vectors_table(dim).replacen(" IF NOT EXISTS", "", 1)
+}
+
 /// Provision the schema for a `dim`-dimensional index, or validate one that
 /// is already there.
 ///
@@ -200,9 +211,10 @@ pub fn create_vectors_table(dim: usize) -> String {
 /// gets the three tables and the three metadata rows; a file with a
 /// validated index takes no writes at all; a file whose index disagrees with
 /// the requested dimension — or carries another schema version, another
-/// metric, or half of the pair — is refused with
-/// [`SqliteMemoryError::IncompatibleIndex`] and left exactly as it was,
-/// because nothing is written before the decision.
+/// metric, half of the pair, or a vector table that is not the `vec0` table
+/// this build writes — is refused with [`SqliteMemoryError::IncompatibleIndex`]
+/// and left exactly as it was, because nothing is written before the
+/// decision.
 ///
 /// # Errors
 ///
@@ -223,6 +235,7 @@ pub fn provision(conn: &mut Connection, dim: usize) -> Result<(), SqliteMemoryEr
         }
         (false, true) => {
             check_meta(&stored, dim)?;
+            check_vectors_table(table.as_deref().unwrap_or_default(), dim)?;
             tx.commit().map_err(SqliteMemoryError::from)
         }
         (true, true) => {
@@ -323,7 +336,9 @@ fn table_exists(conn: &Connection, table: &str) -> Result<bool, SqliteMemoryErro
 ///
 /// The whole shape is compared: schema version, dimension and metric must
 /// all be present and agree, so a file made by another version, another
-/// metric, or another dimension is refused with the reason it gave.
+/// metric, or another dimension is refused with the reason it gave. The
+/// metadata alone cannot say what made the vector table, though — see
+/// [`check_vectors_table`].
 ///
 /// # Errors
 ///
@@ -348,6 +363,30 @@ fn check_meta(meta: &BTreeMap<String, String>, dim: usize) -> Result<(), SqliteM
         )));
     }
     Ok(())
+}
+
+/// Refuse a `vector_index_vectors` table that is not the `vec0` table this
+/// build writes for `dim`.
+///
+/// The metadata rows cannot say what made the table: an ordinary table under
+/// the same name passes the presence check and then fails the first KNN
+/// query with `no such column: k`. The definition SQLite stored is what can,
+/// so a table whose `sql` is not this build's own — another dimension's,
+/// another metric's, a plain table's — is refused before it is adopted.
+///
+/// # Errors
+///
+/// [`SqliteMemoryError::IncompatibleIndex`] naming the table and the
+/// definition that disagreed with the `vec0` table a `dim`-dimensional
+/// index writes.
+fn check_vectors_table(ddl: &str, dim: usize) -> Result<(), SqliteMemoryError> {
+    if ddl == stored_vectors_table(dim) {
+        return Ok(());
+    }
+    Err(SqliteMemoryError::IncompatibleIndex(format!(
+        "the {VECTORS_TABLE} table is not the vec0 table a {dim}-dimensional {METRIC} index \
+         writes: {ddl}"
+    )))
 }
 
 /// One metadata value, refused when the key is absent.

@@ -20,7 +20,7 @@
     clippy::cast_possible_truncation
 )]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -43,20 +43,46 @@ const TOLERANCE: f32 = 1e-6;
 
 static DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
 
+/// A per-test directory, removed when the guard drops.
+///
+/// Created exclusively ([`std::fs::create_dir`], never `create_dir_all`), so
+/// a leftover from a run whose pid was reused fails the test instead of
+/// being opened with the stale rows an earlier run wrote. Every test binds
+/// the guard before the handles it opens inside the directory, so the
+/// directory is removed only after they have closed.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    /// The directory's path.
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// The database file this test owns inside the directory.
+    fn db(&self) -> PathBuf {
+        self.0.join("vectors.db")
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _unused = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Create a fresh temp directory unique to this test invocation.
-fn temp_dir(tag: &str) -> PathBuf {
+///
+/// The guard removes the directory when it drops; a name a leftover already
+/// holds fails the test's own [`std::fs::create_dir`] rather than being
+/// reused.
+fn temp_dir(tag: &str) -> TempDir {
     let seq = DIR_SEQ.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!(
         "loopctl-sqlite-vec-{}-{tag}-{seq}",
         std::process::id()
     ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-/// The database file one test owns.
-fn temp_db(tag: &str) -> PathBuf {
-    temp_dir(tag).join("vectors.db")
+    std::fs::create_dir(&dir).expect("the test's own temp directory is free");
+    TempDir(dir)
 }
 
 /// A deterministic corpus: `count` ids and `dim`-component vectors.
@@ -91,15 +117,15 @@ async fn both_indexes(
     corpus: &[(Uuid, Embedding)],
     dim: usize,
     tag: &str,
-) -> (LinearVectorIndex, SqliteVectorIndex, PathBuf) {
+) -> (LinearVectorIndex, SqliteVectorIndex, TempDir) {
     let linear = LinearVectorIndex::new(dim);
-    let path = temp_db(tag);
-    let sqlite = SqliteVectorIndex::open(&path, dim).unwrap();
+    let dir = temp_dir(tag);
+    let sqlite = SqliteVectorIndex::open(dir.db(), dim).unwrap();
     for (id, vector) in corpus {
         linear.add(*id, vector.clone()).await.unwrap();
         sqlite.add(*id, vector.clone()).await.unwrap();
     }
-    (linear, sqlite, path)
+    (linear, sqlite, dir)
 }
 
 /// Assert the two indexes answer one query with the same ids, order and
@@ -135,7 +161,8 @@ fn ids(matches: &[VectorMatch]) -> Vec<Uuid> {
 
 #[tokio::test]
 async fn a_stored_vector_is_its_own_best_match() {
-    let index = SqliteVectorIndex::open(temp_db("self-match"), 3).unwrap();
+    let dir = temp_dir("self-match");
+    let index = SqliteVectorIndex::open(dir.db(), 3).unwrap();
     let id = Uuid::new_v4();
     index
         .add(id, Embedding::from_slice(&[0.1, 0.9, 0.0]))
@@ -158,7 +185,7 @@ async fn a_stored_vector_is_its_own_best_match() {
 async fn ids_ordering_and_scores_match_the_linear_index_over_a_deterministic_corpus() {
     let dim = 8;
     let corpus = seeded_corpus(0x5eed, 40, dim);
-    let (linear, sqlite, _path) = both_indexes(&corpus, dim, "corpus").await;
+    let (linear, sqlite, _dir) = both_indexes(&corpus, dim, "corpus").await;
     for seed in 0..5_u64 {
         let query = seeded_corpus(0x1000 + seed, 1, dim).remove(0).1;
         for k in [1, 3, 5, 17, 40, 100] {
@@ -180,7 +207,7 @@ async fn parallel_orthogonal_and_opposite_vectors_rank_like_the_linear_index() {
         .iter()
         .map(|(id, components)| (*id, Embedding::from_slice(components)))
         .collect();
-    let (linear, sqlite, _path) = both_indexes(&corpus, 2, "axes").await;
+    let (linear, sqlite, _dir) = both_indexes(&corpus, 2, "axes").await;
     let query = Embedding::from_slice(&[1.0, 0.0]);
     assert_same_answer(&linear, &sqlite, &query, 4).await;
     let hits = sqlite.search(&query, 4).await.unwrap();
@@ -214,7 +241,7 @@ async fn equal_vectors_are_tied_and_ordered_by_id_ascending() {
             )
         })
         .collect();
-    let (linear, sqlite, _path) = both_indexes(&corpus, dim, "ties").await;
+    let (linear, sqlite, _dir) = both_indexes(&corpus, dim, "ties").await;
     let query = Embedding::from_slice(&[1.0, 0.0]);
     assert_same_answer(&linear, &sqlite, &query, 4).await;
     assert_same_answer(&linear, &sqlite, &query, 10).await;
@@ -243,7 +270,8 @@ async fn a_tie_that_straddles_the_cut_returns_the_reference_scores() {
         })
         .collect();
     let linear = LinearVectorIndex::new(dim);
-    let sqlite = SqliteVectorIndex::open(temp_db("tie-cut"), dim).unwrap();
+    let dir = temp_dir("tie-cut");
+    let sqlite = SqliteVectorIndex::open(dir.db(), dim).unwrap();
     for (id, vector) in &corpus {
         linear.add(*id, vector.clone()).await.unwrap();
         sqlite.add(*id, vector.clone()).await.unwrap();
@@ -278,7 +306,7 @@ async fn a_zero_vector_scores_zero_against_every_query_like_the_linear_index() {
         (Uuid::from_u128(2), Embedding::from_slice(&[0.0_f32, 0.0])),
         (Uuid::from_u128(3), Embedding::from_slice(&[-1.0_f32, 0.0])),
     ];
-    let (linear, sqlite, _path) = both_indexes(&corpus, 2, "zero-stored").await;
+    let (linear, sqlite, _dir) = both_indexes(&corpus, 2, "zero-stored").await;
     assert_eq!(
         sqlite.len(),
         3,
@@ -301,7 +329,7 @@ async fn a_zero_vector_scores_zero_against_every_query_like_the_linear_index() {
 #[tokio::test]
 async fn a_zero_query_returns_every_row_in_id_order_scored_zero() {
     let corpus = seeded_corpus(11, 5, 4);
-    let (linear, sqlite, _path) = both_indexes(&corpus, 4, "zero-query").await;
+    let (linear, sqlite, _dir) = both_indexes(&corpus, 4, "zero-query").await;
     let zero = Embedding::from_slice(&[0.0, 0.0, 0.0, 0.0]);
     assert_same_answer(&linear, &sqlite, &zero, 5).await;
     assert_same_answer(&linear, &sqlite, &zero, 3).await;
@@ -314,7 +342,7 @@ async fn a_non_finite_vector_is_stored_and_scores_zero_like_the_reference() {
         (Uuid::from_u128(1), Embedding::from_slice(&[1.0_f32, 0.0])),
         (Uuid::from_u128(2), Embedding::from_slice(&[f32::NAN, 1.0])),
     ];
-    let (linear, sqlite, _path) = both_indexes(&corpus, 2, "non-finite").await;
+    let (linear, sqlite, _dir) = both_indexes(&corpus, 2, "non-finite").await;
     let query = Embedding::from_slice(&[1.0, 0.0]);
     assert_same_answer(&linear, &sqlite, &query, 2).await;
     assert_same_answer(&linear, &sqlite, &query, 1).await;
@@ -326,7 +354,7 @@ async fn a_huge_magnitude_vector_is_scored_in_its_own_scale() {
         (Uuid::from_u128(1), Embedding::from_slice(&[1e30_f32, 0.0])),
         (Uuid::from_u128(2), Embedding::from_slice(&[0.0, 1e30_f32])),
     ];
-    let (linear, sqlite, _path) = both_indexes(&corpus, 2, "huge").await;
+    let (linear, sqlite, _dir) = both_indexes(&corpus, 2, "huge").await;
     let query = Embedding::from_slice(&[1.0, 0.0]);
     let hits = sqlite.search(&query, 2).await.unwrap();
     assert_eq!(
@@ -348,8 +376,49 @@ async fn a_huge_magnitude_vector_is_scored_in_its_own_scale() {
 }
 
 #[tokio::test]
+async fn a_huge_or_tiny_query_scores_one_against_itself() {
+    // Rescoring uses the prepared query, so the query and the stored vector
+    // share one scale. The raw slice would make the product of the two
+    // scales underflow in `f32` and the cosine come back `0.0` where the
+    // direction is identical.
+    let dir = temp_dir("magnitude");
+    let index = SqliteVectorIndex::open(dir.db(), 2).unwrap();
+    let huge = Uuid::from_u128(1);
+    let tiny = Uuid::from_u128(2);
+    index
+        .add(huge, Embedding::from_slice(&[1e30, 0.0]))
+        .await
+        .unwrap();
+    index
+        .add(tiny, Embedding::from_slice(&[0.0, 1e-30]))
+        .await
+        .unwrap();
+    let huge_hit = index
+        .search(&Embedding::from_slice(&[1e30, 0.0]), 1)
+        .await
+        .unwrap();
+    assert_eq!(huge_hit[0].id, huge, "the huge query finds its own vector");
+    assert!(
+        (huge_hit[0].score - 1.0).abs() <= TOLERANCE,
+        "a huge query scores one against itself: {}",
+        huge_hit[0].score
+    );
+    let tiny_hit = index
+        .search(&Embedding::from_slice(&[0.0, 1e-30]), 1)
+        .await
+        .unwrap();
+    assert_eq!(tiny_hit[0].id, tiny, "the tiny query finds its own vector");
+    assert!(
+        (tiny_hit[0].score - 1.0).abs() <= TOLERANCE,
+        "a tiny query scores one against itself: {}",
+        tiny_hit[0].score
+    );
+}
+
+#[tokio::test]
 async fn a_dimension_mismatch_on_add_is_rejected_and_nothing_is_stored() {
-    let index = SqliteVectorIndex::open(temp_db("dim-add"), 2).unwrap();
+    let dir = temp_dir("dim-add");
+    let index = SqliteVectorIndex::open(dir.db(), 2).unwrap();
     let rejection = index
         .add(Uuid::new_v4(), Embedding::from_slice(&[1.0, 0.0, 0.0]))
         .await;
@@ -367,7 +436,8 @@ async fn a_dimension_mismatch_on_add_is_rejected_and_nothing_is_stored() {
 
 #[tokio::test]
 async fn a_dimension_mismatch_on_search_is_rejected() {
-    let index = SqliteVectorIndex::open(temp_db("dim-search"), 2).unwrap();
+    let dir = temp_dir("dim-search");
+    let index = SqliteVectorIndex::open(dir.db(), 2).unwrap();
     index
         .add(Uuid::new_v4(), Embedding::from_slice(&[1.0, 0.0]))
         .await
@@ -388,7 +458,8 @@ async fn a_dimension_mismatch_on_search_is_rejected() {
 
 #[tokio::test]
 async fn reopening_with_another_dimension_is_refused_and_leaves_the_vectors_intact() {
-    let path = temp_db("dim-reopen");
+    let dir = temp_dir("dim-reopen");
+    let path = dir.db();
     let id = Uuid::from_u128(42);
     {
         let index = SqliteVectorIndex::open(&path, 3).unwrap();
@@ -428,7 +499,8 @@ async fn a_schema_version_or_metric_this_build_does_not_write_is_refused() {
         ("metric", "l2", "scores with"),
         ("dim", "not-a-number", "dimensional"),
     ] {
-        let path = temp_db("meta-refusal");
+        let dir = temp_dir("meta-refusal");
+        let path = dir.db();
         {
             let index = SqliteVectorIndex::open(&path, 2).unwrap();
             index
@@ -479,7 +551,8 @@ async fn a_schema_version_or_metric_this_build_does_not_write_is_refused() {
 
 #[tokio::test]
 async fn metadata_without_a_vector_table_is_refused_rather_than_repaired() {
-    let path = temp_db("half-index");
+    let dir = temp_dir("half-index");
+    let path = dir.db();
     let squatter = rusqlite::Connection::open(&path).unwrap();
     squatter
         .execute_batch(
@@ -499,7 +572,8 @@ async fn metadata_without_a_vector_table_is_refused_rather_than_repaired() {
 
 #[tokio::test]
 async fn a_vectors_table_without_metadata_is_refused() {
-    let path = temp_db("stray-table");
+    let dir = temp_dir("stray-table");
+    let path = dir.db();
     let squatter = rusqlite::Connection::open(&path).unwrap();
     squatter
         .execute_batch("CREATE TABLE vector_index_vectors (id TEXT PRIMARY KEY)")
@@ -514,8 +588,38 @@ async fn a_vectors_table_without_metadata_is_refused() {
 }
 
 #[tokio::test]
+async fn metadata_beside_an_ordinary_vectors_table_is_refused() {
+    // The metadata rows alone cannot say what made the table: an ordinary
+    // table of the same name passes a presence check and then fails the
+    // first KNN query with `no such column: k`. The stored definition is
+    // compared against the `vec0` table this build writes.
+    let dir = temp_dir("plain-table");
+    let path = dir.db();
+    let squatter = rusqlite::Connection::open(&path).unwrap();
+    squatter
+        .execute_batch(
+            "CREATE TABLE vector_index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);\
+             INSERT INTO vector_index_meta(key, value) VALUES \
+             ('schema_version', '1'), ('dim', '2'), ('metric', 'cosine');\
+             CREATE TABLE vector_index_vectors (id TEXT PRIMARY KEY, embedding BLOB)",
+        )
+        .unwrap();
+    drop(squatter);
+    let refusal = SqliteVectorIndex::open(&path, 2);
+    assert!(
+        matches!(
+            &refusal,
+            Err(SqliteMemoryError::IncompatibleIndex(message)) if message.contains("vec0")
+        ),
+        "a table that is not the vec0 table the index writes is refused: {:?}",
+        refusal.err()
+    );
+}
+
+#[tokio::test]
 async fn an_untouched_file_is_provisioned_once_and_both_handles_share_it() {
-    let path = temp_db("idempotent");
+    let dir = temp_dir("idempotent");
+    let path = dir.db();
     let first = SqliteVectorIndex::open(&path, 2).unwrap();
     let second = SqliteVectorIndex::open(&path, 2).expect("a second open is idempotent");
     let id = Uuid::from_u128(5);
@@ -533,7 +637,8 @@ async fn an_untouched_file_is_provisioned_once_and_both_handles_share_it() {
 
 #[tokio::test]
 async fn replacing_an_id_leaves_one_row_and_no_stale_vector() {
-    let path = temp_db("upsert");
+    let dir = temp_dir("upsert");
+    let path = dir.db();
     let index = SqliteVectorIndex::open(&path, 2).unwrap();
     let id = Uuid::from_u128(9);
     index
@@ -579,7 +684,8 @@ async fn replacing_an_id_leaves_one_row_and_no_stale_vector() {
 
 #[tokio::test]
 async fn a_rejected_add_leaves_the_row_count_and_the_vectors_as_they_were() {
-    let path = temp_db("failed-write");
+    let dir = temp_dir("failed-write");
+    let path = dir.db();
     let index = SqliteVectorIndex::open(&path, 2).unwrap();
     let stored = Uuid::from_u128(1);
     index
@@ -600,7 +706,8 @@ async fn a_rejected_add_leaves_the_row_count_and_the_vectors_as_they_were() {
 
 #[tokio::test]
 async fn a_failed_replacement_rolls_back_to_the_vector_it_was_replacing() {
-    let path = temp_db("rollback");
+    let dir = temp_dir("rollback");
+    let path = dir.db();
     let index = SqliteVectorIndex::open(&path, 2).unwrap();
     let id = Uuid::from_u128(0xa);
     index
@@ -638,7 +745,8 @@ async fn a_failed_replacement_rolls_back_to_the_vector_it_was_replacing() {
 
 #[tokio::test]
 async fn a_zero_vector_replaces_an_id_and_the_id_replaces_its_zero_vector() {
-    let index = SqliteVectorIndex::open(temp_db("upsert-tables"), 2).unwrap();
+    let dir = temp_dir("upsert-tables");
+    let index = SqliteVectorIndex::open(dir.db(), 2).unwrap();
     let id = Uuid::from_u128(3);
     index
         .add(id, Embedding::from_slice(&[0.0, 1.0]))
@@ -675,7 +783,8 @@ async fn a_zero_vector_replaces_an_id_and_the_id_replaces_its_zero_vector() {
 
 #[tokio::test]
 async fn removing_an_id_is_idempotent_and_the_count_stays_accurate() {
-    let index = SqliteVectorIndex::open(temp_db("remove"), 2).unwrap();
+    let dir = temp_dir("remove");
+    let index = SqliteVectorIndex::open(dir.db(), 2).unwrap();
     let kept = Uuid::from_u128(1);
     let removed = Uuid::from_u128(2);
     index
@@ -704,7 +813,8 @@ async fn removing_an_id_is_idempotent_and_the_count_stays_accurate() {
 
 #[tokio::test]
 async fn a_zero_vector_is_removed_like_any_other() {
-    let index = SqliteVectorIndex::open(temp_db("remove-zero"), 2).unwrap();
+    let dir = temp_dir("remove-zero");
+    let index = SqliteVectorIndex::open(dir.db(), 2).unwrap();
     let id = Uuid::from_u128(8);
     index
         .add(id, Embedding::from_slice(&[0.0, 0.0]))
@@ -726,7 +836,8 @@ async fn a_zero_vector_is_removed_like_any_other() {
 #[tokio::test]
 async fn k_zero_returns_no_matches_and_a_large_k_returns_every_vector() {
     let corpus = seeded_corpus(21, 3, 2);
-    let index = SqliteVectorIndex::open(temp_db("k-range"), 2).unwrap();
+    let dir = temp_dir("k-range");
+    let index = SqliteVectorIndex::open(dir.db(), 2).unwrap();
     for (id, vector) in &corpus {
         index.add(*id, vector.clone()).await.unwrap();
     }
@@ -743,7 +854,7 @@ async fn k_zero_returns_no_matches_and_a_large_k_returns_every_vector() {
 async fn a_k_past_the_extension_limit_returns_the_whole_ranking() {
     let dim = 4;
     let corpus = seeded_corpus(31, 8, dim);
-    let (linear, sqlite, _path) = both_indexes(&corpus, dim, "large-k").await;
+    let (linear, sqlite, _dir) = both_indexes(&corpus, dim, "large-k").await;
     let query = seeded_corpus(77, 1, dim).remove(0).1;
     assert_same_answer(&linear, &sqlite, &query, 5000).await;
     assert_same_answer(&linear, &sqlite, &query, 4097).await;
@@ -757,7 +868,8 @@ async fn a_k_past_the_extension_limit_returns_the_whole_ranking() {
 
 #[tokio::test]
 async fn search_on_an_empty_index_returns_no_matches() {
-    let index = SqliteVectorIndex::open(temp_db("empty"), 2).unwrap();
+    let dir = temp_dir("empty");
+    let index = SqliteVectorIndex::open(dir.db(), 2).unwrap();
     let hits = index
         .search(&Embedding::from_slice(&[1.0, 0.0]), 5)
         .await
@@ -770,7 +882,8 @@ async fn search_on_an_empty_index_returns_no_matches() {
 async fn closing_and_reopening_the_index_keeps_every_vector() {
     let dim = 6;
     let corpus = seeded_corpus(41, 12, dim);
-    let path = temp_db("reopen");
+    let dir = temp_dir("reopen");
+    let path = dir.db();
     {
         let index = SqliteVectorIndex::open(&path, dim).unwrap();
         for (id, vector) in &corpus {
@@ -792,7 +905,8 @@ async fn closing_and_reopening_the_index_keeps_every_vector() {
 
 #[tokio::test]
 async fn uuids_round_trip_losslessly() {
-    let index = SqliteVectorIndex::open(temp_db("uuids"), 2).unwrap();
+    let dir = temp_dir("uuids");
+    let index = SqliteVectorIndex::open(dir.db(), 2).unwrap();
     let stored = [Uuid::nil(), Uuid::from_u128(u128::MAX), Uuid::new_v4()];
     for (slot, id) in stored.iter().enumerate() {
         let component = f32::from(u8::try_from(slot + 1).unwrap());
@@ -820,7 +934,8 @@ async fn uuids_round_trip_losslessly() {
 async fn concurrent_writers_and_searchers_keep_the_index_consistent() {
     let dim = 4;
     let corpus = seeded_corpus(51, 24, dim);
-    let index = std::sync::Arc::new(SqliteVectorIndex::open(temp_db("concurrent"), dim).unwrap());
+    let dir = temp_dir("concurrent");
+    let index = std::sync::Arc::new(SqliteVectorIndex::open(dir.db(), dim).unwrap());
     let mut writers = Vec::new();
     for (slot, (id, vector)) in corpus.iter().enumerate() {
         let writer = std::sync::Arc::clone(&index);
@@ -855,8 +970,9 @@ async fn concurrent_writers_and_searchers_keep_the_index_consistent() {
 
 #[test]
 fn a_write_waits_out_a_competing_writer_and_then_lands() {
-    let index = SqliteVectorIndex::open(temp_db("contention"), 2).unwrap();
-    let path = temp_db("contention");
+    let dir = temp_dir("contention");
+    let path = dir.db();
+    let index = SqliteVectorIndex::open(&path, 2).unwrap();
     let (locked, waiting) = std::sync::mpsc::channel();
     let holder = std::thread::spawn(move || {
         let conn = rusqlite::Connection::open(&path).unwrap();
@@ -866,12 +982,18 @@ fn a_write_waits_out_a_competing_writer_and_then_lands() {
         conn.execute_batch("COMMIT").unwrap();
     });
     waiting.recv().unwrap();
+    let started = std::time::Instant::now();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let id = Uuid::from_u128(7);
     runtime
         .block_on(index.add(id, Embedding::from_slice(&[1.0, 0.0])))
         .expect("the write waits for the lock and then lands");
+    let waited = started.elapsed();
     holder.join().unwrap();
+    assert!(
+        waited >= Duration::from_millis(100),
+        "the write waited out the competing writer instead of landing at once: {waited:?}"
+    );
     assert_eq!(index.len(), 1, "the waited-for write is the only row");
     let hits = runtime
         .block_on(index.search(&Embedding::from_slice(&[1.0, 0.0]), 1))
@@ -897,9 +1019,45 @@ fn a_contended_write_carries_the_typed_contention_error() {
     );
 }
 
+#[test]
+fn a_contended_first_open_waits_out_the_journal_switch_and_then_lands() {
+    // The journal-mode switch is a lock upgrade SQLite answers `BUSY` at
+    // once — without consulting the busy handler — while another connection
+    // holds a write reservation, so the open spends its busy budget
+    // retrying the switch rather than failing the first open of a contended
+    // file.
+    let dir = temp_dir("first-open");
+    let path = dir.db();
+    let (reserved, waiting) = std::sync::mpsc::channel();
+    let holder_path = path.clone();
+    let holder = std::thread::spawn(move || {
+        let conn = rusqlite::Connection::open(&holder_path).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        reserved.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        conn.execute_batch("COMMIT").unwrap();
+    });
+    waiting.recv().unwrap();
+    let started = std::time::Instant::now();
+    let index = SqliteVectorIndex::open(&path, 2)
+        .expect("the first open waits out the journal switch under the reservation");
+    let waited = started.elapsed();
+    holder.join().unwrap();
+    assert!(
+        waited >= Duration::from_millis(150),
+        "the open waited for the reserved lock instead of failing at once: {waited:?}"
+    );
+    assert_eq!(
+        index.len(),
+        0,
+        "and the index is provisioned once the reservation lifts"
+    );
+}
+
 #[tokio::test]
 async fn the_shared_vector_contract_holds_over_the_sqlite_index() {
-    let root = temp_dir("contract");
+    let dir = temp_dir("contract");
+    let root = dir.path().to_path_buf();
     let make: loopctl_vector::contract::IndexFactory = Box::new(move |name, dim| {
         let path = root.join(format!("{name}.db"));
         Box::pin(async move {
@@ -930,7 +1088,8 @@ async fn the_shared_vector_contract_holds_over_the_sqlite_index() {
 #[tokio::test]
 async fn the_vector_memory_store_retrieves_over_the_sqlite_index() {
     let dim = 128;
-    let path = temp_db("store");
+    let dir = temp_dir("store");
+    let path = dir.db();
     let store = VectorMemoryStore::new(
         Box::new(HashingEmbedder::new(dim)),
         Box::new(SqliteVectorIndex::open(&path, dim).unwrap()),
@@ -969,9 +1128,10 @@ async fn the_vector_memory_store_retrieves_over_the_sqlite_index() {
 async fn the_golden_set_precision_survives_the_sqlite_backend() {
     let set = golden_set();
     let dim = 128;
+    let dir = temp_dir("golden");
     let store = VectorMemoryStore::new(
         Box::new(HashingEmbedder::new(dim)),
-        Box::new(SqliteVectorIndex::open(temp_db("golden"), dim).unwrap()),
+        Box::new(SqliteVectorIndex::open(dir.db(), dim).unwrap()),
     );
     for fixture_entry in &set.entries {
         store.store(fixture_entry.clone()).await.unwrap();
@@ -992,7 +1152,8 @@ async fn the_golden_set_precision_survives_the_sqlite_backend() {
 #[tokio::test]
 async fn reopening_the_index_does_not_restore_the_stores_payloads() {
     let dim = 64;
-    let path = temp_db("payloads");
+    let dir = temp_dir("payloads");
+    let path = dir.db();
     let entries = [
         MemoryEntry::new(MemoryCategory::Fact, "the wal checkpoint bounds the log"),
         MemoryEntry::new(MemoryCategory::Strategy, "glob expands patterns quickly"),
@@ -1039,7 +1200,8 @@ async fn reopening_the_index_does_not_restore_the_stores_payloads() {
 #[tokio::test]
 async fn a_memory_store_and_a_vector_index_share_one_file() {
     let dim = 64;
-    let path = temp_db("shared-file");
+    let dir = temp_dir("shared-file");
+    let path = dir.db();
     let memory = SqliteMemoryStore::open(&path).unwrap();
     let index = SqliteVectorIndex::open(&path, dim).unwrap();
     let embedder = HashingEmbedder::new(dim);
@@ -1090,7 +1252,8 @@ async fn a_memory_store_and_a_vector_index_share_one_file() {
 
 #[tokio::test]
 async fn a_memory_store_opened_after_the_index_still_bootstraps() {
-    let path = temp_db("order");
+    let dir = temp_dir("order");
+    let path = dir.db();
     {
         let index = SqliteVectorIndex::open(&path, 4).unwrap();
         index
@@ -1116,7 +1279,8 @@ async fn a_memory_store_opened_after_the_index_still_bootstraps() {
 
 #[tokio::test]
 async fn the_extension_reports_its_version_on_every_opened_connection() {
-    let path = temp_db("version");
+    let dir = temp_dir("version");
+    let path = dir.db();
     let first = SqliteVectorIndex::open(&path, 2).unwrap();
     let version = first.extension_version().to_string();
     assert!(

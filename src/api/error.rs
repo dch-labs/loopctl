@@ -570,7 +570,9 @@ pub const MAX_RATE_LIMIT_VALUE_CHARS: usize = 128;
 /// front of the carrier's own words when
 /// [`TransportRequest::deadline`](crate::transport::TransportRequest::deadline)
 /// is what elapsed — in the send and while the body is still streaming
-/// alike. The prefix is this crate's own, so the answer does not depend on
+/// alike. A client read or connect timeout that fired first is not prefixed:
+/// only the deadline the request named is the one this crate can reason
+/// about. The prefix is this crate's own, so the answer does not depend on
 /// how a carrier words a timeout.
 pub(crate) const TIMED_OUT_PREFIX: &str = "request timed out";
 
@@ -1011,9 +1013,12 @@ impl ApiError {
     /// carrier builds when a request's
     /// [`deadline`](crate::transport::TransportRequest::deadline) cuts an
     /// exchange, whether the send never answered or the body was still
-    /// streaming — and `false` for every other failure. A host that puts a
-    /// deadline on a streaming request reads it to tell a retry that will
-    /// die at the same mark from one that may yet succeed.
+    /// streaming — and `false` for every other failure. A client's own read
+    /// or connect timeout is not the request's deadline, however it fires,
+    /// and answers `false`: the retry ladder and the non-streaming fallback
+    /// still apply to it. A host that puts a deadline on a streaming request
+    /// reads this to tell a retry that will die at the same mark from one
+    /// that may yet succeed.
     ///
     /// # Example
     ///

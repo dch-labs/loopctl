@@ -159,6 +159,13 @@ fn ids(matches: &[VectorMatch]) -> Vec<Uuid> {
     matches.iter().map(|hit| hit.id).collect()
 }
 
+/// The journal mode a fresh connection reports for the file at `path`.
+fn journal_mode(path: &Path) -> String {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap()
+}
+
 #[tokio::test]
 async fn a_stored_vector_is_its_own_best_match() {
     let dir = temp_dir("self-match");
@@ -567,6 +574,58 @@ async fn metadata_without_a_vector_table_is_refused_rather_than_repaired() {
         matches!(refusal, Err(SqliteMemoryError::IncompatibleIndex(_))),
         "metadata with no vector table is refused: {:?}",
         refusal.err()
+    );
+    assert_eq!(
+        journal_mode(&path),
+        "delete",
+        "and the refused open left the file's journal mode alone — the WAL switch follows the schema decision"
+    );
+}
+
+#[tokio::test]
+async fn a_mutation_caches_the_count_it_observed_not_a_stale_adjustment() {
+    // Another handle can change the rows between this handle's writes: the
+    // count a failed query falls back on must be one the file answered
+    // inside the write, never this handle's last figure moved by one.
+    let dir = temp_dir("count-observer");
+    let path = dir.db();
+    let first = SqliteVectorIndex::open(&path, 2).unwrap();
+    for slot in 1..=5_u128 {
+        first
+            .add(Uuid::from_u128(slot), Embedding::from_slice(&[1.0, 0.0]))
+            .await
+            .unwrap();
+    }
+    let second = SqliteVectorIndex::open(&path, 2).unwrap();
+    for slot in 1..=5_u128 {
+        second.remove(Uuid::from_u128(slot)).await.unwrap();
+    }
+    let fresh = Uuid::from_u128(9);
+    first
+        .add(fresh, Embedding::from_slice(&[0.0, 1.0]))
+        .await
+        .unwrap();
+
+    let saboteur = rusqlite::Connection::open(&path).unwrap();
+    saboteur
+        .execute_batch("DROP TABLE vector_index_unscored")
+        .unwrap();
+    assert_eq!(
+        first.len(),
+        1,
+        "the count a failed query falls back on is the one the write observed, not six"
+    );
+}
+
+#[tokio::test]
+async fn a_fresh_open_leaves_the_file_in_wal() {
+    let dir = temp_dir("fresh-wal");
+    let path = dir.db();
+    let _index = SqliteVectorIndex::open(&path, 2).unwrap();
+    assert_eq!(
+        journal_mode(&path),
+        "wal",
+        "the open this file adopted switches it to WAL"
     );
 }
 

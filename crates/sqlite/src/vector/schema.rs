@@ -97,13 +97,6 @@ fn create_unscored_table() -> String {
     format!("CREATE TABLE IF NOT EXISTS {UNSCORED_TABLE} (id TEXT PRIMARY KEY)")
 }
 
-/// Whether `id` has a row in either table.
-///
-/// Read inside a write transaction before an upsert, so the cached count
-/// knows whether the write added an entry or replaced one.
-pub const EXISTS_ID: &str = "SELECT EXISTS(SELECT 1 FROM vector_index_vectors WHERE id = ?1) \
-     OR EXISTS(SELECT 1 FROM vector_index_unscored WHERE id = ?1)";
-
 /// Drops `id`'s vector row, if any.
 ///
 /// One row at most: the id is the `vec0` table's primary key, so the

@@ -204,7 +204,7 @@ use uuid::Uuid;
 use crate::error::SqliteMemoryError;
 use crate::vector::encode::{Prepared, score};
 use crate::vector::schema::{
-    COUNT_ROWS, DELETE_UNSCORED, DELETE_VECTOR, EXISTS_ID, INSERT_UNSCORED, INSERT_VECTOR,
+    COUNT_ROWS, DELETE_UNSCORED, DELETE_VECTOR, INSERT_UNSCORED, INSERT_VECTOR,
     SELECT_EXACT_RANKED, SELECT_IDS_IN_ORDER, SELECT_KNN, SELECT_UNSCORED_IDS,
 };
 
@@ -292,8 +292,9 @@ impl SqliteVectorIndex {
     /// every later one. A file holding an index with a different dimension,
     /// metric or schema version is refused with
     /// [`SqliteMemoryError::IncompatibleIndex`] and left untouched: nothing
-    /// is written before that decision, so the existing data is never
-    /// modified by a refused open.
+    /// is written before that decision, the journal-mode switch to `WAL`
+    /// included, so the existing data — and the file's own journal mode — is
+    /// never modified by a refused open.
     ///
     /// # Errors
     ///
@@ -343,17 +344,19 @@ impl SqliteVectorIndex {
     /// Configure a fresh connection: pragmas, the extension, the schema.
     ///
     /// Both constructors differ only in how they obtain the connection;
-    /// everything after it is this one path.
+    /// everything after it is this one path. The journal-mode switch is the
+    /// one persistent change an open makes, so it follows the schema
+    /// decision: a file this open refuses keeps the journal mode it had.
     ///
     /// # Errors
     ///
     /// Any pragma, extension initialization, provisioning or count failure.
     fn configure(mut conn: Connection, dim: usize) -> Result<Self, SqliteMemoryError> {
         conn.busy_timeout(BUSY_TIMEOUT)?;
-        switch_to_wal(&conn)?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
         let extension = install_extension(&conn)?;
         schema::provision(&mut conn, dim)?;
+        switch_to_wal(&conn)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         let count = count_rows(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -627,11 +630,12 @@ fn install_extension(conn: &Connection) -> Result<String, SqliteMemoryError> {
 
 /// Write one entry, replacing whatever the id held before.
 ///
-/// The existence probe, the deletes and the insert share one write
-/// transaction, so the id survives in exactly one table and the cached count
-/// moves by one only when the id is new. The count is updated under the
-/// connection mutex, after the commit, so two mutations cannot interleave
-/// their bookkeeping.
+/// The deletes and the insert share one write transaction, so the id
+/// survives in exactly one table. The count the write leaves behind is read
+/// inside that transaction — the file's own rows, never this handle's last
+/// guess at them, since another handle may have changed them — and published
+/// under the connection mutex after the commit, so two mutations cannot
+/// interleave their bookkeeping.
 ///
 /// # Errors
 ///
@@ -644,7 +648,6 @@ fn upsert(
     count: &AtomicUsize,
 ) -> Result<(), SqliteMemoryError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let existed: bool = tx.query_row(EXISTS_ID, params![id], |row| row.get(0))?;
     if let Some(vector) = prepared {
         tx.execute(DELETE_UNSCORED, params![id])?;
         tx.execute(DELETE_VECTOR, params![id])?;
@@ -653,28 +656,36 @@ fn upsert(
         tx.execute(DELETE_VECTOR, params![id])?;
         tx.execute(INSERT_UNSCORED, params![id])?;
     }
+    let total: i64 = tx.query_row(COUNT_ROWS, [], |row| row.get(0))?;
     tx.commit().map_err(SqliteMemoryError::from)?;
-    if !existed {
-        let current = count.load(AtomicOrdering::Acquire);
-        count.store(current.saturating_add(1), AtomicOrdering::Release);
-    }
+    count.store(
+        usize::try_from(total).unwrap_or(usize::MAX),
+        AtomicOrdering::Release,
+    );
     Ok(())
 }
 
 /// Delete one entry from whichever table holds it.
+///
+/// The count the delete leaves behind is read inside the transaction and
+/// published under the connection mutex after the commit, the way
+/// [`upsert`]'s is: what a later failed count falls back on is a count the
+/// file answered, never an adjustment of a stale figure another handle has
+/// moved on from.
 ///
 /// # Errors
 ///
 /// Any statement or the commit fails; the transaction rolls back.
 fn delete(conn: &mut Connection, id: &str, count: &AtomicUsize) -> Result<(), SqliteMemoryError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let vectors = tx.execute(DELETE_VECTOR, params![id])?;
-    let unscored = tx.execute(DELETE_UNSCORED, params![id])?;
+    tx.execute(DELETE_VECTOR, params![id])?;
+    tx.execute(DELETE_UNSCORED, params![id])?;
+    let total: i64 = tx.query_row(COUNT_ROWS, [], |row| row.get(0))?;
     tx.commit().map_err(SqliteMemoryError::from)?;
-    if vectors.saturating_add(unscored) > 0 {
-        let current = count.load(AtomicOrdering::Acquire);
-        count.store(current.saturating_sub(1), AtomicOrdering::Release);
-    }
+    count.store(
+        usize::try_from(total).unwrap_or(usize::MAX),
+        AtomicOrdering::Release,
+    );
     Ok(())
 }
 

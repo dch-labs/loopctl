@@ -300,8 +300,10 @@ impl SqliteVectorIndex {
     ///
     /// [`SqliteMemoryError::IncompatibleIndex`] when `dim` is outside
     /// `1..=8192`, or when the file already holds an index this shape cannot
-    /// adopt (a different dimension, metric or schema version, or half of
-    /// the pair of metadata and vector table).
+    /// adopt: a different dimension, metric or schema version, half of the
+    /// metadata and table set, a `vector_index_vectors` that is not the
+    /// `vec0` table this build writes, or a `vector_index_unscored` that is
+    /// missing or not this build's.
     /// [`SqliteMemoryError::ExtensionUnavailable`] when the embedded
     /// `sqlite-vec` extension fails to initialize on the new connection or
     /// does not answer `vec_version()`. Any other failure is the database's

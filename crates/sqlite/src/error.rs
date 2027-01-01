@@ -72,13 +72,14 @@ pub enum SqliteMemoryError {
 
     /// The file holds a vector index this open cannot adopt.
     ///
-    /// Raised by the vector index's `open` before any statement runs: the
-    /// requested dimension is outside the range
-    /// `sqlite-vec` indexes, or the file already carries an index whose
-    /// schema version, dimension or metric disagrees with the one asked for
-    /// — or carries only half of the metadata-and-vector-table pair. Nothing
-    /// is written before the decision, so a refused open leaves the existing
-    /// data exactly as it was.
+    /// Raised by the vector index's `open` before anything is written: the
+    /// requested dimension is outside the range `sqlite-vec` indexes, or the
+    /// file already carries an index whose schema version, dimension or
+    /// metric disagrees with the one asked for, or carries half of the
+    /// metadata-and-table set, or a `vector_index_vectors` or
+    /// `vector_index_unscored` that is not the table this build writes.
+    /// Nothing is written before the decision, so a refused open leaves the
+    /// existing data — and the file's journal mode — exactly as it was.
     #[error("incompatible vector index: {0}")]
     IncompatibleIndex(String),
 

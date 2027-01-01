@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ## [Unreleased]
 
-## [0.8.0] - 2027-01-01
+## [0.8.0] - 2027-01-02
 
 ### Added
 
@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 ### Changed
 
 - **`SqliteMemoryStore` hands its work to tokio's blocking pool, stamps carry generations, and a busy wait answers by name** — inside a tokio runtime `store`, `retrieve` and `consolidate` run on `tokio::task::spawn_blocking` (outside one, on the polling thread as before), every write transaction takes the write lock up front (`BEGIN IMMEDIATE`), retrieval reads and scores every row and keeps a bounded heap of the best `limit` entries, and access stamps carry the generation of the row a retrieval read — rows and stamps gain a `generation` column on open, allocated from one `generation_sequence` row per file, so a retrieval that selected old content never credits its replacement. The busy handler bounds a wait it was not armed for by the write timeout from its first retry, each bootstrap statement is armed with the full write budget, and contention past the timeout answers `SqliteMemoryError::Busy` — across the trait boundary `LoopError::MemoryBusy { backend }` (`backend: "loopctl-sqlite"`) rather than a `Memory` string. **Migration:** `SqliteMemoryError` gains a `Worker(String)` variant — a panic inside the blocking worker, or a cancelled task — and a `Busy(String)` variant for `SQLITE_BUSY`/`SQLITE_LOCKED` after an operation's wait for the write lock, with the `rusqlite` error still the `Sqlite` variant's `source` for every other failure, so an exhaustive `match` on it needs two new arms; across the trait boundary that contention is the new `LoopError::MemoryBusy { backend }` rather than a `Memory` string, and a database this version has opened should not be handed back to a pre-`generation` binary.
+
+- **`rusqlite` 0.43 → 0.44 — the error type `SqliteMemoryError::Sqlite` carries moves with the crate** — the requirement moved (`rusqlite = "0.44"`, `bundled` as before) with no code change: `SqliteMemoryError::Sqlite` still wraps `rusqlite::Error` verbatim (the `#[from]` variant the constructors' errors ride), so a host that matches that variant against its own `rusqlite::Error` — or converts one into the store's error with `?` — moves its `rusqlite` to `0.44` with this crate, while a consumer that never names `rusqlite` is unaffected. **Migration:** move every direct `rusqlite` dependency to `0.44`; match arms over `SqliteMemoryError::Sqlite(e)` and `?` conversions from `rusqlite::Error` follow the same version. As with the earlier bumps, the native dependency line moved with it — `rusqlite` 0.44 requires `libsqlite3-sys ^0.41` where 0.43 took `^0.40`, and every `libsqlite3-sys` declares `links = "sqlite3"` — so another package in the graph pinning the older line (an older `rusqlite` in transitively, or another native SQLite binding) must move before the graph resolves.
 
 ## [0.7.0] - 2026-11-28
 

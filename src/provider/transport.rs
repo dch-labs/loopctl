@@ -18,8 +18,9 @@
 //! stream of raw chunks — without buffering the body.
 
 use futures::StreamExt;
+use std::time::{Duration, Instant};
 
-use crate::api::error::ApiError;
+use crate::api::error::{ApiError, TIMED_OUT_PREFIX};
 use crate::transport::{
     BoxSendFuture, Header, HttpTransport, Method, TransportRequest, TransportResponse,
 };
@@ -68,12 +69,14 @@ impl HttpTransport for ReqwestTransport {
     ) -> BoxSendFuture<Result<TransportResponse, ApiError>> {
         let builder = request_builder(&self.client, &request);
         Box::pin(async move {
+            let started = Instant::now();
+            let deadline = request.deadline;
             let response = builder.body(request.body).send().await.map_err(|error| {
-                let failure = transport_failure(&error);
+                let failure = transport_failure(&error, deadline, started);
                 log_transport_failure(&failure.to_string());
                 failure
             })?;
-            Ok(split_response(response))
+            Ok(split_response(response, deadline, started))
         })
     }
 
@@ -124,21 +127,6 @@ fn apply_header(builder: reqwest::RequestBuilder, header: &Header) -> reqwest::R
     builder.header(header.name.as_str(), header.value.as_str())
 }
 
-/// How a transport failure that was the request's deadline names itself.
-///
-/// The one transport failure a caller may need to tell from the rest — the
-/// context probe labels its failures `timeout` or `http` — rides in the
-/// message, since [`ApiError::http`] carries nothing else; the prefix is
-/// this crate's own, so it does not depend on how the carrier words a
-/// timeout.
-pub(super) const TIMED_OUT_PREFIX: &str = "request timed out";
-
-/// Whether a transport failure is the request's own deadline elapsing.
-#[cfg_attr(not(feature = "openai"), allow(dead_code))]
-pub(super) fn is_timeout(error: &ApiError) -> bool {
-    matches!(error, ApiError::Http(message, _) if message.starts_with(TIMED_OUT_PREFIX))
-}
-
 /// The carrier's failure as the plain text the wire produced.
 ///
 /// The error enum's `Display` prefixes every variant (`HTTP error: …`),
@@ -179,11 +167,40 @@ fn log_transport_failure(error: &str) {
     );
 }
 
+/// Slack allowed when comparing the request's span against its deadline.
+///
+/// A timer may wake a hair before the wall clock reaches the instant it was
+/// armed for; a timeout that fired is still the request's own deadline
+/// within a few milliseconds of its span.
+const DEADLINE_SLACK: Duration = Duration::from_millis(5);
+
+/// Whether a carrier timeout is the request's own deadline elapsing.
+///
+/// `reqwest::Error::is_timeout` answers `true` for the client's read and
+/// connect timeouts as well as for the request's total timeout, so the
+/// predicate alone cannot tell the deadline the request named from a client
+/// knob that fired first. Only a request that named a deadline, whose span
+/// has reached it, may name it here; every other timeout stays a plain
+/// transport failure the retry ladder and the non-streaming fallback still
+/// apply to.
+fn deadline_elapsed(error: &reqwest::Error, deadline: Option<Duration>, started: Instant) -> bool {
+    error.is_timeout()
+        && deadline.is_some_and(|limit| started.elapsed().saturating_add(DEADLINE_SLACK) >= limit)
+}
+
 /// A send failure as the caller receives it: the carrier's own text, with
-/// the crate's timeout prefix in front when the request's deadline is what
-/// elapsed.
-fn transport_failure(error: &reqwest::Error) -> ApiError {
-    if error.is_timeout() {
+/// the crate's timeout prefix in front when the request's own deadline is
+/// what elapsed.
+///
+/// A client read or connect timeout that fired first is not that deadline —
+/// see [`deadline_elapsed`] — so it keeps the carrier's words alone and the
+/// ladder treats it as any other transport failure.
+fn transport_failure(
+    error: &reqwest::Error,
+    deadline: Option<Duration>,
+    started: Instant,
+) -> ApiError {
+    if deadline_elapsed(error, deadline, started) {
         ApiError::http(format!("{TIMED_OUT_PREFIX}: {error}"))
     } else {
         ApiError::http(error.to_string())
@@ -199,19 +216,30 @@ fn transport_failure(error: &reqwest::Error) -> ApiError {
 /// received value travels with it. The headers are listed in the order the
 /// header map holds them — a name's values together, not where each sat on
 /// the wire — so the wire's own sequence is not kept. A chunk that fails
-/// to read surfaces as the transport-level [`ApiError::http`] its item
-/// carries.
-fn split_response(response: reqwest::Response) -> TransportResponse {
+/// to read is classified the way a failed send is: the carrier's own
+/// words, with the crate's timeout prefix in front when the request's own
+/// deadline is what elapsed — a client read or connect timeout that fired
+/// first is not that deadline — and logged as a transport failure the way
+/// a send's is. A deadline that fires while the body streams therefore
+/// reads `request timed out: …` and answers [`ApiError::is_timeout`], where
+/// the raw decode error named neither.
+fn split_response(
+    response: reqwest::Response,
+    deadline: Option<Duration>,
+    started: Instant,
+) -> TransportResponse {
     let status = response.status().as_u16();
     let headers = response
         .headers()
         .iter()
         .filter_map(|(name, value)| seam_header(name.as_str(), value))
         .collect();
-    let body = response.bytes_stream().map(|chunk| {
-        chunk
-            .map(|bytes| bytes.to_vec())
-            .map_err(|error| ApiError::http(error.to_string()))
+    let body = response.bytes_stream().map(move |chunk| {
+        chunk.map(|bytes| bytes.to_vec()).map_err(|error| {
+            let failure = transport_failure(&error, deadline, started);
+            log_transport_failure(&failure.to_string());
+            failure
+        })
     });
     TransportResponse {
         status,
@@ -523,7 +551,7 @@ mod tests {
         assert!(matches!(error, ApiError::Http(..)), "{error}");
         assert_eq!(error.http_status(), None, "no answer means no status");
         assert!(
-            !is_timeout(&error),
+            !error.is_timeout(),
             "a refused connection is not the deadline: {error}"
         );
         assert_eq!(
@@ -564,10 +592,141 @@ mod tests {
             .expect("the deadline fires");
         hold.abort();
         assert!(matches!(error, ApiError::Http(..)), "{error}");
-        assert!(is_timeout(&error), "the deadline names itself: {error}");
+        assert!(error.is_timeout(), "the deadline names itself: {error}");
         assert!(
             error.to_string().contains("timed out"),
             "reqwest names the timeout: {error}"
+        );
+    }
+
+    /// Serves every connection with a `200` head and one chunk, then holds
+    /// the socket open: what a body that stalls mid-stream needs.
+    async fn serve_head_then_stall() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    drop(sock.read(&mut buf).await);
+                    sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                          Connection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                    sock.write_all(b"data: one\n\n").await.unwrap();
+                    sock.flush().await.unwrap();
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), hold)
+    }
+
+    /// The first error the response's body yields, if any.
+    async fn first_body_error(response: TransportResponse) -> Option<ApiError> {
+        let mut body = response.body;
+        while let Some(item) = body.next().await {
+            if let Err(error) = item {
+                return Some(error);
+            }
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn a_deadline_that_fires_while_the_body_streams_names_the_timeout() {
+        // The carrier's total timeout covers the body as well as the send,
+        // and reqwest reports a timeout that fires there as a decode failure
+        // whose own words say nothing about a deadline. The body's errors go
+        // through the same classification the send's do, so a deadline that
+        // fires mid-stream reads `request timed out: …` and answers
+        // `is_timeout` rather than passing for a corrupt body.
+        let (url, hold) = serve_head_then_stall().await;
+        let response = ReqwestTransport::new(reqwest::Client::new())
+            .send(TransportRequest {
+                method: Method::Post,
+                url,
+                headers: Vec::new(),
+                body: b"{}".to_vec(),
+                deadline: Some(Duration::from_millis(100)),
+            })
+            .await
+            .expect("the response head arrives before the deadline fires");
+        let error = first_body_error(response)
+            .await
+            .expect("the held-open body fails at the deadline");
+        hold.abort();
+        assert!(
+            matches!(
+                &error,
+                ApiError::Http(message, _) if message.starts_with("request timed out")
+            ),
+            "the body's deadline names itself the way a send's does: {error}"
+        );
+        assert!(
+            error.is_timeout(),
+            "and answers the timeout question the probe asks: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_read_timeout_is_not_the_requests_deadline() {
+        // The client's read timeout fires with the same `reqwest` timeout
+        // error a deadline would, so the predicate alone cannot name a
+        // deadline: only a request that named one, whose span has reached
+        // it, is prefixed. A read timeout that fired first stays a transport
+        // failure the retry ladder and the non-streaming fallback still
+        // apply to.
+        let (url, hold) = serve_head_then_stall().await;
+        let client = reqwest::Client::builder()
+            .read_timeout(Duration::from_millis(100))
+            .build()
+            .expect("a client with a read timeout builds");
+        let response = ReqwestTransport::new(client.clone())
+            .send(TransportRequest {
+                method: Method::Post,
+                url: url.clone(),
+                headers: Vec::new(),
+                body: b"{}".to_vec(),
+                deadline: None,
+            })
+            .await
+            .expect("the response head arrives before the read timeout");
+        let error = first_body_error(response)
+            .await
+            .expect("the stalled body fails at the read timeout");
+        assert!(
+            !error.is_timeout(),
+            "no deadline named, so a read timeout is no deadline: {error}"
+        );
+        assert!(
+            matches!(&error, ApiError::Http(message, _) if !message.starts_with("request timed out")),
+            "and carries the carrier's own words alone: {error}"
+        );
+
+        let response = ReqwestTransport::new(client)
+            .send(TransportRequest {
+                method: Method::Post,
+                url,
+                headers: Vec::new(),
+                body: b"{}".to_vec(),
+                deadline: Some(Duration::from_secs(5)),
+            })
+            .await
+            .expect("the second head arrives too");
+        let error = first_body_error(response)
+            .await
+            .expect("the stalled body fails at the read timeout");
+        hold.abort();
+        assert!(
+            !error.is_timeout(),
+            "the read timeout fired long before the deadline, so it is not the \
+             deadline: {error}"
         );
     }
 }

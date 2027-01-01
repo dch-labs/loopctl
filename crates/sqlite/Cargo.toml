@@ -13,16 +13,37 @@ categories = ["api-bindings", "database"]
 loopctl = { path = "../..", version = "=0.7.0" }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde_json = "1.0.143"
+sqlite-vec = { version = "0.1.9", optional = true }
 thiserror = "2.0.20"
 tokio = { version = "1.52.3", default-features = false, features = ["rt"] }
 tracing = "0.1.43"
 uuid = "1"
 
+[features]
+default = []
+sqlite-vec = ["dep:sqlite-vec", "loopctl/vector_index"]
+
 [dev-dependencies]
-loopctl = { path = "../..", version = "=0.7.0", features = ["file_memory"] }
+loopctl = { path = "../..", version = "=0.7.0", features = ["file_memory", "metrics", "vector_memory", "testing"] }
+loopctl-vector = { path = "../vector", features = ["testing"] }
 tracing-subscriber = { version = "0.3.22", default-features = false, features = ["registry", "std"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros"] }
+
+[[test]]
+name = "vector_index"
+required-features = ["sqlite-vec"]
+
+[[test]]
+name = "vector_index_metrics"
+required-features = ["sqlite-vec"]
+
+[[example]]
+name = "vector_index"
+required-features = ["sqlite-vec"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints]
 workspace = true

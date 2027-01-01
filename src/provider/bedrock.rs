@@ -807,6 +807,22 @@ fn signed_headers(
     Ok(headers)
 }
 
+/// The failure as this client surfaces it: a deadline the carrier named is
+/// kept as it arrived — [`ApiError::is_timeout`] still reads it — and every
+/// other failure takes the `bedrock:` context `wrap` gives it.
+///
+/// The stream handler counts a stream error that answers `is_timeout` as the
+/// request's own deadline, and names the reset it fires after it; rewrapping
+/// a deadline in Bedrock's own words would hide the one classification the
+/// handler reasons about.
+fn bedrock_failure(error: ApiError, wrap: impl FnOnce(&ApiError) -> ApiError) -> ApiError {
+    if error.is_timeout() {
+        error
+    } else {
+        wrap(&error)
+    }
+}
+
 /// The signed POST of `body` to `url`, as the transport carries it.
 ///
 /// The request both invoke paths hand the transport: the method, the
@@ -2294,10 +2310,12 @@ impl BedrockClient {
         let request = signed_post_request(url, &self.region, &self.credentials(), body)?;
         let mut exchange = self.wire_slot().begin(&request);
         let response = self.transport.send(request).await.map_err(|error| {
-            exchange.report_error(ApiError::api(format!(
-                "bedrock: request failed: {}",
-                super::transport::failure_text(&error)
-            )))
+            exchange.report_error(bedrock_failure(error, |error| {
+                ApiError::api(format!(
+                    "bedrock: request failed: {}",
+                    super::transport::failure_text(error)
+                ))
+            }))
         })?;
         Ok((response, exchange))
     }
@@ -2400,10 +2418,12 @@ impl ApiClient for BedrockClient {
             let request = signed_post_request(&url, &region, &credentials, &bytes)?;
             let mut exchange = tap.begin(&request);
             let response = transport.send(request).await.map_err(|error| {
-                exchange.report_error(ApiError::api(format!(
-                    "bedrock: request failed: {}",
-                    super::transport::failure_text(&error)
-                )))
+                exchange.report_error(bedrock_failure(error, |error| {
+                    ApiError::api(format!(
+                        "bedrock: request failed: {}",
+                        super::transport::failure_text(error)
+                    ))
+                }))
             })?;
             use futures::StreamExt as _;
             let status = response.status;
@@ -2430,11 +2450,13 @@ impl ApiClient for BedrockClient {
                 let bytes = match chunk {
                     Ok(bytes) => bytes,
                     Err(error) => Err(state.report_wire_error(
-                        ApiError::api(format!(
-                            "bedrock: stream read: {}",
-                            super::transport::failure_text(&error)
-                        ))
-                            .with_provider_meta(meta.clone()),
+                        bedrock_failure(error, |error| {
+                            ApiError::api(format!(
+                                "bedrock: stream read: {}",
+                                super::transport::failure_text(error)
+                            ))
+                        })
+                        .with_provider_meta(meta.clone()),
                     ))?,
                 };
                 let events = state
@@ -2502,8 +2524,10 @@ impl ApiClient for BedrockClient {
                 Ok(body) => body,
                 Err(error) => {
                     return Err(exchange.fail(
-                        ApiError::api(format!("bedrock: response parse: {error}"))
-                            .with_provider_meta(meta),
+                        bedrock_failure(error, |error| {
+                            ApiError::api(format!("bedrock: response parse: {error}"))
+                        })
+                        .with_provider_meta(meta),
                     ));
                 }
             };
@@ -6207,6 +6231,182 @@ mod tests {
             crate::api::probe::ProbeClass::Other,
             "the malformed-body failure classifies Other — no endpoint fact to \
              own, yet clearly not a network or auth story"
+        );
+    }
+
+    /// A transport whose send fails with the request's own deadline.
+    #[derive(Debug)]
+    struct DeadlineOnSend;
+
+    impl HttpTransport for DeadlineOnSend {
+        /// Fail the exchange the way the carrier reports the deadline.
+        fn send(
+            &self,
+            _request: TransportRequest,
+        ) -> crate::transport::BoxSendFuture<Result<TransportResponse, ApiError>> {
+            Box::pin(async move {
+                Err(ApiError::http(format!(
+                    "{}: carrier stalled",
+                    crate::api::error::TIMED_OUT_PREFIX
+                )))
+            })
+        }
+
+        /// The double's name in transport telemetry.
+        fn name(&self) -> &'static str {
+            "deadline-on-send"
+        }
+    }
+
+    /// A transport whose response body fails with the request's own
+    /// deadline.
+    #[derive(Debug)]
+    struct DeadlineInBody;
+
+    impl HttpTransport for DeadlineInBody {
+        /// Answer with a `200` whose first body item is the failure.
+        fn send(
+            &self,
+            _request: TransportRequest,
+        ) -> crate::transport::BoxSendFuture<Result<TransportResponse, ApiError>> {
+            let body: crate::transport::BodyStream =
+                Box::pin(futures::stream::iter(vec![Err(ApiError::http(format!(
+                    "{}: carrier stalled",
+                    crate::api::error::TIMED_OUT_PREFIX
+                )))]));
+            Box::pin(async move {
+                Ok(TransportResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body,
+                })
+            })
+        }
+
+        /// The double's name in transport telemetry.
+        fn name(&self) -> &'static str {
+            "deadline-in-body"
+        }
+    }
+
+    /// A transport whose send fails with a plain carrier error.
+    #[derive(Debug)]
+    struct BrokenOnSend;
+
+    impl HttpTransport for BrokenOnSend {
+        /// Fail the exchange the way a dropped connection does.
+        fn send(
+            &self,
+            _request: TransportRequest,
+        ) -> crate::transport::BoxSendFuture<Result<TransportResponse, ApiError>> {
+            Box::pin(async move { Err(ApiError::http("connection reset")) })
+        }
+
+        /// The double's name in transport telemetry.
+        fn name(&self) -> &'static str {
+            "broken-on-send"
+        }
+    }
+
+    /// A Bedrock client over `path`, sent through `transport`.
+    fn client_over(path: BedrockPath, transport: Arc<dyn HttpTransport>) -> BedrockClient {
+        BedrockClient::builder()
+            .region("us-east-1")
+            .access_key_id("AKIA_TEST")
+            .secret_access_key("secret")
+            .model("m")
+            .path(path)
+            .with_transport(transport)
+            .build()
+            .expect("the bedrock client builds")
+    }
+
+    /// A one-message request for the deadline pins.
+    fn hello_request() -> StreamRequest {
+        StreamRequest {
+            messages: vec![Message::user("hello")],
+            system: None,
+            tools: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deadline_the_carrier_named_survives_the_bedrock_rewrap() {
+        use futures::StreamExt as _;
+
+        for path in [BedrockPath::Anthropic, BedrockPath::Converse] {
+            let request = hello_request();
+            let on_send = client_over(path, Arc::new(DeadlineOnSend));
+            let refused = on_send
+                .create_message(&request)
+                .await
+                .expect_err("the send fails with the deadline");
+            assert!(
+                refused.is_timeout(),
+                "a send deadline keeps its classification on {path:?}: {refused}"
+            );
+            let mut stream = on_send.stream_messages(&request);
+            let first = stream
+                .next()
+                .await
+                .expect("the failure is the stream's first item")
+                .expect_err("the stream yields the failure");
+            assert!(
+                first.is_timeout(),
+                "a streaming send deadline keeps its classification on {path:?}: {first}"
+            );
+
+            let in_body = client_over(path, Arc::new(DeadlineInBody));
+            let refused = in_body
+                .create_message(&request)
+                .await
+                .expect_err("the body fails with the deadline");
+            assert!(
+                refused.is_timeout(),
+                "a body deadline keeps its classification on {path:?}: {refused}"
+            );
+            let mut stream = in_body.stream_messages(&request);
+            let first = stream
+                .next()
+                .await
+                .expect("the failure is the stream's first item")
+                .expect_err("the stream yields the failure");
+            assert!(
+                first.is_timeout(),
+                "a streaming body deadline keeps its classification on {path:?}: {first}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn every_other_carrier_failure_keeps_the_bedrock_context() {
+        use futures::StreamExt as _;
+
+        let client = client_over(BedrockPath::Converse, Arc::new(BrokenOnSend));
+        let request = hello_request();
+        let error = client
+            .create_message(&request)
+            .await
+            .expect_err("the send fails");
+        assert!(
+            !error.is_timeout()
+                && error
+                    .to_string()
+                    .contains("bedrock: request failed: connection reset"),
+            "a plain carrier failure keeps the bedrock context: {error}"
+        );
+        let mut stream = client.stream_messages(&request);
+        let first = stream
+            .next()
+            .await
+            .expect("the failure is the stream's first item")
+            .expect_err("the stream yields the failure");
+        assert!(
+            !first.is_timeout()
+                && first
+                    .to_string()
+                    .contains("bedrock: request failed: connection reset"),
+            "and so does the streaming one: {first}"
         );
     }
 }

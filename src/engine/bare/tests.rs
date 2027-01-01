@@ -9806,6 +9806,74 @@ impl ApiClient for RetryConcatClient {
     }
 }
 
+/// A client whose first attempt dies the way the carrier reports the
+/// request's own deadline elapsing mid-stream, and whose second serves the
+/// healthy stream.
+///
+/// The fixture the reset's `RequestDeadline` cause is read off.
+#[cfg(feature = "streaming")]
+struct DeadlineRetryClient {
+    attempts: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(feature = "streaming")]
+impl ApiClient for DeadlineRetryClient {
+    fn model(&self) -> String {
+        "test-model".to_string()
+    }
+
+    fn set_model(&self, _model: &str) -> bool {
+        false
+    }
+
+    fn stream_messages(
+        &self,
+        _request: &crate::api::StreamRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = Result<StreamEvent, ApiError>> + Send + 'static>> {
+        let seen = self
+            .attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .saturating_add(1);
+        let events = if seen == 1 {
+            vec![Err(ApiError::http(
+                "request timed out: error decoding response body",
+            ))]
+        } else {
+            vec![
+                Ok(StreamEvent::MessageStart(MessageStart {
+                    message: MessageMetadata {
+                        id: "msg_deadline".into(),
+                        role: "assistant".into(),
+                        model: "test-model".into(),
+                    },
+                })),
+                Ok(StreamEvent::IndexedDelta(IndexedDelta {
+                    index: 0,
+                    delta: crate::stream::DeltaPart::Text {
+                        text: "final answer".into(),
+                    },
+                })),
+                Ok(StreamEvent::MessageDelta(MessageDelta {
+                    delta: MessageDeltaPayload {
+                        stop_reason: Some("end_turn".into()),
+                    },
+                    usage: Some(Usage::new(4, 6)),
+                })),
+                Ok(StreamEvent::MessageStop),
+            ]
+        };
+        Box::pin(futures::stream::iter(events))
+    }
+
+    fn create_message(
+        &self,
+        _request: &crate::api::StreamRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<crate::api::NonStreamingResponse, ApiError>> + Send + '_>>
+    {
+        Box::pin(async { Err(ApiError::api("no fallback in this fixture")) })
+    }
+}
+
 /// Records attempt resets and thinking deltas in arrival order, tagged
 /// with their turn and (for resets) the attempt the stream is entering.
 #[cfg(feature = "streaming")]
@@ -9819,8 +9887,10 @@ impl crate::observer::LoopObserver for ResetCapture {
         "reset-capture"
     }
     fn on_attempt_reset(&self, ctx: &crate::observer::AttemptResetContext) {
-        crate::error::recover_guard(self.log.lock())
-            .push(format!("reset t{} a{}", ctx.turn, ctx.attempt));
+        crate::error::recover_guard(self.log.lock()).push(format!(
+            "reset t{} a{} {:?}",
+            ctx.turn, ctx.attempt, ctx.cause
+        ));
     }
     fn on_thinking_delta(&self, ctx: &crate::observer::ThinkingDeltaContext) {
         crate::error::recover_guard(self.log.lock()).push(format!("thinking t{}", ctx.turn));
@@ -9851,10 +9921,37 @@ async fn a_retry_fires_attempt_reset_before_the_retry_s_deltas() {
         log,
         vec![
             "thinking t0".to_string(),
-            "reset t0 a2".to_string(),
+            "reset t0 a2 Transport".to_string(),
             "thinking t0".to_string(),
         ],
         "the reset fires exactly once, after the dead attempt's deltas and before the retry's: {log:?}"
+    );
+}
+
+#[tokio::test]
+#[cfg(feature = "streaming")]
+async fn a_deadline_cut_tells_the_observer_which_cause_reset_the_attempt() {
+    let capture = Arc::new(ResetCapture {
+        log: Arc::new(Mutex::new(Vec::new())),
+    });
+    let managers = LoopManagers::new()
+        .with_observer(Arc::clone(&capture) as Arc<dyn LoopObserver>)
+        .with_stream_handler(fast_exhausting_handler(false));
+    let mut agent = BareLoop::new_with_managers(
+        Arc::new(DeadlineRetryClient {
+            attempts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }),
+        ToolRegistry::new(),
+        make_config(),
+        managers,
+    );
+    let result = agent.run("Hi", &RunConfig::default()).await.unwrap();
+    assert_eq!(result.turn_count(), 1, "the retry served the turn");
+    let log = crate::error::recover_guard(capture.log.lock()).clone();
+    assert_eq!(
+        log,
+        vec!["reset t0 a2 RequestDeadline".to_string()],
+        "the reset carries the request's own deadline as its cause: {log:?}"
     );
 }
 
@@ -9946,9 +10043,9 @@ async fn a_double_retry_numbers_attempts_consecutively() {
         log,
         vec![
             "thinking t0".to_string(),
-            "reset t0 a2".to_string(),
+            "reset t0 a2 Transport".to_string(),
             "thinking t0".to_string(),
-            "reset t0 a3".to_string(),
+            "reset t0 a3 Transport".to_string(),
             "thinking t0".to_string(),
         ],
         "two resets number consecutively from the retry ladder, each before its attempt's deltas: {log:?}"

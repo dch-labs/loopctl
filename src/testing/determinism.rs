@@ -24,12 +24,12 @@ use uuid::Uuid;
 use crate::determinism::Clock;
 use crate::observer::LoopObserver;
 use crate::observer::{
-    AttemptResetContext, BudgetWarnContext, CompactedContext, CompactionFailedContext,
-    ConvergenceDetectedContext, FallbackContext, GateDecisionContext, LoopDetectedContext,
-    ModelSwitchedContext, PreCompactionContext, ResponseContext, RunEndContext, RunStartContext,
-    StreamContext, StreamFailureContext, TextDeltaContext, ThinkingDeltaContext,
-    ToolCallReceivedContext, ToolPostContext, ToolPreContext, ToolSurfaceContext,
-    TransportFallbackContext, TurnEndContext, TurnStartContext,
+    AttemptResetCause, AttemptResetContext, BudgetWarnContext, CompactedContext,
+    CompactionFailedContext, ConvergenceDetectedContext, FallbackContext, GateDecisionContext,
+    LoopDetectedContext, ModelSwitchedContext, PreCompactionContext, ResponseContext,
+    RunEndContext, RunStartContext, StreamContext, StreamFailureContext, TextDeltaContext,
+    ThinkingDeltaContext, ToolCallReceivedContext, ToolPostContext, ToolPreContext,
+    ToolSurfaceContext, TransportFallbackContext, TurnEndContext, TurnStartContext,
 };
 
 /// A [`Clock`] whose monotonic half advances a fixed step per read.
@@ -488,6 +488,12 @@ pub enum CapturedEvent {
         /// The first attempt never fires a reset; the first retry
         /// carries `2`, so the value counts the ladder's rungs.
         attempt: usize,
+
+        /// Why the handler re-sent.
+        ///
+        /// What ended the attempt the reset discards, as the handler named
+        /// it — see [`AttemptResetCause`].
+        cause: AttemptResetCause,
     },
 
     /// A permission gate decided about a tool call.
@@ -1058,6 +1064,7 @@ impl LoopObserver for CapturingObserver {
         self.record(CapturedEvent::AttemptReset {
             turn: ctx.turn,
             attempt: ctx.attempt,
+            cause: ctx.cause,
         });
     }
 

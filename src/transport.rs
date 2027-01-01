@@ -309,6 +309,17 @@ pub struct TransportRequest {
     /// can hold one exchange to seconds while the client keeps a
     /// conversational read timeout. `None` leaves the transport's own
     /// configuration in charge, and both constructors leave it unset.
+    ///
+    /// It is for a bounded exchange — a probe, a listing — and a generation
+    /// leaves it unset: the carrier's read timeout bounds a silent socket,
+    /// the stream handler owns the turn's budget, and a deadline here cuts
+    /// a healthy long stream at the same mark on every retry. A failure
+    /// this deadline cuts answers
+    /// [`is_timeout`](crate::api::error::ApiError::is_timeout) with `true`,
+    /// in the send and while the body streams alike; a client read or
+    /// connect timeout that fires first is not this deadline and stays a
+    /// plain transport failure, so the retry ladder and the non-streaming
+    /// fallback still apply to it.
     pub deadline: Option<Duration>,
 }
 

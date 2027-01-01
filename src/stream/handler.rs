@@ -38,6 +38,7 @@ use crate::api::error::{ApiError, http_status_from_message, parse_retry_after};
 use crate::cancel::CancelSignal;
 use crate::determinism::{Rng, ThreadLocalRng};
 use crate::message::Message;
+use crate::observer::AttemptResetCause;
 use crate::stream::rate_limit;
 use crate::stream::repetition::{
     RepetitionGuardConfig, RepetitionHit, concat_lane_text, detect_repetition,
@@ -111,6 +112,20 @@ pub struct StreamTimeoutConfig {
     /// When `true`, the handler will attempt a non-streaming request as a
     /// last resort. When `false`, the handler returns an error instead.
     pub fallback_to_non_streaming: bool,
+
+    /// Whether the non-streaming fallback carries the same request deadline
+    /// the streaming attempts did.
+    ///
+    /// The handler cannot know: a request's
+    /// [`deadline`](crate::transport::TransportRequest::deadline) is set per
+    /// request by whatever transport sends it, and a host may put one on
+    /// streaming requests alone. The rule that fails a turn once
+    /// every attempt died by the request's own deadline — skipping the
+    /// fallback that would carry the same deadline — therefore fires only
+    /// when the host declares here that its transport applies the same
+    /// deadline to the non-streaming request; left `false` (the default),
+    /// the configured fallback runs and answers for itself.
+    pub fallback_shares_request_deadline: bool,
 }
 
 impl Default for StreamTimeoutConfig {
@@ -121,6 +136,7 @@ impl Default for StreamTimeoutConfig {
             total_stream_timeout: Duration::from_mins(5),
             max_consecutive_timeouts: 10,
             fallback_to_non_streaming: true,
+            fallback_shares_request_deadline: false,
         }
     }
 }
@@ -843,7 +859,21 @@ enum ErrorAction {
     /// The delay is already clamped to the total-stream deadline by the
     /// decision method, so the generator just calls `sleep_cancellable` and
     /// `continue 'outer`. The retry counter has already been incremented.
-    Retry(Duration),
+    Retry {
+        /// How long to wait before the retry.
+        ///
+        /// The jittered backoff the decision method drew, already clamped to
+        /// the turn's total-stream deadline, so the sleep cannot outlive the
+        /// budget the turn has.
+        delay: Duration,
+
+        /// What the [`AttemptReset`](HandlerEvent::AttemptReset) before the
+        /// retry names.
+        ///
+        /// The [`AttemptResetCause`] the failure that led to the retry
+        /// carried: why the attempt that just failed ended.
+        cause: AttemptResetCause,
+    },
 }
 
 /// A failed event poll paired with its retry classification.
@@ -867,6 +897,15 @@ struct StreamFailure {
     /// limits, and connection-level transport errors; `false` for permanent
     /// classes (authentication rejections, other 4xx) and cancellation.
     retryable: bool,
+
+    /// What an [`AttemptReset`](HandlerEvent::AttemptReset) after this
+    /// failure carries.
+    ///
+    /// The transport ladder hands it to the retry it decides on; the
+    /// rate-limit ladder names its own. So an observer is told what ended the
+    /// discarded attempt — the request's own deadline, a truncated stream, a
+    /// rate-limited answer, or the carrier's own failure.
+    cause: AttemptResetCause,
 }
 
 impl StreamFailure {
@@ -874,12 +913,25 @@ impl StreamFailure {
     ///
     /// Used for the timeout outcomes, which have no [`ApiError`] to consult —
     /// a deadline that fired is by definition worth another attempt while the
-    /// budget lasts.
+    /// budget lasts. The retry it leads to is a `Transport` one unless the
+    /// caller names another cause with [`with_cause`](Self::with_cause).
     fn transient(error: StreamHandlerError) -> Self {
         Self {
             error,
             retryable: true,
+            cause: AttemptResetCause::Transport,
         }
+    }
+
+    /// Name the cause an [`AttemptReset`](HandlerEvent::AttemptReset) after
+    /// this failure carries.
+    ///
+    /// A failure built by [`transient`](Self::transient) names `Transport`;
+    /// this replaces that default with the path the failure actually took —
+    /// a stream that ended without its terminal event, for one.
+    fn with_cause(mut self, cause: AttemptResetCause) -> Self {
+        self.cause = cause;
+        self
     }
 }
 
@@ -899,6 +951,21 @@ fn carried_outcome(error: &StreamHandlerError) -> Option<StreamOutcome> {
             Some(o.to_owned())
         }
         _ => None,
+    }
+}
+
+/// The message a failure carries, for an outcome rebuilt around it.
+///
+/// An [`InitFailed`](StreamOutcome::InitFailed) outcome's own `last_error`,
+/// so a rebuilt outcome keeps the words the carrier gave; any other error
+/// renders through its `Display`.
+fn failure_message(error: &StreamHandlerError) -> String {
+    match error {
+        StreamHandlerError::InitFailed(StreamOutcome::InitFailed { last_error, .. })
+        | StreamHandlerError::StreamFailed(StreamOutcome::InitFailed { last_error, .. }) => {
+            last_error.clone()
+        }
+        other => other.to_string(),
     }
 }
 
@@ -1089,14 +1156,21 @@ impl EventDiagnostics {
                     events_processed: self.events_processed,
                 }),
                 retryable,
+                cause: AttemptResetCause::RateLimited,
             };
         }
+        let cause = if error.is_timeout() {
+            AttemptResetCause::RequestDeadline
+        } else {
+            AttemptResetCause::Transport
+        };
         StreamFailure {
             error: StreamHandlerError::StreamFailed(StreamOutcome::InitFailed {
                 attempts: self.attempts_so_far,
                 last_error: error.to_string(),
             }),
             retryable,
+            cause,
         }
     }
 }
@@ -1735,9 +1809,9 @@ impl StreamHandler {
                 initial_event_timeout: NEVER_TIME_OUT,
                 per_event_timeout: NEVER_TIME_OUT,
                 total_stream_timeout: NEVER_TIME_OUT,
-                // validate() rejects 0; value is irrelevant since timeouts never fire.
                 max_consecutive_timeouts: 1,
                 fallback_to_non_streaming: false,
+                fallback_shares_request_deadline: false,
             },
             retry_config: StreamRetryConfig {
                 max_retries: 0,
@@ -2130,6 +2204,8 @@ impl StreamHandler {
         Box::pin(async_stream::try_stream! {
             let mut rate_limit_retries: u32 = 0;
             let mut transport_attempts: u32 = 0;
+            let mut deadline_expiries: u32 = 0;
+            let mut reset_cause = AttemptResetCause::Transport;
             let mut first_attempt = true;
             let mut shadow = StreamAccumulator::new();
             let mut guard_text: Vec<u8> = Vec::new();
@@ -2140,7 +2216,7 @@ impl StreamHandler {
                     shadow = StreamAccumulator::new();
                     guard_text.clear();
                     guard_dispatched_bytes = 0;
-                    yield HandlerEvent::AttemptReset;
+                    yield HandlerEvent::AttemptReset { cause: reset_cause };
                 }
                 first_attempt = false;
 
@@ -2166,6 +2242,7 @@ impl StreamHandler {
                             &mut stream,
                             cancel,
                             &mut consecutive_timeouts,
+                            &mut deadline_expiries,
                             total_deadline,
                             &diagnostics,
                         )
@@ -2186,6 +2263,7 @@ impl StreamHandler {
                                     &mut transport_attempts,
                                     max_attempts,
                                     total_deadline,
+                                    deadline_expiries,
                                 );
                             }
                             let verdict = self.scan_repetition(&mut guard_text, &event);
@@ -2218,13 +2296,15 @@ impl StreamHandler {
                                          {events_processed} events (truncated?)"
                                     ),
                                 }),
-                            );
+                            )
+                            .with_cause(AttemptResetCause::Truncated);
                             break self.decide_failure_action(
                                 failure,
                                 &mut rate_limit_retries,
                                 &mut transport_attempts,
                                 max_attempts,
                                 total_deadline,
+                                deadline_expiries,
                             );
                         }
                         Err(failure) => break self.decide_failure_action(
@@ -2233,6 +2313,7 @@ impl StreamHandler {
                             &mut transport_attempts,
                             max_attempts,
                             total_deadline,
+                            deadline_expiries,
                         ),
                     }
                 };
@@ -2260,7 +2341,8 @@ impl StreamHandler {
                         };
                         return;
                     }
-                    ErrorAction::Retry(delay) => {
+                    ErrorAction::Retry { delay, cause } => {
+                        reset_cause = cause;
                         sleep_cancellable(delay, cancel).await?;
                     }
                 }
@@ -2316,7 +2398,10 @@ impl StreamHandler {
     /// [`decide_transport_error`](Self::decide_transport_error) (including the
     /// retryability fast-fail and the terminal total-timeout route). Keeping
     /// the outcome-inspection here leaves the generator body a flat
-    /// decision-and-act sequence.
+    /// decision-and-act sequence. The turn's `deadline_expiries` — how many
+    /// attempts died by the request's own deadline — and the rate-limit
+    /// ladder's retries ride to the transport ladder, so it can tell a
+    /// deadline-bound ladder from a mixed one.
     fn decide_failure_action(
         &self,
         failure: StreamFailure,
@@ -2324,6 +2409,7 @@ impl StreamHandler {
         transport_attempts: &mut u32,
         max_attempts: u32,
         total_deadline: Option<Instant>,
+        deadline_expiries: u32,
     ) -> ErrorAction {
         let last_stream_outcome = carried_outcome(&failure.error);
         if let Some(StreamOutcome::RateLimited { detail, .. }) = &last_stream_outcome {
@@ -2336,12 +2422,12 @@ impl StreamHandler {
             )
         } else {
             self.decide_transport_error(
-                failure.error,
-                failure.retryable,
+                failure,
                 transport_attempts,
                 max_attempts,
-                last_stream_outcome.clone(),
                 total_deadline,
+                deadline_expiries,
+                *rate_limit_retries,
             )
         }
     }
@@ -2426,17 +2512,20 @@ impl StreamHandler {
                     ErrorAction::Fail(err)
                 }
             }
-            RateLimitRetry::Retry(delay) => ErrorAction::Retry(delay),
+            RateLimitRetry::Retry(delay) => ErrorAction::Retry {
+                delay,
+                cause: AttemptResetCause::RateLimited,
+            },
         }
     }
 
     /// Decide how to handle a non-rate-limit transport stream error.
     ///
     /// Fails fast — one attempt, no backoff, no non-streaming fallback — when
-    /// `retryable` is `false`: the verdict is [`ApiError::is_retryable`]
-    /// consulted while the provider error was still typed, so permanent
-    /// classes (authentication rejections, other 4xx the retryable set
-    /// excludes) never enter the retry math.
+    /// the failure's `retryable` is `false`: the verdict is
+    /// [`ApiError::is_retryable`] consulted while the provider error was still
+    /// typed, so permanent classes (authentication rejections, other 4xx the
+    /// retryable set excludes) never enter the retry math.
     ///
     /// An outcome carrying [`StreamOutcome::TotalTimeout`] is equally
     /// terminal but takes the budget-exhaustion route instead: the total
@@ -2449,6 +2538,18 @@ impl StreamHandler {
     /// For other retryable errors, checks whether the transport-retry budget
     /// is exhausted:
     ///
+    /// - **Exhausted, every attempt dead by the request's own deadline, the
+    ///   fallback declared to share it** → [`ErrorAction::Fail`]:
+    ///   `deadline_expiries` counts the attempts whose failure answered
+    ///   [`ApiError::is_timeout`], and when it equals the attempts the turn
+    ///   has made — both ladders' retries and the attempt that just failed —
+    ///   and [`StreamTimeoutConfig`]'s `fallback_shares_request_deadline`
+    ///   flag says the non-streaming request carries the same deadline, the
+    ///   fallback cannot outlive the attempts it replaces, so the turn fails
+    ///   naming the deadline rather than spending one more budget on it. The
+    ///   declaration is off by default: the handler cannot know what deadline
+    ///   a host's transport puts on the fallback request, so without it the
+    ///   fallback runs.
     /// - **Exhausted + fallback enabled** → [`ErrorAction::TryFallback`]:
     ///   the non-streaming path gets one last chance, carrying the stream
     ///   outcome for diagnostics if it also fails.
@@ -2460,13 +2561,19 @@ impl StreamHandler {
     ///   how many attempts have been spent.
     fn decide_transport_error(
         &self,
-        err: StreamHandlerError,
-        retryable: bool,
+        failure: StreamFailure,
         transport_attempts: &mut u32,
         max_attempts: u32,
-        last_outcome: Option<StreamOutcome>,
         total_deadline: Option<Instant>,
+        deadline_expiries: u32,
+        rate_limit_retries: u32,
     ) -> ErrorAction {
+        let last_outcome = carried_outcome(&failure.error);
+        let StreamFailure {
+            error: err,
+            retryable,
+            cause,
+        } = failure;
         if !retryable {
             return ErrorAction::Fail(err);
         }
@@ -2477,17 +2584,34 @@ impl StreamHandler {
             return ErrorAction::Fail(err);
         }
         if *transport_attempts >= max_attempts.saturating_sub(1) {
-            if self.timeout_config.fallback_to_non_streaming {
-                return ErrorAction::TryFallback(last_outcome);
+            if !self.timeout_config.fallback_to_non_streaming {
+                return ErrorAction::Fail(err);
             }
-            return ErrorAction::Fail(err);
+            let attempts_so_far = transport_attempts
+                .saturating_add(rate_limit_retries)
+                .saturating_add(1);
+            if self.timeout_config.fallback_shares_request_deadline
+                && deadline_expiries == attempts_so_far
+            {
+                return ErrorAction::Fail(StreamHandlerError::StreamFailed(
+                    StreamOutcome::InitFailed {
+                        attempts: attempts_so_far,
+                        last_error: format!(
+                            "every attempt ended by the request's own deadline; the \
+                             non-streaming fallback would carry the same one ({})",
+                            failure_message(&err)
+                        ),
+                    },
+                ));
+            }
+            return ErrorAction::TryFallback(last_outcome);
         }
         let delay = self
             .retry_config
             .jittered_base_delay_with(*transport_attempts, self.rng.as_ref());
         let delay = clamp_delay_to_deadline(delay, total_deadline);
         *transport_attempts = transport_attempts.saturating_add(1);
-        ErrorAction::Retry(delay)
+        ErrorAction::Retry { delay, cause }
     }
 
     /// Decide how to handle a rate-limit failure on the current model.
@@ -2613,7 +2737,10 @@ impl StreamHandler {
     /// Returns `Ok(None)` when the stream ends. On a per-event timeout the
     /// consecutive-timeout counter is bumped; once it reaches
     /// [`max_consecutive_timeouts`](StreamTimeoutConfig::max_consecutive_timeouts)
-    /// the turn fails with [`StreamOutcome::EventTimeout`].
+    /// the turn fails with [`StreamOutcome::EventTimeout`]. A stream error
+    /// that answers [`ApiError::is_timeout`] bumps `deadline_expiries`, so
+    /// the retry ladder can tell how many attempts the request's own
+    /// deadline has ended.
     ///
     /// # Errors
     ///
@@ -2627,6 +2754,7 @@ impl StreamHandler {
         stream: &mut S,
         cancel: &Arc<CancelSignal>,
         consecutive_timeouts: &mut usize,
+        deadline_expiries: &mut u32,
         total_deadline: Option<Instant>,
         diagnostics: &EventDiagnostics,
     ) -> Result<Option<StreamEvent>, StreamFailure>
@@ -2644,6 +2772,7 @@ impl StreamHandler {
                 return Err(StreamFailure {
                     error: StreamHandlerError::Cancelled,
                     retryable: false,
+                    cause: AttemptResetCause::Transport,
                 });
             }
 
@@ -2653,6 +2782,7 @@ impl StreamHandler {
                 () = cancel.notified() => return Err(StreamFailure {
                     error: StreamHandlerError::Cancelled,
                     retryable: false,
+                    cause: AttemptResetCause::Transport,
                 }),
                 () = deadline_future(event_deadline) => EventPoll::TimedOut,
                 () = deadline_future(total_deadline) => {
@@ -2679,6 +2809,9 @@ impl StreamHandler {
                 }
                 EventPoll::Next(Some(Ok(event))) => return Ok(Some(event)),
                 EventPoll::Next(Some(Err(api_error))) => {
+                    if api_error.is_timeout() {
+                        *deadline_expiries = deadline_expiries.saturating_add(1);
+                    }
                     return Err(diagnostics.api_error_failure(&api_error));
                 }
                 EventPoll::Next(None) => return Ok(None),
@@ -2854,7 +2987,15 @@ pub enum HandlerEvent {
     /// events. The engine fires
     /// [`LoopObserver::on_attempt_reset`](crate::observer::LoopObserver::on_attempt_reset)
     /// here so observers that concatenate deltas per turn can reset too.
-    AttemptReset,
+    AttemptReset {
+        /// Why the handler is re-sending.
+        ///
+        /// What ended the attempt this reset discards — see
+        /// [`AttemptResetCause`] — read off the failure that led here, so an
+        /// observer can word the reset from what happened rather than
+        /// assuming a lost connection.
+        cause: AttemptResetCause,
+    },
 
     /// Streaming retries are exhausted and the non-streaming fallback
     /// succeeded.
@@ -2951,7 +3092,7 @@ mod tests {
                             })
                         })?;
                     }
-                    HandlerEvent::AttemptReset => {
+                    HandlerEvent::AttemptReset { .. } => {
                         accumulator = StreamAccumulator::new();
                         stop_reason = StreamStopReason::EndTurn;
                     }
@@ -3020,6 +3161,7 @@ mod tests {
             total_stream_timeout: Duration::from_mins(5),
             max_consecutive_timeouts: 5,
             fallback_to_non_streaming: false,
+            fallback_shares_request_deadline: false,
         };
         assert_eq!(config.initial_event_timeout, Duration::from_secs(30));
         assert!(!config.fallback_to_non_streaming);
@@ -4122,7 +4264,7 @@ mod tests {
         while let Some(item) = stream.next().await {
             match item.expect("stream item ok") {
                 HandlerEvent::Stream(_) => saw_stream_events += 1,
-                HandlerEvent::AttemptReset => saw_attempt_reset = true,
+                HandlerEvent::AttemptReset { .. } => saw_attempt_reset = true,
                 HandlerEvent::Fallback { .. } => saw_fallback = true,
             }
         }
@@ -4174,6 +4316,7 @@ mod tests {
                 total_stream_timeout: Duration::from_secs(10),
                 max_consecutive_timeouts: 10,
                 fallback_to_non_streaming: false,
+                fallback_shares_request_deadline: false,
             })
             .with_retry_config(StreamRetryConfig {
                 max_retries: 0,
@@ -4533,7 +4676,10 @@ mod tests {
         while let Some(item) = stream.next().await {
             events_seen += 1;
             assert!(
-                !matches!(item.expect("clean stream item"), HandlerEvent::AttemptReset),
+                !matches!(
+                    item.expect("clean stream item"),
+                    HandlerEvent::AttemptReset { .. }
+                ),
                 "a clean first attempt never announces a reset"
             );
         }
@@ -4563,7 +4709,7 @@ mod tests {
         );
         let mut saw_attempt_reset = false;
         while let Some(item) = stream.next().await {
-            if let HandlerEvent::AttemptReset = item.expect("stream item ok") {
+            if let HandlerEvent::AttemptReset { .. } = item.expect("stream item ok") {
                 saw_attempt_reset = true;
             }
         }
@@ -7123,6 +7269,7 @@ mod tests {
             total_stream_timeout: Duration::from_secs(60),
             max_consecutive_timeouts: 3,
             fallback_to_non_streaming: false,
+            fallback_shares_request_deadline: false,
         });
         let cancel = Arc::new(CancelSignal::new());
         let request = crate::api::StreamRequest::new(vec![]);
@@ -7401,6 +7548,478 @@ mod tests {
         );
     }
 
+    /// What one attempt of [`ScriptedRetryMock`] does.
+    #[derive(Clone, Copy)]
+    enum ScriptedAttempt {
+        /// Fail the attempt the way the carrier reports the request's own
+        /// deadline elapsing while the body still streams.
+        RequestDeadline,
+        /// Fail the attempt with a plain retryable carrier error.
+        Transport,
+        /// End the stream after its first event, without the terminal one.
+        Truncated,
+        /// Fail the attempt with a structured 429 answer.
+        RateLimited,
+        /// Send an event the accumulator rejects.
+        Malformed,
+        /// Serve the healthy stream.
+        Healthy,
+    }
+
+    /// A client whose attempts follow a scripted list of failures.
+    struct ScriptedRetryMock {
+        /// What each attempt does, in order; an attempt past the end serves
+        /// the healthy stream.
+        script: Vec<ScriptedAttempt>,
+
+        /// How many attempts the handler has started.
+        attempts: std::sync::Mutex<usize>,
+
+        /// How many non-streaming fallback calls the handler made.
+        fallback_calls: std::sync::Mutex<usize>,
+    }
+
+    impl ScriptedRetryMock {
+        /// A mock that walks `script` one attempt at a time.
+        fn new(script: Vec<ScriptedAttempt>) -> Self {
+            Self {
+                script,
+                attempts: std::sync::Mutex::new(0),
+                fallback_calls: std::sync::Mutex::new(0),
+            }
+        }
+
+        /// How many attempts the handler has started.
+        fn attempts(&self) -> usize {
+            *crate::error::recover_guard(self.attempts.lock())
+        }
+
+        /// How many non-streaming fallback calls the handler made.
+        fn fallback_calls(&self) -> usize {
+            *crate::error::recover_guard(self.fallback_calls.lock())
+        }
+    }
+
+    impl ApiClient for ScriptedRetryMock {
+        fn model(&self) -> String {
+            "scripted-retry".to_string()
+        }
+
+        fn stream_messages(
+            &self,
+            request: &crate::api::StreamRequest,
+        ) -> Pin<Box<dyn futures::Stream<Item = Result<StreamEvent, ApiError>> + Send + 'static>>
+        {
+            self.stream_messages_with_options(request, crate::structured::RequestOptions::default())
+        }
+
+        fn create_message(
+            &self,
+            request: &crate::api::StreamRequest,
+        ) -> Pin<
+            Box<
+                dyn futures::Future<Output = Result<crate::api::NonStreamingResponse, ApiError>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            self.create_message_with_options(request, crate::structured::RequestOptions::default())
+        }
+
+        fn stream_messages_with_options(
+            &self,
+            _request: &crate::api::StreamRequest,
+            _options: crate::structured::RequestOptions,
+        ) -> Pin<Box<dyn futures::Stream<Item = Result<StreamEvent, ApiError>> + Send + 'static>>
+        {
+            let mut attempts = crate::error::recover_guard(self.attempts.lock());
+            let step = self
+                .script
+                .get(*attempts)
+                .copied()
+                .unwrap_or(ScriptedAttempt::Healthy);
+            *attempts = attempts.saturating_add(1);
+            let events = match step {
+                ScriptedAttempt::Malformed => vec![
+                    Ok(StreamEvent::MessageStart(MessageStart {
+                        message: MessageMetadata {
+                            id: "msg_malformed".to_string(),
+                            role: "assistant".to_string(),
+                            model: "scripted-retry".to_string(),
+                        },
+                    })),
+                    Ok(StreamEvent::PartStart(PartStart {
+                        index: 0,
+                        part: Some(crate::stream::MessagePart::tool_call(
+                            "t1",
+                            "search",
+                            serde_json::json!({}),
+                        )),
+                    })),
+                    Ok(StreamEvent::IndexedDelta(IndexedDelta {
+                        index: 0,
+                        delta: DeltaPart::InputJson {
+                            partial_json: "not json".to_string(),
+                        },
+                    })),
+                    Ok(StreamEvent::PartStop { index: Some(0) }),
+                ],
+                ScriptedAttempt::RequestDeadline => vec![Err(ApiError::http(
+                    "request timed out: error decoding response body",
+                ))],
+                ScriptedAttempt::Transport => vec![Err(ApiError::api("connection reset"))],
+                ScriptedAttempt::Truncated => vec![Ok(StreamEvent::MessageStart(MessageStart {
+                    message: MessageMetadata {
+                        id: "msg_truncated".to_string(),
+                        role: "assistant".to_string(),
+                        model: "scripted-retry".to_string(),
+                    },
+                }))],
+                ScriptedAttempt::RateLimited => vec![Err(ApiError::rate_limited(
+                    "429 Too Many Requests",
+                    Some(Duration::ZERO),
+                ))],
+                ScriptedAttempt::Healthy => happy_stream_events(),
+            };
+            Box::pin(futures::stream::iter(events))
+        }
+
+        fn create_message_with_options(
+            &self,
+            _request: &crate::api::StreamRequest,
+            _options: crate::structured::RequestOptions,
+        ) -> Pin<
+            Box<
+                dyn futures::Future<Output = Result<crate::api::NonStreamingResponse, ApiError>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            let mut calls = crate::error::recover_guard(self.fallback_calls.lock());
+            *calls = calls.saturating_add(1);
+            Box::pin(async {
+                Ok(crate::api::NonStreamingResponse {
+                    message: crate::message::Message::assistant("fallback ok"),
+                    stop_reason: crate::stream::StreamStopReason::EndTurn,
+                    usage: Some(crate::stream::Usage::default()),
+                })
+            })
+        }
+    }
+
+    /// A handler whose transport ladder spends `max_retries` retries at a
+    /// millisecond each, with the non-streaming fallback as asked and the
+    /// host's declaration that the fallback carries the streaming request's
+    /// deadline.
+    fn scripted_handler(max_retries: u32, fallback: bool) -> StreamHandler {
+        let handler = StreamHandler::new()
+            .with_retry_config(StreamRetryConfig {
+                max_retries,
+                base_delay_ms: 1,
+                max_delay_ms: 1,
+                jitter_factor: 0.0,
+            })
+            .with_timeout_config(StreamTimeoutConfig {
+                fallback_to_non_streaming: fallback,
+                fallback_shares_request_deadline: fallback,
+                ..Default::default()
+            });
+        assert_eq!(
+            handler.retry_config().max_retries,
+            max_retries,
+            "the fixture's retry config must be the one installed, not the default \
+             a rejected config leaves behind"
+        );
+        handler
+    }
+
+    #[tokio::test]
+    async fn a_ladder_that_only_hit_the_request_deadline_skips_the_fallback() {
+        // A host that puts a deadline on its streaming request is
+        // deterministic: every attempt dies at the same mark. The fallback
+        // would carry the same deadline and cannot outlive the attempts it
+        // replaces, so at exhaustion the turn fails naming the deadline
+        // instead of spending one more budget on it.
+        let client = ScriptedRetryMock::new(vec![ScriptedAttempt::RequestDeadline; 4]);
+        let handler = scripted_handler(3, true);
+        let cancel = Arc::new(CancelSignal::new());
+        let request = crate::api::StreamRequest::new(vec![]);
+        let mut stream = handler.stream_turn(
+            &client,
+            &request,
+            crate::structured::RequestOptions::default(),
+            &cancel,
+        );
+        let mut fallback = false;
+        let mut failure = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(HandlerEvent::Fallback { .. }) => fallback = true,
+                Ok(_) => {}
+                Err(error) => failure = Some(error),
+            }
+        }
+        assert!(
+            !fallback,
+            "a ladder whose every attempt died by the request's own deadline must not run the \
+             non-streaming fallback"
+        );
+        assert_eq!(
+            client.fallback_calls(),
+            0,
+            "the fallback was never asked for"
+        );
+        assert_eq!(client.attempts(), 4, "every attempt the ladder allows ran");
+        let error = failure.expect("the turn fails");
+        assert!(
+            matches!(
+                &error,
+                StreamHandlerError::StreamFailed(StreamOutcome::InitFailed { attempts: 4, last_error })
+                    if last_error.contains("request timed out")
+                        && last_error
+                            .contains("every attempt ended by the request's own deadline")
+            ),
+            "and it names the deadline every attempt died by: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ladder_that_only_hit_the_request_deadline_falls_back_undeclared() {
+        // The handler cannot know what deadline a host's transport puts on
+        // the fallback request: without the host's declaration that the
+        // fallback carries the same deadline, a ladder that died by the
+        // deadline runs the configured fallback like any other.
+        let client = ScriptedRetryMock::new(vec![ScriptedAttempt::RequestDeadline; 4]);
+        let handler = StreamHandler::new()
+            .with_retry_config(StreamRetryConfig {
+                max_retries: 3,
+                base_delay_ms: 1,
+                max_delay_ms: 1,
+                jitter_factor: 0.0,
+            })
+            .with_timeout_config(StreamTimeoutConfig {
+                fallback_to_non_streaming: true,
+                ..Default::default()
+            });
+        let cancel = Arc::new(CancelSignal::new());
+        let request = crate::api::StreamRequest::new(vec![]);
+        let mut stream = handler.stream_turn(
+            &client,
+            &request,
+            crate::structured::RequestOptions::default(),
+            &cancel,
+        );
+        let mut fallback_message = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(HandlerEvent::Fallback { message, .. }) => fallback_message = Some(message),
+                Ok(_) => {}
+                Err(error) => panic!("an undeclared ladder must not fail the turn: {error}"),
+            }
+        }
+        assert_eq!(
+            fallback_message
+                .expect("the fallback runs when the host declared no shared deadline")
+                .text_content(),
+            "fallback ok"
+        );
+        assert_eq!(client.fallback_calls(), 1, "the fallback ran exactly once");
+    }
+
+    #[tokio::test]
+    async fn a_mixed_ladder_keeps_the_fallback() {
+        // One attempt died for another reason, so the deadline is not
+        // provably what every attempt ends by: the fallback stays as it was.
+        let client = ScriptedRetryMock::new(vec![
+            ScriptedAttempt::Transport,
+            ScriptedAttempt::RequestDeadline,
+            ScriptedAttempt::RequestDeadline,
+            ScriptedAttempt::RequestDeadline,
+        ]);
+        let handler = scripted_handler(3, true);
+        let cancel = Arc::new(CancelSignal::new());
+        let request = crate::api::StreamRequest::new(vec![]);
+        let mut stream = handler.stream_turn(
+            &client,
+            &request,
+            crate::structured::RequestOptions::default(),
+            &cancel,
+        );
+        let mut fallback_message = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(HandlerEvent::Fallback { message, .. }) => fallback_message = Some(message),
+                Ok(_) => {}
+                Err(error) => panic!("a mixed ladder must not fail the turn: {error}"),
+            }
+        }
+        assert_eq!(
+            fallback_message
+                .expect("the non-streaming fallback must serve a mixed ladder")
+                .text_content(),
+            "fallback ok"
+        );
+        assert_eq!(client.fallback_calls(), 1, "the fallback ran exactly once");
+    }
+
+    /// Drive one scripted turn through `handler` and answer the causes its
+    /// resets carried, in order.
+    async fn reset_causes_seen(
+        handler: &StreamHandler,
+        script: Vec<ScriptedAttempt>,
+    ) -> Vec<AttemptResetCause> {
+        let client = ScriptedRetryMock::new(script);
+        let cancel = Arc::new(CancelSignal::new());
+        let request = crate::api::StreamRequest::new(vec![]);
+        let mut stream = handler.stream_turn(
+            &client,
+            &request,
+            crate::structured::RequestOptions::default(),
+            &cancel,
+        );
+        let mut reported = Vec::new();
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(HandlerEvent::AttemptReset { cause }) => reported.push(cause),
+                Ok(_) => {}
+                Err(error) => panic!("the retry then succeeds: {error}"),
+            }
+        }
+        reported
+    }
+
+    #[tokio::test]
+    async fn a_ladder_that_died_on_transport_failures_keeps_the_fallback() {
+        // Only a deadline the request named skips the fallback: a ladder of
+        // carrier failures — a read timeout among them, which the carrier
+        // no longer names as the deadline — still spends its last chance on
+        // the non-streaming request.
+        let client = ScriptedRetryMock::new(vec![ScriptedAttempt::Transport; 4]);
+        let handler = scripted_handler(3, true);
+        let cancel = Arc::new(CancelSignal::new());
+        let request = crate::api::StreamRequest::new(vec![]);
+        let mut stream = handler.stream_turn(
+            &client,
+            &request,
+            crate::structured::RequestOptions::default(),
+            &cancel,
+        );
+        let mut fallback_message = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(HandlerEvent::Fallback { message, .. }) => fallback_message = Some(message),
+                Ok(_) => {}
+                Err(error) => panic!("a transport ladder must not fail the turn: {error}"),
+            }
+        }
+        assert_eq!(
+            fallback_message
+                .expect("the non-streaming fallback must serve a transport ladder")
+                .text_content(),
+            "fallback ok"
+        );
+        assert_eq!(client.fallback_calls(), 1, "the fallback ran exactly once");
+    }
+
+    #[tokio::test]
+    async fn each_retry_path_names_its_attempt_reset_cause() {
+        // An observer learns why the handler re-sent from the reset's own
+        // cause, so each retry path has to name its own: a carrier error, one
+        // the accumulator rejected, a truncated stream, a rate-limit re-send,
+        // and the request's own deadline.
+        let handler = scripted_handler(1, false);
+        let cases = [
+            (
+                vec![ScriptedAttempt::Transport, ScriptedAttempt::Healthy],
+                AttemptResetCause::Transport,
+            ),
+            (
+                vec![ScriptedAttempt::Malformed, ScriptedAttempt::Healthy],
+                AttemptResetCause::Transport,
+            ),
+            (
+                vec![ScriptedAttempt::Truncated, ScriptedAttempt::Healthy],
+                AttemptResetCause::Truncated,
+            ),
+            (
+                vec![ScriptedAttempt::RateLimited, ScriptedAttempt::Healthy],
+                AttemptResetCause::RateLimited,
+            ),
+            (
+                vec![ScriptedAttempt::RequestDeadline, ScriptedAttempt::Healthy],
+                AttemptResetCause::RequestDeadline,
+            ),
+        ];
+        for (script, expected) in cases {
+            assert_eq!(
+                reset_causes_seen(&handler, script).await,
+                vec![expected],
+                "one reset, naming the path that caused it: {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_transient_failure_names_the_transport_cause_unless_overridden() {
+        // The timeouts the handler builds without an ApiError — a per-event
+        // timeout, a total timeout — draw on the transport ladder, so their
+        // reset names it; a caller that knows better overrides the cause.
+        let failure = StreamFailure::transient(StreamHandlerError::StreamFailed(
+            StreamOutcome::EventTimeout {
+                has_partial_data: false,
+                consecutive_timeouts: 1,
+            },
+        ));
+        assert_eq!(
+            failure.cause,
+            AttemptResetCause::Transport,
+            "a per-event timeout's retry names the transport ladder"
+        );
+        assert_eq!(
+            failure.with_cause(AttemptResetCause::Truncated).cause,
+            AttemptResetCause::Truncated,
+            "and a named cause replaces the default"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_retry_makes_a_deadline_ladder_mixed() {
+        // The rate-limit ladder's re-send is an attempt too: a ladder with
+        // one behind it did not die by the deadline every time, so the
+        // fallback stays.
+        let client = ScriptedRetryMock::new(vec![
+            ScriptedAttempt::RateLimited,
+            ScriptedAttempt::RequestDeadline,
+            ScriptedAttempt::RequestDeadline,
+            ScriptedAttempt::RequestDeadline,
+            ScriptedAttempt::RequestDeadline,
+        ]);
+        let handler = scripted_handler(3, true);
+        let cancel = Arc::new(CancelSignal::new());
+        let request = crate::api::StreamRequest::new(vec![]);
+        let mut stream = handler.stream_turn(
+            &client,
+            &request,
+            crate::structured::RequestOptions::default(),
+            &cancel,
+        );
+        let mut fallback_message = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(HandlerEvent::Fallback { message, .. }) => fallback_message = Some(message),
+                Ok(_) => {}
+                Err(error) => panic!("a mixed ladder must not fail the turn: {error}"),
+            }
+        }
+        assert_eq!(
+            fallback_message
+                .expect("the non-streaming fallback must serve a mixed ladder")
+                .text_content(),
+            "fallback ok"
+        );
+        assert_eq!(client.fallback_calls(), 1, "the fallback ran exactly once");
+    }
+
     #[test]
     fn http_429_is_classified_as_rate_limited() {
         let detected =
@@ -7539,6 +8158,7 @@ mod tests {
                 total_stream_timeout: Duration::from_secs(60),
                 max_consecutive_timeouts: 3,
                 fallback_to_non_streaming: true,
+                fallback_shares_request_deadline: false,
             });
         let cancel = Arc::new(CancelSignal::new());
         let err = terminal_error(&handler, &client, &cancel).await;
@@ -7579,6 +8199,7 @@ mod tests {
                 total_stream_timeout: Duration::from_secs(60),
                 max_consecutive_timeouts: 3,
                 fallback_to_non_streaming: false,
+                fallback_shares_request_deadline: false,
             });
         let cancel = Arc::new(CancelSignal::new());
         let err = terminal_error(&handler, &client, &cancel).await;
@@ -7613,6 +8234,7 @@ mod tests {
                 total_stream_timeout: Duration::from_secs(60),
                 max_consecutive_timeouts: 3,
                 fallback_to_non_streaming: true,
+                fallback_shares_request_deadline: false,
             });
         let cancel = Arc::new(CancelSignal::new());
         let err = terminal_error(&handler, &client, &cancel).await;
@@ -7751,6 +8373,7 @@ mod tests {
             total_stream_timeout: Duration::from_millis(400),
             max_consecutive_timeouts: 10,
             fallback_to_non_streaming: true,
+            fallback_shares_request_deadline: false,
         });
         let cancel = Arc::new(CancelSignal::new());
         let request = crate::api::StreamRequest::new(vec![]);
@@ -7766,7 +8389,7 @@ mod tests {
         while let Some(item) = stream.next().await {
             match item.expect("an expired deadline with fallback configured must not error") {
                 HandlerEvent::Fallback { .. } => fell_back = true,
-                HandlerEvent::Stream(_) | HandlerEvent::AttemptReset => {}
+                HandlerEvent::Stream(_) | HandlerEvent::AttemptReset { .. } => {}
             }
         }
         assert!(
@@ -7849,6 +8472,7 @@ mod tests {
                 total_stream_timeout: Duration::from_millis(400),
                 max_consecutive_timeouts: 10,
                 fallback_to_non_streaming: false,
+                fallback_shares_request_deadline: false,
             })
             .with_retry_config(StreamRetryConfig {
                 max_retries: 3,
@@ -7871,7 +8495,7 @@ mod tests {
         let mut terminal = None;
         while let Some(item) = stream.next().await {
             match item {
-                Ok(HandlerEvent::AttemptReset) => resets += 1,
+                Ok(HandlerEvent::AttemptReset { .. }) => resets += 1,
                 Ok(_) => {}
                 Err(e) => {
                     terminal = Some(e);
@@ -7951,6 +8575,7 @@ mod tests {
             total_stream_timeout: Duration::from_millis(400),
             max_consecutive_timeouts: 10,
             fallback_to_non_streaming: true,
+            fallback_shares_request_deadline: false,
         });
         let cancel = Arc::new(CancelSignal::new());
         let client = StallWithHangingFallbackMock {
@@ -8046,6 +8671,7 @@ mod tests {
                 total_stream_timeout: Duration::from_millis(150),
                 max_consecutive_timeouts: 3,
                 fallback_to_non_streaming: true,
+                fallback_shares_request_deadline: false,
             })
             .with_retry_config(StreamRetryConfig {
                 max_retries: 1,
@@ -8133,6 +8759,7 @@ mod tests {
                 total_stream_timeout: Duration::from_secs(60),
                 max_consecutive_timeouts: 2,
                 fallback_to_non_streaming: false,
+                fallback_shares_request_deadline: false,
             })
             .with_retry_config(StreamRetryConfig {
                 max_retries: 1,
@@ -8262,6 +8889,7 @@ mod tests {
             total_stream_timeout: Duration::from_secs(2),
             max_consecutive_timeouts: 3,
             fallback_to_non_streaming: false,
+            fallback_shares_request_deadline: false,
         });
         let cancel = Arc::new(CancelSignal::new());
         let request = crate::api::StreamRequest::new(vec![]);
@@ -8335,6 +8963,7 @@ mod tests {
                 total_stream_timeout: Duration::from_secs(60),
                 max_consecutive_timeouts: 3,
                 fallback_to_non_streaming: true,
+                fallback_shares_request_deadline: false,
             });
         let cancel = Arc::new(CancelSignal::new());
         let cancel_for_task = Arc::clone(&cancel);
@@ -8412,6 +9041,7 @@ mod tests {
             total_stream_timeout: Duration::from_millis(500),
             max_consecutive_timeouts: 10,
             fallback_to_non_streaming: false,
+            fallback_shares_request_deadline: false,
         });
         let cancel = Arc::new(CancelSignal::new());
         let req = crate::api::StreamRequest::new(vec![]);
@@ -8516,6 +9146,7 @@ mod tests {
                 total_stream_timeout: Duration::from_secs(2),
                 max_consecutive_timeouts: 10,
                 fallback_to_non_streaming: false,
+                fallback_shares_request_deadline: false,
             })
             .with_retry_config(StreamRetryConfig {
                 max_retries: 1,

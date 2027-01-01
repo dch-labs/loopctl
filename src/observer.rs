@@ -14,7 +14,8 @@
 //! - [`ResponseContext`] — model response text and usage
 //! - [`TextDeltaContext`] — incremental text chunk while streaming
 //! - [`ThinkingDeltaContext`] — incremental reasoning chunk while streaming
-//! - [`AttemptResetContext`] — reset cue before a retried stream attempt's first event
+//! - [`AttemptResetContext`] — reset cue before a retried stream attempt's
+//!   first event, with the [`AttemptResetCause`] it re-sends for
 //! - [`ToolCallReceivedContext`] — tool call accumulated, before dispatch
 //! - [`ToolPreContext`] / [`ToolPostContext`] — tool dispatch lifecycle
 //! - [`GateDecisionContext`] — permission-gate decision for a dispatch
@@ -55,13 +56,13 @@ pub mod context;
 pub mod hub;
 
 pub use context::{
-    AttemptResetContext, BudgetWarnContext, CompactedContext, CompactionFailedContext,
-    ContextFigureInfo, ConvergenceDetectedContext, FallbackContext, FigureSource,
-    GateDecisionContext, LoopDetectedContext, ModelSwitchedContext, PreCompactionContext,
-    RepetitionDetectedContext, ResponseContext, RunEndContext, RunStartContext, StreamContext,
-    StreamFailureContext, TextDeltaContext, ThinkingDeltaContext, ToolCallReceivedContext,
-    ToolPostContext, ToolPreContext, ToolSurfaceContext, TransportFallbackContext, TurnEndContext,
-    TurnStartContext,
+    AttemptResetCause, AttemptResetContext, BudgetWarnContext, CompactedContext,
+    CompactionFailedContext, ContextFigureInfo, ConvergenceDetectedContext, FallbackContext,
+    FigureSource, GateDecisionContext, LoopDetectedContext, ModelSwitchedContext,
+    PreCompactionContext, RepetitionDetectedContext, ResponseContext, RunEndContext,
+    RunStartContext, StreamContext, StreamFailureContext, TextDeltaContext, ThinkingDeltaContext,
+    ToolCallReceivedContext, ToolPostContext, ToolPreContext, ToolSurfaceContext,
+    TransportFallbackContext, TurnEndContext, TurnStartContext,
 };
 pub use hub::{EventHub, LoopEvent, ObservedEvent};
 
@@ -215,7 +216,11 @@ pub trait LoopObserver: Send + Sync {
     /// thinking — must discard its buffer for the same turn here too, or
     /// the retry's events concatenate onto the dead attempt's prefix.
     /// The context names the `turn` and the `attempt` the stream is now
-    /// entering (2 for the first retry).
+    /// entering (2 for the first retry), and the cause the handler is
+    /// re-sending for — see [`AttemptResetContext::cause`] — the transport
+    /// ladder after a carrier error, a stream that ended without its terminal
+    /// event, the rate-limit ladder after a 429/503/529 answer, or the
+    /// request's own deadline elapsing.
     ///
     /// This is the reset point the delta callbacks' retry caveat names:
     /// an observer that resets here can display live deltas safely
@@ -1220,6 +1225,7 @@ mod tests {
         host.on_attempt_reset(&AttemptResetContext {
             turn: 3,
             attempt: 2,
+            cause: AttemptResetCause::Transport,
         });
         assert_eq!(
             crate::error::recover_guard(obs.calls.lock()).clone(),
@@ -1238,6 +1244,7 @@ mod tests {
         host.on_attempt_reset(&AttemptResetContext {
             turn: 0,
             attempt: 2,
+            cause: AttemptResetCause::Transport,
         });
     }
 

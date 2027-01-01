@@ -643,14 +643,23 @@ impl<C: ApiClient> BareLoop<C> {
     ///
     /// Called right after the engine discarded the failed attempt's
     /// accumulator — the observer's cue to discard its own per-turn delta
-    /// buffer for the same turn. Streaming-only: only the stream-handler
+    /// buffer for the same turn — carrying the [`AttemptResetCause`] the
+    /// handler named for the retry. Streaming-only: only the stream-handler
     /// retry path resets attempts.
     #[cfg(feature = "streaming")]
-    pub(super) fn notify_attempt_reset(&self, attempt: usize) {
+    pub(super) fn notify_attempt_reset(
+        &self,
+        attempt: usize,
+        cause: crate::observer::AttemptResetCause,
+    ) {
         let turn = self.session.current_run().map_or(0, Run::turn_count);
         self.managers
             .observers()
-            .on_attempt_reset(&crate::observer::AttemptResetContext { turn, attempt });
+            .on_attempt_reset(&crate::observer::AttemptResetContext {
+                turn,
+                attempt,
+                cause,
+            });
     }
 
     /// Record a successful LLM turn: tells the fallback manager the model is

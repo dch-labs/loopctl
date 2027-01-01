@@ -56,6 +56,7 @@ test:
 	cargo test --doc --all-features
 	cargo test -p loopctl-derive
 	cargo test -p loopctl-sqlite
+	cargo test -p loopctl-sqlite --features sqlite-vec
 	cargo test -p loopctl-hnsw
 	cargo test -p loopctl-otel
 	cargo test -p loopctl-otel --features logs
@@ -65,6 +66,7 @@ clippy:
 	cargo clippy --all-targets --all-features -- -D warnings
 	cargo clippy --all-targets -p loopctl-derive -- -D warnings
 	cargo clippy --all-targets -p loopctl-sqlite -- -D warnings
+	cargo clippy --all-targets -p loopctl-sqlite --features sqlite-vec -- -D warnings
 	cargo clippy --all-targets -p loopctl-hnsw -- -D warnings
 	cargo clippy --all-targets -p loopctl-otel -- -D warnings
 	cargo clippy --all-targets -p loopctl-otel --features logs -- -D warnings
@@ -96,6 +98,7 @@ floors:
 docs:
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p loopctl-sqlite
+	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p loopctl-sqlite --features sqlite-vec
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p loopctl-hnsw
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p loopctl-otel
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p loopctl-otel --features logs
@@ -104,6 +107,7 @@ docs:
 examples:
 	cargo build --examples --all-features
 	cargo build -p loopctl-sqlite --examples
+	cargo build -p loopctl-sqlite --features sqlite-vec --examples
 	cargo build -p loopctl-otel --examples
 	cargo build -p loopctl-langfuse --examples
 

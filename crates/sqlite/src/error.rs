@@ -1,14 +1,22 @@
-//! Error type for the SQLite memory store.
+//! The crate's one error type, [`SqliteMemoryError`].
+//!
+//! Every fallible entry point of the crate raises it — the memory store
+//! ([`SqliteMemoryStore`](crate::SqliteMemoryStore)) and, behind the
+//! `sqlite-vec` feature, the vector index (`SqliteVectorIndex`). Contention
+//! keeps a variant of its own, [`Busy`](SqliteMemoryError::Busy), so a host
+//! can tell a lock worth retrying from a failure that is not, and the
+//! `LoopError` conversion at the trait boundary keeps that split.
 
 use loopctl::error::LoopError;
 
-/// Errors raised by [`SqliteMemoryStore`](crate::SqliteMemoryStore).
+/// Errors raised by [`SqliteMemoryStore`](crate::SqliteMemoryStore) and by
+/// the crate's vector index (`SqliteVectorIndex`, feature `sqlite-vec`).
 ///
-/// The constructors ([`open`](crate::SqliteMemoryStore::open),
-/// [`in_memory`](crate::SqliteMemoryStore::in_memory)) return this type
-/// directly, so a host setting up its store sees the concrete cause; the
-/// `LoopMemory` trait methods convert to [`LoopError::Memory`] at the
-/// boundary, where the trait's error type is fixed.
+/// The constructors of both types return this type directly, so a host
+/// setting up its store sees the concrete cause; the `LoopMemory` and
+/// `VectorIndex` trait methods convert to [`LoopError::Memory`] (or
+/// [`LoopError::MemoryBusy`]) at the boundary, where the trait's error type
+/// is fixed.
 #[derive(Debug, thiserror::Error)]
 pub enum SqliteMemoryError {
     /// A SQLite operation failed.
@@ -28,11 +36,13 @@ pub enum SqliteMemoryError {
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
 
-    /// A stored row does not decode into a valid entry.
+    /// A stored row does not decode into a valid entry or vector.
     ///
-    /// The row's `id` is not a UUID, or its `category` is not one of
-    /// the known names — damage only an external writer can introduce,
-    /// since this store writes only valid values.
+    /// A memory entry's `id` is not a UUID, its `category` is not one of the
+    /// known names, or — through the vector index — a stored id is not a
+    /// UUID or its vector is not the index's dimension: damage only an
+    /// external writer can introduce, since this crate writes only valid
+    /// values.
     #[error("invalid stored entry: {0}")]
     InvalidEntry(String),
 
@@ -59,6 +69,30 @@ pub enum SqliteMemoryError {
     /// retry of its own, so the decision stays the host's.
     #[error("the database is locked by another writer: {0}")]
     Busy(String),
+
+    /// The file holds a vector index this open cannot adopt.
+    ///
+    /// Raised by the vector index's `open` before anything is written: the
+    /// requested dimension is outside the range `sqlite-vec` indexes, or the
+    /// file already carries an index whose schema version, dimension or
+    /// metric disagrees with the one asked for, or carries half of the
+    /// metadata-and-table set, or a `vector_index_vectors` or
+    /// `vector_index_unscored` that is not the table this build writes.
+    /// Nothing is written before the decision, so a refused open leaves the
+    /// existing data — and the file's journal mode — exactly as it was.
+    #[error("incompatible vector index: {0}")]
+    IncompatibleIndex(String),
+
+    /// The embedded `sqlite-vec` extension is not usable on the connection.
+    ///
+    /// Raised by the vector index's `open`: the extension's entry point
+    /// answered a non-zero SQLite code, or its
+    /// `vec_version()` did not answer with a version string. The extension
+    /// is statically linked, so this is a build or ABI problem rather than a
+    /// missing file — there is no extension path to configure and nothing is
+    /// downloaded at run time.
+    #[error("the sqlite-vec extension is unavailable: {0}")]
+    ExtensionUnavailable(String),
 }
 
 impl From<rusqlite::Error> for SqliteMemoryError {

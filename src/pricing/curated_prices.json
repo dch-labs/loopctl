@@ -2743,14 +2743,14 @@
       "output_per_mtok": 0.15
     },
     "mistral-5-flash": {
+      "cache_read_per_mtok": 0.02,
+      "input_per_mtok": 0.168,
+      "output_per_mtok": 0.48
+    },
+    "mistral-5-nano": {
       "cache_read_per_mtok": 0.01,
       "input_per_mtok": 0.084,
       "output_per_mtok": 0.24
-    },
-    "mistral-5-nano": {
-      "cache_read_per_mtok": 0.005,
-      "input_per_mtok": 0.042,
-      "output_per_mtok": 0.12
     },
     "mistral-large-2512": {
       "input_per_mtok": 0.5,
@@ -2810,14 +2810,14 @@
       "output_per_mtok": 0.15
     },
     "mistralai/mistral-5-flash": {
+      "cache_read_per_mtok": 0.02,
+      "input_per_mtok": 0.168,
+      "output_per_mtok": 0.48
+    },
+    "mistralai/mistral-5-nano": {
       "cache_read_per_mtok": 0.01,
       "input_per_mtok": 0.084,
       "output_per_mtok": 0.24
-    },
-    "mistralai/mistral-5-nano": {
-      "cache_read_per_mtok": 0.005,
-      "input_per_mtok": 0.042,
-      "output_per_mtok": 0.12
     },
     "mistralai/mistral-large-2512": {
       "input_per_mtok": 0.5,
@@ -4370,6 +4370,16 @@
       "cache_read_per_mtok": 0.02,
       "input_per_mtok": 0.2,
       "output_per_mtok": 0.6
+    },
+    "river-1-base": {
+      "cache_read_per_mtok": 0.05,
+      "input_per_mtok": 0.5,
+      "output_per_mtok": 2.5
+    },
+    "river/river-1-base": {
+      "cache_read_per_mtok": 0.05,
+      "input_per_mtok": 0.5,
+      "output_per_mtok": 2.5
     },
     "sakana-namazu": {
       "cache_read_per_mtok": 0.3,

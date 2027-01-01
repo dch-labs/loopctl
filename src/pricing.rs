@@ -1163,7 +1163,11 @@ fn rate_apply(tokens: u64, micro_per_mtok: u64) -> u64 {
 /// refresh while `mimo-v2.5` stayed listed; OpenAI's `gpt-5-image-mini`,
 /// gone in the 2026-12-01 refresh while `gpt-5-image` stayed; or OpenAI's
 /// `gpt-5-pro` and `gpt-5-image` and Tencent's `hy4-preview`, gone in the
-/// 2026-12-12 refresh while `gpt-5` and `hy4` stayed — nothing in the new
+/// 2026-12-12 refresh while `gpt-5` and `hy4` stayed; or Muse's
+/// `muse-spark-1-2-contributor`, Thinking Machines' `inkling-small`, Z.ai's
+/// `glm-5-turbo` and three Gemini previews, gone in the 2027-01-01 refresh
+/// while `muse-spark-1-2`, `inkling`, `glm-5` and the non-preview Gemini
+/// families stayed — nothing in the new
 /// data remembers the tier was a distinct product, and longest-prefix
 /// lookup would quietly price the tier at its family's rate: a wrong
 /// price, not the honest [`None`] an unknown model gets and the `cost_usd`
@@ -1175,26 +1179,62 @@ fn rate_apply(tokens: u64, micro_per_mtok: u64) -> u64 {
 ///
 /// A refresh owes an entry for every tier it drops whose id extends a
 /// family name, whether or not that family is still listed. A listed family
-/// is the row the lookup inherits at once; one that left with the tier can
-/// come back — a host that still serves `o3` restores it with an override
-/// row, and `o3-pro` (last listed at 20 / 80 against `o3`'s 2 / 8) would
-/// then be priced at the family's rate. A tier that extends no family name
-/// (`hy3`, `nova-premier-v1`) needs none: no shorter key ever matches it.
-const DELISTED_TIERS: [&str; 14] = [
+/// is the row the lookup inherits at once — the 2027-01-01 refresh's
+/// `glm-5-turbo` was last listed at 1.2 / 4 against `glm-5`'s 0.6 / 1.92,
+/// so inheriting would have *halved* a rate, the direction a budget line
+/// cannot refuse, and its `muse-spark-1-2-contributor` was last listed at
+/// 0.1 / 0.2 against 1.25 / 4.25, twenty-one times over on output. One that
+/// left with the tier can come back — a host that still serves `o3` or
+/// `glm-4-5` restores it with an override row, and `o3-pro` (last listed at
+/// 20 / 80 against `o3`'s 2 / 8) or `glm-4-5v` (0.6 / 1.8 against 0.6 / 2.2)
+/// would then be priced at the family's rate. A tier that extends no family
+/// name (`hy3`, `nova-premier-v1`, `glm-4-5` itself) needs none: no shorter
+/// key ever matches it.
+const DELISTED_TIERS: [&str; 44] = [
+    "gemini-3-1-flash-image-preview",
+    "gemini-3-1-flash-lite-preview",
+    "gemini-3-pro-image-preview",
+    "gemini-3.1-flash-image-preview",
+    "gemini-3.1-flash-lite-preview",
+    "glm-4-5v",
+    "glm-4.5v",
+    "glm-5-turbo",
+    "google/gemini-3-1-flash-image-preview",
+    "google/gemini-3-1-flash-lite-preview",
+    "google/gemini-3-pro-image-preview",
+    "google/gemini-3.1-flash-image-preview",
+    "google/gemini-3.1-flash-lite-preview",
     "gpt-5-image",
     "gpt-5-image-mini",
     "gpt-5-pro",
     "hy4-preview",
+    "inclusionai/ling-3-0-flash-vl",
+    "inclusionai/ling-3.0-flash-vl",
+    "inkling-small",
+    "ling-3-0-flash-vl",
+    "ling-3.0-flash-vl",
+    "meta/muse-spark-1-2-contributor",
+    "meta/muse-spark-1-3-contributor",
+    "meta/muse-spark-1.2-contributor",
+    "meta/muse-spark-1.3-contributor",
     "mimo-v2-5-pro",
     "mimo-v2.5-pro",
+    "muse-spark-1-2-contributor",
+    "muse-spark-1-3-contributor",
+    "muse-spark-1.2-contributor",
+    "muse-spark-1.3-contributor",
     "o3-pro",
     "openai/gpt-5-image",
     "openai/gpt-5-image-mini",
     "openai/gpt-5-pro",
     "openai/o3-pro",
     "tencent/hy4-preview",
+    "thinkingmachines/inkling-small",
     "xiaomi/mimo-v2-5-pro",
     "xiaomi/mimo-v2.5-pro",
+    "z-ai/glm-4-5v",
+    "z-ai/glm-4.5v",
+    "z-ai/glm-5-turbo",
 ];
 
 /// Whether a longest-prefix match fell through a delisted tier.
@@ -2064,6 +2104,294 @@ mod tests {
             base.input_micro_per_mtok, 10_000_000,
             "the row a delisted tier must never be priced at is another family's"
         );
+    }
+
+    #[test]
+    fn the_tiers_the_2027_01_01_refresh_dropped_never_inherit_their_family_rate() {
+        let table = PriceTable::from_json(
+            r#"{ "table_version": "fixture", "pricing_updated": "2027-01-01",
+            "models": {
+              "muse-spark-1-2": { "input_per_mtok": 1.25, "output_per_mtok": 4.25 },
+              "meta/muse-spark-1.2": { "input_per_mtok": 1.25, "output_per_mtok": 4.25 },
+              "muse-spark-1-3": { "input_per_mtok": 1.25, "output_per_mtok": 4.25 },
+              "inkling": { "input_per_mtok": 1.2, "output_per_mtok": 5.0 },
+              "thinkingmachines/inkling": { "input_per_mtok": 1.2, "output_per_mtok": 5.0 },
+              "glm-5": { "input_per_mtok": 0.6, "output_per_mtok": 1.92 },
+              "z-ai/glm-5": { "input_per_mtok": 0.6, "output_per_mtok": 1.92 },
+              "gemini-3-1-flash-image": { "input_per_mtok": 0.5, "output_per_mtok": 3.0 },
+              "google/gemini-3.1-flash-lite": { "input_per_mtok": 0.25, "output_per_mtok": 1.5 },
+              "gemini-3-pro-image": { "input_per_mtok": 2.0, "output_per_mtok": 12.0 } } }"#,
+        )
+        .expect("valid fixture");
+        // The 2027-01-01 refresh dropped Muse's contributor tiers while the base
+        // tier stayed at 1.25 / 4.25 (the contributor row was last listed at
+        // 0.1 / 0.2), Thinking Machines' inkling-small while inkling stayed at
+        // 1.2 / 5.0 (last listed at 0.45 / 1.2), Z.ai's glm-5-turbo while glm-5
+        // stayed at 0.6 / 1.92 (last listed at 1.2 / 4 — half the family's rate,
+        // the one direction a budget gate cannot refuse), and three Gemini
+        // previews whose non-preview families stayed. Every spelling that would
+        // fall back must price None instead of the family's rate.
+        for id in [
+            "muse-spark-1-2-contributor",
+            "Muse-Spark-1.2-Contributor",
+            "meta/muse-spark-1-2-contributor",
+            "meta/muse-spark-1.2-contributor",
+            "muse-spark-1-3-contributor",
+            "muse-spark-1.3-contributor",
+            "meta/muse-spark-1-3-contributor",
+            "meta/muse-spark-1.3-contributor",
+            "inkling-small",
+            "ThinkingMachines/Inkling-Small",
+            "thinkingmachines/inkling-small",
+            "inkling-small-20261201",
+            "glm-5-turbo",
+            "GLM-5-Turbo",
+            "z-ai/glm-5-turbo",
+            "z-ai/glm-5-turbo:free",
+            "gemini-3-1-flash-image-preview",
+            "gemini-3.1-flash-image-preview",
+            "google/gemini-3-1-flash-image-preview",
+            "google/gemini-3.1-flash-image-preview",
+            "gemini-3-1-flash-lite-preview",
+            "gemini-3.1-flash-lite-preview",
+            "google/gemini-3-1-flash-lite-preview",
+            "gemini-3.1-flash-lite-preview-20261001",
+            "gemini-3-pro-image-preview",
+            "gemini-3.1-pro-image-preview",
+            "google/gemini-3-pro-image-preview",
+        ] {
+            assert!(
+                table.price(id).is_none(),
+                "{id} is a delisted tier, not a dated or qualified variant of its family"
+            );
+            assert!(
+                table.cost(id, Usage::new(10, 10)).is_none(),
+                "{id} costs nothing rather than its family's rate"
+            );
+        }
+        let muse = table
+            .price("muse-spark-1-2")
+            .expect("the family that stayed is priced");
+        assert_eq!(
+            table.price("muse-spark-1-2-20270101"),
+            Some(muse),
+            "a dated snapshot still inherits its family"
+        );
+        assert_eq!(
+            table.price("muse-spark-1-2-contributorx"),
+            Some(muse),
+            "a token that merely opens with the tier's letters is not the tier"
+        );
+        assert_eq!(
+            table.price("meta/Muse-Spark-1.2"),
+            Some(muse),
+            "the vendor-qualified, mixed-case twin of the family still resolves"
+        );
+        let glm5 = table.price("glm-5").expect("glm-5 is priced");
+        assert_eq!(
+            table.price("z-ai/glm-5-20270101"),
+            Some(glm5),
+            "and a dated snapshot of the other family inherits its own row"
+        );
+
+        let override_json = r#"{ "table_version": "fix", "pricing_updated": "2027-01-01",
+            "models": { "glm-5-turbo": { "input_per_mtok": 1.2, "output_per_mtok": 4.0 } } }"#;
+        let layered =
+            table.with_overrides(&PriceTable::from_json(override_json).expect("valid override"));
+        let priced = layered
+            .price("glm-5-turbo")
+            .expect("an exact override row prices the delisted tier");
+        assert_eq!(
+            priced.input_micro_per_mtok, 1_200_000,
+            "the host's rate, never the family's"
+        );
+        assert_eq!(
+            layered.price("z-ai/glm-5-turbo-20270101"),
+            None,
+            "the override names the bare key — the vendor spelling stays delisted"
+        );
+    }
+
+    #[test]
+    fn a_restored_family_does_not_revive_the_tier_it_lost() {
+        // The 2027-01-01 refresh dropped glm-4-5 and glm-4.5 together with their
+        // vision tiers (last listed at 0.6 / 1.8 against the family's 0.6 / 2.2),
+        // and ling-3-0-flash with ling-3-0-flash-vl. All price None today; a host
+        // that still serves the family restores it with an override row — the
+        // documented seam — and that row must not price the vision tier.
+        let family_json = r#"{ "table_version": "fix", "pricing_updated": "2027-01-01",
+            "models": {
+              "glm-4-5": { "input_per_mtok": 0.6, "output_per_mtok": 2.2 },
+              "glm-4.5": { "input_per_mtok": 0.6, "output_per_mtok": 2.2 },
+              "ling-3-0-flash": { "input_per_mtok": 0.021, "output_per_mtok": 0.063 } } }"#;
+        let layered = PriceTable::curated()
+            .with_overrides(&PriceTable::from_json(family_json).expect("valid override"));
+        let restored = layered
+            .price("glm-4-5")
+            .expect("the override row prices the family the host still serves");
+        assert_eq!(restored.input_micro_per_mtok, 600_000);
+        assert_eq!(
+            layered.price("glm-4.5"),
+            Some(restored),
+            "and the dotted spelling of the family"
+        );
+        for id in [
+            "glm-4-5v",
+            "GLM-4.5V",
+            "z-ai/glm-4-5v",
+            "z-ai/glm-4.5v",
+            "glm-4.5v-20261201",
+            "ling-3-0-flash-vl",
+            "ling-3.0-flash-vl",
+            "inclusionai/ling-3-0-flash-vl",
+            "inclusionai/ling-3.0-flash-vl",
+        ] {
+            assert!(
+                layered.price(id).is_none(),
+                "{id} is a delisted tier of a restored family, not a dated variant of it"
+            );
+            assert!(
+                layered.cost(id, Usage::new(10, 10)).is_none(),
+                "{id} costs nothing rather than the restored family's rate"
+            );
+        }
+        assert_eq!(
+            layered.price("glm-4-5-20261201"),
+            Some(restored),
+            "a dated snapshot of the restored family inherits the host's row"
+        );
+
+        let tier_json = r#"{ "table_version": "fix", "pricing_updated": "2027-01-01",
+            "models": { "glm-4-5v": { "input_per_mtok": 0.6, "output_per_mtok": 1.8 } } }"#;
+        let with_tier =
+            layered.with_overrides(&PriceTable::from_json(tier_json).expect("valid override"));
+        let tier = with_tier
+            .price("glm-4-5v")
+            .expect("an exact override prices the tier itself");
+        assert_eq!(tier.output_micro_per_mtok, 1_800_000);
+        assert_eq!(
+            with_tier.price("glm-4-5v-20261201"),
+            Some(tier),
+            "and its snapshot inherits the host's row"
+        );
+    }
+
+    #[test]
+    fn the_seed_never_prices_a_tier_the_2027_01_01_refresh_dropped_at_the_family_rate() {
+        let table = PriceTable::curated();
+        for id in [
+            "muse-spark-1-2-contributor",
+            "muse-spark-1.2-contributor",
+            "meta/muse-spark-1-2-contributor",
+            "meta/muse-spark-1.2-contributor",
+            "muse-spark-1-3-contributor",
+            "muse-spark-1.3-contributor",
+            "meta/muse-spark-1-3-contributor",
+            "meta/muse-spark-1.3-contributor",
+            "inkling-small",
+            "thinkingmachines/inkling-small",
+            "glm-5-turbo",
+            "z-ai/glm-5-turbo",
+            "gemini-3-1-flash-image-preview",
+            "gemini-3.1-flash-image-preview",
+            "google/gemini-3-1-flash-image-preview",
+            "google/gemini-3.1-flash-image-preview",
+            "gemini-3-1-flash-lite-preview",
+            "gemini-3.1-flash-lite-preview",
+            "google/gemini-3-1-flash-lite-preview",
+            "google/gemini-3.1-flash-lite-preview",
+            "gemini-3-pro-image-preview",
+            "google/gemini-3-pro-image-preview",
+            "glm-4-5v",
+            "glm-4.5v",
+            "z-ai/glm-4-5v",
+            "z-ai/glm-4.5v",
+            "ling-3-0-flash-vl",
+            "ling-3.0-flash-vl",
+            "inclusionai/ling-3-0-flash-vl",
+            "inclusionai/ling-3.0-flash-vl",
+        ] {
+            assert!(
+                table.price(id).is_none(),
+                "{id} is gone from the listing — unpriced, not repriced at its family's rate"
+            );
+            assert!(
+                table.cost(id, Usage::new(1_000_000, 1_000_000)).is_none(),
+                "{id} costs nothing rather than its family's rate"
+            );
+        }
+        // The families that stayed are priced, and a listed sibling that merely
+        // opens with a delisted tier's letters inherits normally.
+        for id in [
+            "glm-5",
+            "z-ai/glm-5",
+            "inkling",
+            "muse-spark-1-2",
+            "meta/muse-spark-1.3",
+            "gemini-3-1-flash-image",
+            "google/gemini-3.1-flash-lite",
+            "gemini-3-pro-image",
+        ] {
+            assert!(
+                table.price(id).is_some(),
+                "{id} is still listed and must price"
+            );
+        }
+        assert!(
+            table.price("inkling-2-small").is_some(),
+            "a sibling tier the listing kept still inherits its own family"
+        );
+    }
+
+    #[test]
+    fn the_seed_carries_the_2027_01_01_listing_at_the_canarys_reading() {
+        let table = PriceTable::curated();
+        // Two rows the nightly conversion had drifted on, and the one family
+        // that re-listed after it ran. The mistral rows were half the listing's
+        // rate (0.084 / 0.24 against 0.168 / 0.48, the batch price's shape) —
+        // an under-price, the direction a budget gate cannot refuse.
+        for (id, input_micro, output_micro, cache_read_micro) in [
+            ("mistral-5-flash", 168_000, 480_000, 20_000),
+            ("mistralai/mistral-5-flash", 168_000, 480_000, 20_000),
+            ("mistral-5-nano", 84_000, 240_000, 10_000),
+            ("mistralai/mistral-5-nano", 84_000, 240_000, 10_000),
+            ("river-1-base", 500_000, 2_500_000, 50_000),
+            ("river/river-1-base", 500_000, 2_500_000, 50_000),
+        ] {
+            let price = table.price(id).unwrap_or_else(|| panic!("{id} prices"));
+            assert_eq!(
+                price.input_micro_per_mtok, input_micro,
+                "{id} prices at the listing's input rate"
+            );
+            assert_eq!(
+                price.output_micro_per_mtok, output_micro,
+                "{id} prices at the listing's output rate"
+            );
+            assert_eq!(
+                price.cache_read_micro_per_mtok,
+                Some(cache_read_micro),
+                "{id} prices at the listing's cache-read rate"
+            );
+        }
+        // The listing prices this family in two windows — 01:00–15:00 UTC at
+        // 0.15 / 0.6 and the rest of the day at half — and reports the active
+        // window as its top-level rate. The 03:17 UTC canary therefore reads the
+        // peak tier every night, and the table keeps it: overstating the
+        // off-peak hours bends toward overcharging, which is the safe direction,
+        // while the low tier would under-state the peak a budget must survive.
+        for id in [
+            "minimax-m3-1-flash",
+            "minimax-m3.1-flash",
+            "minimax/minimax-m3-1-flash",
+            "minimax/minimax-m3.1-flash",
+        ] {
+            let price = table.price(id).unwrap_or_else(|| panic!("{id} prices"));
+            assert_eq!(price.input_micro_per_mtok, 150_000, "{id}: the peak window");
+            assert_eq!(
+                price.output_micro_per_mtok, 600_000,
+                "{id}: the peak window"
+            );
+        }
     }
 
     #[test]

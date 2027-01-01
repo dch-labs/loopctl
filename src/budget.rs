@@ -1332,6 +1332,35 @@ mod tests {
     }
 
     #[test]
+    fn a_tier_the_2027_01_01_refresh_dropped_refuses_the_usd_line_as_unpriced() {
+        // glm-5-turbo's rows left the vendored table on 2027-01-01 while glm-5
+        // stayed listed at half the turbo's last listed rate (0.6 / 1.92
+        // against 1.2 / 4.0). Priced through the family's row, a million output
+        // tokens would accrue $1.92 — under a $20 line, the next request would
+        // pass, which is the direction a budget gate cannot refuse. The gate
+        // must read the model as unpriced: nothing accrues, and the next request
+        // refuses.
+        let limits = BudgetLimits {
+            usd: Some(20.0),
+            ..BudgetLimits::new()
+        };
+        let table = Arc::new(crate::pricing::PriceTable::curated().clone());
+        let gate = BudgetGate::new(limits).with_price_table(table);
+        gate.begin();
+
+        gate.observe_cost(
+            "glm-5-turbo",
+            Some(&crate::stream::Usage::new(0, 1_000_000)),
+        );
+
+        let (_warns, hard) = gate.pre_request(Duration::ZERO);
+        let crossing = hard.expect("one report on a delisted tier refuses the next request");
+        assert_eq!(crossing.dimension, BudgetDimension::Usd);
+        assert_eq!(crossing.spent, 0, "the family's rate was never charged");
+        assert_eq!(crossing.limit, 20_000_000);
+    }
+
+    #[test]
     fn a_tier_the_2026_12_12_refresh_dropped_refuses_the_usd_line_as_unpriced() {
         // gpt-5-pro's rows left the vendored table on 2026-12-12 while gpt-5
         // stayed listed at a twelfth of the Pro's output rate. Priced through

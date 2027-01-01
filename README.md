@@ -205,7 +205,7 @@ println!("Completed in {} turns", result.turn_count());
 
 ```toml
 [dev-dependencies]
-loopctl = { version = "0.7", features = ["testing"] }
+loopctl = { version = "0.8", features = ["testing"] }
 ```
 
 ```rust,no_run
@@ -243,7 +243,7 @@ A capture that speaks to several hosts on one path records each exchange's origi
 
 ```toml
 [dependencies]
-loopctl = { version = "0.7", features = ["cassette", "openai"] }
+loopctl = { version = "0.8", features = ["cassette", "openai"] }
 reqwest = "0.13"
 futures = "0.3"
 ```

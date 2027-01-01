@@ -1,6 +1,6 @@
 [package]
 name = "loopctl-otel"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -11,7 +11,7 @@ keywords = ["opentelemetry", "otel", "tracing", "agent", "llm"]
 categories = ["development-tools::debugging", "api-bindings"]
 
 [dependencies]
-loopctl = { path = "../..", version = "=0.7.0", default-features = false, features = ["metrics"] }
+loopctl = { path = "../..", version = "=0.8.0", default-features = false, features = ["metrics"] }
 async-trait = "0.1.92"
 http = "1.6.0"
 opentelemetry = "0.33.1"
@@ -27,7 +27,7 @@ tracing-subscriber = { version = "0.3.22", default-features = false, features = 
 thiserror = "2.0.20"
 
 [dev-dependencies]
-loopctl = { path = "../..", version = "=0.7.0", features = ["testing"] }
+loopctl = { path = "../..", version = "=0.8.0", features = ["testing"] }
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = [
     "gen-tonic-messages",
     "logs",

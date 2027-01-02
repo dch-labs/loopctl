@@ -1177,28 +1177,42 @@ fn rate_apply(tokens: u64, micro_per_mtok: u64) -> u64 {
 /// still-served model) prices as before. Lowercase like every row key: the
 /// comparison runs on the [`normalize_model_id`] form.
 ///
-/// A refresh owes an entry for every tier it drops whose id extends a
-/// family name, whether or not that family is still listed. A listed family
-/// is the row the lookup inherits at once — the 2027-01-01 refresh's
-/// `glm-5-turbo` was last listed at 1.2 / 4 against `glm-5`'s 0.6 / 1.92,
-/// so inheriting would have *halved* a rate, the direction a budget line
-/// cannot refuse, and its `muse-spark-1-2-contributor` was last listed at
-/// 0.1 / 0.2 against 1.25 / 4.25, twenty-one times over on output. One that
-/// left with the tier can come back — a host that still serves `o3` or
-/// `glm-4-5` restores it with an override row, and `o3-pro` (last listed at
-/// 20 / 80 against `o3`'s 2 / 8) or `glm-4-5v` (0.6 / 1.8 against 0.6 / 2.2)
-/// would then be priced at the family's rate. A tier that extends no family
-/// name (`hy3`, `nova-premier-v1`, `glm-4-5` itself) needs none: no shorter
-/// key ever matches it.
-const DELISTED_TIERS: [&str; 44] = [
+/// A refresh owes an entry for every tier it drops whose id extends a name a
+/// shorter row key could match, whether or not that family is still listed.
+/// A listed family is the row the lookup inherits at once — the 2027-01-01
+/// refresh's `glm-5-turbo` was last listed at 1.2 / 4 against `glm-5`'s
+/// 0.6 / 1.92, so inheriting would have *halved* a rate, the direction a
+/// budget line cannot refuse, and its `muse-spark-1-2-contributor` was last
+/// listed at 0.1 / 0.2 against 1.25 / 4.25, twenty-one times over on output.
+/// One that left with the tier can come back — a host that still serves `o3`
+/// restores it with an override row, and `o3-pro` (last listed at 20 / 80
+/// against `o3`'s 2 / 8) would then be priced at the family's rate — and so
+/// can a parent the table never carried at all: that refresh's
+/// `gemini-2.5-pro-preview` spellings extend the GA `gemini-2.5-pro`,
+/// `glm-4-5` extends `glm-4`, `ling-3-0-flash` extends `ling-3-0`,
+/// `codestral-2508` extends `codestral`, `hermes-4-405b` extends `hermes-4`,
+/// `phi-4` extends `phi` and `nemotron-3-nano-30b-a3b` extends
+/// `nemotron-3-nano-30b`, each a name a host still serving that family would
+/// put in its `prices.d/`. Every key a refresh drops is therefore owed one,
+/// and the 2027-01-01 refresh's fifty are all here. A key no shorter row key
+/// can match (`hy3`, `nova-premier-v1`, dropped by the same refreshes) is the
+/// one case that needs none: nothing inherits through it.
+const DELISTED_TIERS: [&str; 64] = [
+    "codestral-2508",
+    "gemini-2-5-pro-preview",
+    "gemini-2.5-pro-preview",
     "gemini-3-1-flash-image-preview",
     "gemini-3-1-flash-lite-preview",
     "gemini-3-pro-image-preview",
     "gemini-3.1-flash-image-preview",
     "gemini-3.1-flash-lite-preview",
+    "glm-4-5",
     "glm-4-5v",
+    "glm-4.5",
     "glm-4.5v",
     "glm-5-turbo",
+    "google/gemini-2-5-pro-preview",
+    "google/gemini-2.5-pro-preview",
     "google/gemini-3-1-flash-image-preview",
     "google/gemini-3-1-flash-lite-preview",
     "google/gemini-3-pro-image-preview",
@@ -1207,32 +1221,45 @@ const DELISTED_TIERS: [&str; 44] = [
     "gpt-5-image",
     "gpt-5-image-mini",
     "gpt-5-pro",
+    "hermes-4-405b",
     "hy4-preview",
+    "inclusionai/ling-3-0-flash",
     "inclusionai/ling-3-0-flash-vl",
+    "inclusionai/ling-3.0-flash",
     "inclusionai/ling-3.0-flash-vl",
     "inkling-small",
+    "ling-3-0-flash",
     "ling-3-0-flash-vl",
+    "ling-3.0-flash",
     "ling-3.0-flash-vl",
     "meta/muse-spark-1-2-contributor",
     "meta/muse-spark-1-3-contributor",
     "meta/muse-spark-1.2-contributor",
     "meta/muse-spark-1.3-contributor",
+    "microsoft/phi-4",
     "mimo-v2-5-pro",
     "mimo-v2.5-pro",
+    "mistralai/codestral-2508",
     "muse-spark-1-2-contributor",
     "muse-spark-1-3-contributor",
     "muse-spark-1.2-contributor",
     "muse-spark-1.3-contributor",
+    "nemotron-3-nano-30b-a3b",
+    "nousresearch/hermes-4-405b",
+    "nvidia/nemotron-3-nano-30b-a3b",
     "o3-pro",
     "openai/gpt-5-image",
     "openai/gpt-5-image-mini",
     "openai/gpt-5-pro",
     "openai/o3-pro",
+    "phi-4",
     "tencent/hy4-preview",
     "thinkingmachines/inkling-small",
     "xiaomi/mimo-v2-5-pro",
     "xiaomi/mimo-v2.5-pro",
+    "z-ai/glm-4-5",
     "z-ai/glm-4-5v",
+    "z-ai/glm-4.5",
     "z-ai/glm-4.5v",
     "z-ai/glm-5-turbo",
 ];
@@ -2277,39 +2304,147 @@ mod tests {
     }
 
     #[test]
+    fn a_restored_parent_never_prices_a_tier_the_2027_01_01_refresh_dropped() {
+        // Not every dropped tier extends a family the table ever carried: the
+        // Gemini 2.5 Pro previews extend the GA model, `glm-4-5` extends
+        // `glm-4`, `ling-3-0-flash` extends `ling-3-0`, `codestral-2508` extends
+        // `codestral`, `hermes-4-405b` extends `hermes-4`, `phi-4` extends
+        // `phi`, `nemotron-3-nano-30b-a3b` extends `nemotron-3-nano-30b`. Each
+        // is a name a host still serving that family would put in its
+        // `prices.d/` override, and none of those parents has a row here — so
+        // the rule that the entry is owed "whether or not that family is still
+        // listed" is what these keys are for.
+        let parents_json = r#"{ "table_version": "fix", "pricing_updated": "2027-01-01",
+            "models": {
+              "gemini-2-5-pro": { "input_per_mtok": 1.25, "output_per_mtok": 10.0 },
+              "gemini-2.5-pro": { "input_per_mtok": 1.25, "output_per_mtok": 10.0 },
+              "google/gemini-2-5-pro": { "input_per_mtok": 1.25, "output_per_mtok": 10.0 },
+              "google/gemini-2.5-pro": { "input_per_mtok": 1.25, "output_per_mtok": 10.0 },
+              "glm-4": { "input_per_mtok": 0.6, "output_per_mtok": 2.2 },
+              "z-ai/glm-4": { "input_per_mtok": 0.6, "output_per_mtok": 2.2 },
+              "ling-3-0": { "input_per_mtok": 0.021, "output_per_mtok": 0.063 },
+              "ling-3.0": { "input_per_mtok": 0.021, "output_per_mtok": 0.063 },
+              "inclusionai/ling-3-0": { "input_per_mtok": 0.021, "output_per_mtok": 0.063 },
+              "inclusionai/ling-3.0": { "input_per_mtok": 0.021, "output_per_mtok": 0.063 },
+              "codestral": { "input_per_mtok": 0.3, "output_per_mtok": 0.9 },
+              "mistralai/codestral": { "input_per_mtok": 0.3, "output_per_mtok": 0.9 },
+              "phi": { "input_per_mtok": 0.07, "output_per_mtok": 0.14 },
+              "microsoft/phi": { "input_per_mtok": 0.07, "output_per_mtok": 0.14 },
+              "hermes-4": { "input_per_mtok": 1.0, "output_per_mtok": 3.0 },
+              "nousresearch/hermes-4": { "input_per_mtok": 1.0, "output_per_mtok": 3.0 },
+              "nemotron-3-nano-30b": { "input_per_mtok": 0.06, "output_per_mtok": 0.24 },
+              "nvidia/nemotron-3-nano-30b": { "input_per_mtok": 0.06, "output_per_mtok": 0.24 } } }"#;
+        let layered = PriceTable::curated()
+            .with_overrides(&PriceTable::from_json(parents_json).expect("valid override"));
+        for parent in [
+            "gemini-2.5-pro",
+            "google/gemini-2.5-pro",
+            "glm-4",
+            "ling-3-0",
+        ] {
+            assert!(
+                layered.price(parent).is_some(),
+                "{parent} is priced by the host's override row"
+            );
+        }
+        for id in [
+            "codestral-2508",
+            "mistralai/codestral-2508",
+            "gemini-2-5-pro-preview",
+            "gemini-2.5-pro-preview",
+            "google/gemini-2-5-pro-preview",
+            "google/gemini-2.5-pro-preview",
+            "hermes-4-405b",
+            "nousresearch/hermes-4-405b",
+            "ling-3-0-flash",
+            "ling-3.0-flash",
+            "inclusionai/ling-3-0-flash",
+            "inclusionai/ling-3.0-flash",
+            "phi-4",
+            "microsoft/phi-4",
+            "nemotron-3-nano-30b-a3b",
+            "nvidia/nemotron-3-nano-30b-a3b",
+            "glm-4-5",
+            "glm-4.5",
+            "z-ai/glm-4-5",
+            "z-ai/glm-4.5",
+        ] {
+            assert!(
+                layered.price(id).is_none(),
+                "{id} was dropped — None, never the restored parent's rate"
+            );
+            assert!(
+                layered.cost(id, Usage::new(1_000_000, 1_000_000)).is_none(),
+                "{id} costs nothing rather than the restored parent's rate"
+            );
+        }
+        for id in ["glm-4-5-air", "glm-4.5-air", "z-ai/glm-4-5-air"] {
+            assert!(
+                layered.price(id).is_some(),
+                "{id} is still listed under the delisted parent's name and keeps its own row"
+            );
+        }
+        assert_eq!(
+            layered.price("gemini-2.5-pro-preview-20260101"),
+            None,
+            "a dated snapshot of a delisted preview inherits nothing"
+        );
+    }
+
+    #[test]
     fn the_seed_never_prices_a_tier_the_2027_01_01_refresh_dropped_at_the_family_rate() {
         let table = PriceTable::curated();
         for id in [
-            "muse-spark-1-2-contributor",
-            "muse-spark-1.2-contributor",
-            "meta/muse-spark-1-2-contributor",
-            "meta/muse-spark-1.2-contributor",
-            "muse-spark-1-3-contributor",
-            "muse-spark-1.3-contributor",
-            "meta/muse-spark-1-3-contributor",
-            "meta/muse-spark-1.3-contributor",
-            "inkling-small",
-            "thinkingmachines/inkling-small",
-            "glm-5-turbo",
-            "z-ai/glm-5-turbo",
+            "codestral-2508",
+            "gemini-2-5-pro-preview",
+            "gemini-2.5-pro-preview",
             "gemini-3-1-flash-image-preview",
-            "gemini-3.1-flash-image-preview",
-            "google/gemini-3-1-flash-image-preview",
-            "google/gemini-3.1-flash-image-preview",
             "gemini-3-1-flash-lite-preview",
-            "gemini-3.1-flash-lite-preview",
-            "google/gemini-3-1-flash-lite-preview",
-            "google/gemini-3.1-flash-lite-preview",
             "gemini-3-pro-image-preview",
-            "google/gemini-3-pro-image-preview",
+            "gemini-3.1-flash-image-preview",
+            "gemini-3.1-flash-lite-preview",
+            "glm-4-5",
             "glm-4-5v",
+            "glm-4.5",
             "glm-4.5v",
-            "z-ai/glm-4-5v",
-            "z-ai/glm-4.5v",
-            "ling-3-0-flash-vl",
-            "ling-3.0-flash-vl",
+            "glm-5-turbo",
+            "google/gemini-2-5-pro-preview",
+            "google/gemini-2.5-pro-preview",
+            "google/gemini-3-1-flash-image-preview",
+            "google/gemini-3-1-flash-lite-preview",
+            "google/gemini-3-pro-image-preview",
+            "google/gemini-3.1-flash-image-preview",
+            "google/gemini-3.1-flash-lite-preview",
+            "hermes-4-405b",
+            "inclusionai/ling-3-0-flash",
             "inclusionai/ling-3-0-flash-vl",
+            "inclusionai/ling-3.0-flash",
             "inclusionai/ling-3.0-flash-vl",
+            "inkling-small",
+            "ling-3-0-flash",
+            "ling-3-0-flash-vl",
+            "ling-3.0-flash",
+            "ling-3.0-flash-vl",
+            "meta/muse-spark-1-2-contributor",
+            "meta/muse-spark-1-3-contributor",
+            "meta/muse-spark-1.2-contributor",
+            "meta/muse-spark-1.3-contributor",
+            "microsoft/phi-4",
+            "mistralai/codestral-2508",
+            "muse-spark-1-2-contributor",
+            "muse-spark-1-3-contributor",
+            "muse-spark-1.2-contributor",
+            "muse-spark-1.3-contributor",
+            "nemotron-3-nano-30b-a3b",
+            "nousresearch/hermes-4-405b",
+            "nvidia/nemotron-3-nano-30b-a3b",
+            "phi-4",
+            "thinkingmachines/inkling-small",
+            "z-ai/glm-4-5",
+            "z-ai/glm-4-5v",
+            "z-ai/glm-4.5",
+            "z-ai/glm-4.5v",
+            "z-ai/glm-5-turbo",
         ] {
             assert!(
                 table.price(id).is_none(),

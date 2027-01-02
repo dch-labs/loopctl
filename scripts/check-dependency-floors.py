@@ -9,7 +9,11 @@ floor that no longer compiles fails here, nightly, instead of downstream for
 a user whose resolve landed on it. Raising a floor is a manifest change with
 a changelog entry; this script only proves what the manifest already claims.
 Dependencies under a per-target table — ``[target.'cfg(unix)'.dependencies]``
-or a triple — are read and rewritten like any other direct dependency.
+or a triple — are read and rewritten like any other direct dependency. A
+package the workspace names by path but excludes from itself (``crates/vector``)
+is copied so the copy resolves, and keeps the floors it ships: the check builds
+workspace members only, so lowering it would narrow the resolve the members are
+checked against without proving anything about them.
 
 Usage::
 
@@ -195,6 +199,48 @@ def workspace_packages() -> list[Path]:
     return [ROOT, *sorted(members)]
 
 
+def path_dependencies(manifest: Path) -> list[str]:
+    """Every relative path this manifest names a dependency by, in table order."""
+    parsed = tomllib.loads(manifest.read_text())
+    tables = [parsed.get(table, {}) for table in DEPENDENCY_TABLES]
+    for sections in parsed.get("target", {}).values():
+        tables += [sections.get(table, {}) for table in DEPENDENCY_TABLES]
+    return [
+        str(spec["path"])
+        for specs in tables
+        for spec in specs.values()
+        if isinstance(spec, dict) and "path" in spec
+    ]
+
+
+def staged_packages() -> list[Path]:
+    """The workspace packages and every package they name by path, transitively.
+
+    ``crates/vector`` is excluded from the workspace, so :func:`workspace_packages`
+    leaves it out, yet ``crates/sqlite`` dev-depends on it by path and cargo
+    resolves the whole graph before a floor is checked: a copy without it
+    fails resolution rather than the check. Such a package is staged as it
+    ships, its floors unlowered — the check builds workspace members only, so
+    lowering a manifest it does not build would narrow the resolve the
+    members are checked against.
+    """
+    packages = workspace_packages()
+    staged = {package.resolve() for package in packages}
+    pending = list(packages)
+    while pending:
+        package = pending.pop()
+        for relative in path_dependencies(package / "Cargo.toml"):
+            target = (package / relative).resolve()
+            if target in staged or ROOT not in target.parents:
+                continue
+            if not (target / "Cargo.toml").is_file():
+                continue
+            staged.add(target)
+            packages.append(target)
+            pending.append(target)
+    return packages
+
+
 def stage(package: Path, copy: Path) -> None:
     """Copy what a check of the package needs into the temporary workspace."""
     target = copy / package.relative_to(ROOT)
@@ -223,8 +269,13 @@ def main() -> int:
 
     copy = Path(tempfile.mkdtemp(prefix="loopctl-floors-"))
     try:
-        for package in workspace_packages():
+        members = set(workspace_packages())
+        for package in staged_packages():
             label = "." if package == ROOT else package.relative_to(ROOT).as_posix()
+            if package not in members:
+                stage(package, copy)
+                print(f"{label}: staged for resolution, floors stay as shipped")
+                continue
             requirements = direct_requirements(package / "Cargo.toml", label)
             stage(package, copy)
             for line in rewrite(copy / package.relative_to(ROOT) / "Cargo.toml", requirements, label):

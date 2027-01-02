@@ -62,6 +62,13 @@ const REWRITE_A_SYNTHETIC_MANIFEST: &str = concat!(
     "print(json.dumps({'text': manifest.read_text(), 'report': report}))\n",
 );
 
+const STAGED_PACKAGES: &str = concat!(
+    "print(json.dumps([\n",
+    "    '.' if package == floors.ROOT else package.relative_to(floors.ROOT).as_posix()\n",
+    "    for package in floors.staged_packages()\n",
+    "]))\n",
+);
+
 const REFUSE_A_NON_DEPENDENCY_TABLE: &str = concat!(
     "import sys\n",
     "manifest = pathlib.Path(tempfile.mkdtemp()) / 'Cargo.toml'\n",
@@ -129,6 +136,28 @@ fn every_workspace_manifest_reads_including_per_target_tables() {
             .keys()
             .any(|key| key == ". target.cfg(unix).dependencies libc"),
         "the root manifest's per-target libc requirement is read, keyed by its canonical header: {found:?}"
+    );
+}
+
+#[test]
+fn a_path_dependency_outside_the_workspace_is_staged_for_resolution() {
+    if skip_without_python() {
+        return;
+    }
+    let staged = floors_json(STAGED_PACKAGES);
+    let staged: Vec<&str> = staged
+        .as_array()
+        .expect("a list of package directories")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        staged.contains(&"crates/sqlite") && staged.contains(&"."),
+        "the workspace packages are still staged: {staged:?}"
+    );
+    assert!(
+        staged.contains(&"crates/vector"),
+        "`crates/vector` is excluded from the workspace, but `crates/sqlite` dev-depends on it by path, and cargo resolves the whole graph before a floor is checked: a copy without it fails resolution instead of a floor: {staged:?}"
     );
 }
 

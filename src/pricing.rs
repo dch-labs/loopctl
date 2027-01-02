@@ -2479,10 +2479,11 @@ mod tests {
     }
 
     #[test]
-    fn the_seed_carries_the_2027_01_01_listing_at_the_canarys_reading() {
+    fn the_seed_carries_the_listing_at_the_canarys_reading() {
         let table = PriceTable::curated();
         // Two rows the nightly conversion had drifted on, and the one family
-        // that re-listed after it ran. The mistral rows were half the listing's
+        // that re-listed after it ran. The seed is the listing re-read at
+        // 2027-01-02; these rows hold on every reading since. The mistral rows were half the listing's
         // rate (0.084 / 0.24 against 0.168 / 0.48, the batch price's shape) —
         // an under-price, the direction a budget gate cannot refuse.
         for (id, input_micro, output_micro, cache_read_micro) in [

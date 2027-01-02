@@ -744,6 +744,78 @@ async fn an_unscored_table_that_is_not_this_builds_is_refused() {
 }
 
 #[tokio::test]
+async fn a_lone_unscored_table_is_refused_rather_than_provisioned_over() {
+    // A file holding this build's own unscored table and nothing else is a
+    // partial index, not an empty file: provisioning over it would adopt a
+    // table nothing vouches for, so the open is refused by name and creates
+    // no table beside it.
+    let dir = temp_dir("lone-unscored");
+    let path = dir.db();
+    let squatter = rusqlite::Connection::open(&path).unwrap();
+    squatter
+        .execute_batch(
+            "CREATE TABLE vector_index_unscored (id TEXT PRIMARY KEY);\
+             PRAGMA journal_mode=DELETE",
+        )
+        .unwrap();
+    drop(squatter);
+    let refusal = SqliteVectorIndex::open(&path, 2);
+    assert!(
+        matches!(
+            &refusal,
+            Err(SqliteMemoryError::IncompatibleIndex(message))
+                if message.contains("vector_index_unscored") && message.contains("no metadata")
+        ),
+        "a lone unscored table is refused as a partial index: {:?}",
+        refusal.err()
+    );
+    let inspector = rusqlite::Connection::open(&path).unwrap();
+    let provisioned: i64 = inspector
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
+             AND name IN ('vector_index_meta', 'vector_index_vectors')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        provisioned, 0,
+        "and nothing was created beside the refused table"
+    );
+    drop(inspector);
+    assert_eq!(
+        journal_mode(&path),
+        "delete",
+        "and the refused open left the file's journal mode alone"
+    );
+}
+
+#[tokio::test]
+async fn an_unscored_table_without_a_unique_id_is_refused_on_an_empty_file() {
+    // A pre-existing table under the index's unscored name that does not
+    // carry this build's `id TEXT PRIMARY KEY` — the uniqueness the upserts
+    // lean on — is refused as not this build's, not provisioned over.
+    let dir = temp_dir("pkless-unscored");
+    let path = dir.db();
+    let squatter = rusqlite::Connection::open(&path).unwrap();
+    squatter
+        .execute_batch("CREATE TABLE vector_index_unscored (id TEXT)")
+        .unwrap();
+    drop(squatter);
+    let refusal = SqliteVectorIndex::open(&path, 2);
+    assert!(
+        matches!(
+            &refusal,
+            Err(SqliteMemoryError::IncompatibleIndex(message))
+                if message.contains("vector_index_unscored")
+                    && message.contains("not the table")
+        ),
+        "an unscored table without the unique id is refused as not this build's: {:?}",
+        refusal.err()
+    );
+}
+
+#[tokio::test]
 async fn an_untouched_file_is_provisioned_once_and_both_handles_share_it() {
     let dir = temp_dir("idempotent");
     let path = dir.db();

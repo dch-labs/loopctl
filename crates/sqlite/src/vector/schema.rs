@@ -215,14 +215,15 @@ fn stored_unscored_table() -> String {
 /// is already there.
 ///
 /// Idempotent, and decided inside one write transaction so two connections
-/// opening a fresh file at once cannot both create it. A file with no index
-/// gets the three tables and the three metadata rows; a file with a
-/// validated index takes no writes at all; a file whose index disagrees with
-/// the requested dimension — or carries another schema version, another
-/// metric, half of the pair, a vector table that is not the `vec0` table
-/// this build writes, or an unscored table that is not this build's — is
-/// refused with [`SqliteMemoryError::IncompatibleIndex`] and left exactly as
-/// it was, because nothing is written before the decision.
+/// opening a fresh file at once cannot both create it. A file holding none
+/// of the index's tables gets the three tables and the three metadata rows;
+/// a file with a validated index takes no writes at all; a file whose index
+/// disagrees with the requested dimension — or carries another schema
+/// version, another metric, half of the pair, a vector table that is not
+/// the `vec0` table this build writes, an unscored table that is not this
+/// build's, or an unscored table standing alone with no metadata beside it
+/// — is refused with [`SqliteMemoryError::IncompatibleIndex`] and left
+/// exactly as it was, because nothing is written before the decision.
 ///
 /// # Errors
 ///
@@ -238,10 +239,20 @@ pub fn provision(conn: &mut Connection, dim: usize) -> Result<(), SqliteMemoryEr
     let table = table_ddl(&tx, VECTORS_TABLE)?;
     let unscored = table_ddl(&tx, UNSCORED_TABLE)?;
     match (stored.is_empty(), table.is_some()) {
-        (true, false) => {
-            write_schema(&tx, dim)?;
-            tx.commit().map_err(SqliteMemoryError::from)
-        }
+        (true, false) => match unscored.as_deref() {
+            None => {
+                write_schema(&tx, dim)?;
+                tx.commit().map_err(SqliteMemoryError::from)
+            }
+            Some(ddl) => {
+                check_unscored_table(Some(ddl))?;
+                drop(tx);
+                Err(SqliteMemoryError::IncompatibleIndex(format!(
+                    "{UNSCORED_TABLE} is present with no metadata or {VECTORS_TABLE} table \
+                     beside it, so what made this file's index is not this crate"
+                )))
+            }
+        },
         (false, true) => {
             check_meta(&stored, dim)?;
             check_vectors_table(table.as_deref().unwrap_or_default(), dim)?;
